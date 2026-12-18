@@ -1,0 +1,32 @@
+{
+  "name": "copy-of-personel-görev-planlama-sistemi-at-802",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "vite build",
+    "start": "node server.ts",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@google/genai": "^2.32.0",
+    "@types/express": "^5.0.6",
+    "exceljs": "^4.4.0",
+    "express": "^5.3.0",
+    "firebase": "^13.5.1",
+    "jszip": "^3.10.2",
+    "lucide-react": "^0.555.0",
+    "react": "^19.2.1",
+    "react-dom": "^19.2.1",
+    "recharts": "^3.5.1",
+    "tsx": "^4.23.16",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "typescript": "~5.8.2",
+    "vite": "^6.2.0"
+  }
+}

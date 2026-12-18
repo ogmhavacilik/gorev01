@@ -1,0 +1,8 @@
+{
+  "name": "Copy of Personel Görev Planlama Sistemi at-802",
+  "description": "Uçuş teknisyenleri ve personel için otomatik görev ve nöbet çizelgesi oluşturucu.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

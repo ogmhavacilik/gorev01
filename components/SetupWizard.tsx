@@ -1,0 +1,1836 @@
+import React, { useState, useMemo, useRef, useEffect } from 'react';
+import {
+  Plane,
+  Users,
+  Download,
+  Upload,
+  MapPin,
+  SlidersHorizontal,
+  ArrowRight,
+  ArrowLeft,
+  Plus,
+  Trash2,
+  Check,
+  FileSpreadsheet,
+  Calendar,
+  Play,
+  AlertCircle,
+  RefreshCw,
+  Link2,
+  ChevronDown,
+  ChevronUp,
+} from 'lucide-react';
+import {
+  Bell429PilotConditionMode,
+  DepartmentType,
+  ExperienceLevel,
+  GenerationProgress,
+  Location,
+  Personnel,
+  PersonnelType,
+  PlanningConditions,
+  YoklamaSyncResponse,
+} from '../types';
+import {
+  BELL429_STANDBY_REGIONS,
+  DEPARTMENTS,
+  PERSONNEL_TYPES,
+  STANDARD_REGIONS,
+  SYSTEM_PERSONNEL_NAMES,
+  ROLE_COLORS,
+  WEEKDAY_OPTIONS,
+  buildSamplePersonnel,
+  calculateTargetStats,
+  downloadPersonnelTemplate,
+  getDefaultRoleForType,
+  getRegionsForDepartment,
+  getRoleDefinitions,
+  isBell429StandbyRegion,
+  parsePersonnelFile,
+} from '../constants/planningConfig';
+import StudentPilotInfoModal from './StudentPilotInfoModal';
+
+interface SetupWizardProps {
+  department: DepartmentType | null;
+  setDepartment: (dept: DepartmentType) => void;
+  personnelType: PersonnelType | null;
+  setPersonnelType: (type: PersonnelType) => void;
+  personnel: Personnel[];
+  setPersonnel: React.Dispatch<React.SetStateAction<Personnel[]>>;
+  locations: Location[];
+  setLocations: React.Dispatch<React.SetStateAction<Location[]>>;
+  conditions: PlanningConditions;
+  setConditions: React.Dispatch<React.SetStateAction<PlanningConditions>>;
+  onCompleteAndGenerate: (
+    dept: DepartmentType,
+    pType: PersonnelType,
+    finalPersonnel: Personnel[],
+    finalLocations: Location[],
+    finalConditions: PlanningConditions
+  ) => void;
+  isGenerating: boolean;
+  generationProgress?: GenerationProgress | null;
+  initialStep?: number;
+  liveSyncEnabled?: boolean;
+  setLiveSyncEnabled?: React.Dispatch<React.SetStateAction<boolean>>;
+  yoklamaData?: YoklamaSyncResponse | null;
+  isSyncingYoklama?: boolean;
+  onSyncYoklama?: (silent?: boolean) => Promise<void> | void;
+}
+
+const STEPS = [
+  { id: 1, label: 'Bölüm Seçimi' },
+  { id: 2, label: 'Personel Türü' },
+  { id: 3, label: 'Şablon ve Yükleme' },
+  { id: 4, label: 'Bölge Seçimi' },
+  { id: 5, label: 'Koşullar ve Tarih' },
+];
+
+const SetupWizard: React.FC<SetupWizardProps> = ({
+  department,
+  setDepartment,
+  personnelType,
+  setPersonnelType,
+  personnel,
+  setPersonnel,
+  locations,
+  setLocations,
+  conditions,
+  setConditions,
+  onCompleteAndGenerate,
+  isGenerating,
+  generationProgress,
+  initialStep = 1,
+  liveSyncEnabled = true,
+  setLiveSyncEnabled,
+  yoklamaData,
+  isSyncingYoklama = false,
+  onSyncYoklama,
+}) => {
+  const [step, setStep] = useState<number>(initialStep);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
+  const [newPersonName, setNewPersonName] = useState<string>('');
+  const [customRegionName, setCustomRegionName] = useState<string>('');
+  const [showYoklamaInfo, setShowYoklamaInfo] = useState<boolean>(false);
+  const [studentPilotModalPerson, setStudentPilotModalPerson] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const activeDept = department || 'AT-802';
+  const activeType = personnelType || 'Pilot';
+  const roleDefinitions = useMemo(() => getRoleDefinitions(activeType), [activeType]);
+  const isPilot = activeType === 'Pilot';
+  const showTechNewColumn = !isPilot && (activeDept === 'AT-802' || activeDept === 'TÜMÜ');
+  const studentPilotCount = useMemo(
+    () => (isPilot ? personnel.filter(p => p.role === 'Öğrenci Pilot').length : 0),
+    [isPilot, personnel]
+  );
+
+  const normalizeLocationsForType = (
+    list: Location[],
+    targetType: PersonnelType,
+    targetDept: DepartmentType = activeDept
+  ): Location[] => {
+    const allowsNew = targetDept === 'AT-802' || targetDept === 'TÜMÜ';
+    const targetDefaults = getRegionsForDepartment(targetDept, targetType);
+    return list.map(l => {
+      if (targetType === 'Pilot') {
+        if ((l.requiredMixed || 0) > 0 && (l.requiredExperienced || 0) === 0 && (l.requiredNew || 0) === 0) {
+          return l;
+        }
+        const pilotDefault = targetDefaults.find(s => s.id === l.id);
+        const mixed =
+          pilotDefault?.requiredMixed && pilotDefault.requiredMixed > 0
+            ? pilotDefault.requiredMixed
+            : isBell429StandbyRegion(l)
+            ? 1
+            : 2;
+        return { ...l, requiredExperienced: 0, requiredNew: 0, requiredMixed: mixed };
+      }
+      // Uçuş Teknisyeni: if coming from Pilot (only requiredMixed set), restore technician split
+      if ((l.requiredExperienced || 0) === 0 && (l.requiredNew || 0) === 0 && (l.requiredMixed || 0) > 0) {
+        const deptDefaults = targetDefaults.find(s => s.id === l.id);
+        if (deptDefaults) return { ...deptDefaults };
+        const std =
+          STANDARD_REGIONS.find(s => s.id === l.id) ||
+          BELL429_STANDBY_REGIONS.find(s => s.id === l.id);
+        if (std) {
+          return allowsNew ? { ...std } : { ...std, requiredNew: 0 };
+        }
+        return {
+          ...l,
+          requiredExperienced: 1,
+          requiredNew: allowsNew ? Math.max(0, (l.requiredMixed || 1) - 1) : 0,
+          requiredMixed: 0,
+        };
+      }
+      if (!allowsNew && (l.requiredNew || 0) > 0) {
+        return { ...l, requiredNew: 0 };
+      }
+      return l;
+    });
+  };
+
+  const buildPoolForDepartment = (dept: DepartmentType, targetType: PersonnelType): Location[] => {
+    const map = new Map<string, Location>();
+    getRegionsForDepartment(dept, targetType).forEach(r => map.set(r.id, { ...r }));
+    STANDARD_REGIONS.forEach(r => {
+      if (!map.has(r.id)) map.set(r.id, { ...r });
+    });
+    return normalizeLocationsForType(Array.from(map.values()), targetType, dept);
+  };
+
+  // Live target stats for Step 5
+  const targetStats = useMemo(() => {
+    return calculateTargetStats(
+      personnel,
+      locations,
+      conditions.startDate,
+      conditions.endDate,
+      conditions
+    );
+  }, [personnel, locations, conditions]);
+
+  // Available region pool: fleet default regions + standard regions
+  const [regionPool, setRegionPool] = useState<Location[]>(() => {
+    const basePool = buildPoolForDepartment(activeDept, activeType);
+    const map = new Map<string, Location>();
+    basePool.forEach(r => map.set(r.id, { ...r }));
+    locations.forEach(l => {
+      if (activeDept === 'Bell-429' || activeDept === 'TÜMÜ' || !isBell429StandbyRegion(l)) {
+        map.set(l.id, { ...l });
+      }
+    });
+    return normalizeLocationsForType(Array.from(map.values()), activeType, activeDept);
+  });
+
+  // Sync Bell-429 standby regions when switching department
+  useEffect(() => {
+    if (activeDept === 'Bell-429' || activeDept === 'TÜMÜ') {
+      const normalizedStandby = normalizeLocationsForType(
+        BELL429_STANDBY_REGIONS.map(r => ({ ...r })),
+        activeType,
+        activeDept
+      );
+      setRegionPool(prev => {
+        const next = [...prev];
+        normalizedStandby.forEach(sb => {
+          if (!next.some(item => item.id === sb.id)) {
+            next.push(sb);
+          }
+        });
+        return next;
+      });
+    } else {
+      setRegionPool(prev => prev.filter(l => !isBell429StandbyRegion(l)));
+      setLocations(prev => prev.filter(l => !isBell429StandbyRegion(l)));
+    }
+  }, [activeDept]);
+
+  const handleSelectDepartment = (dept: DepartmentType) => {
+    setDepartment(dept);
+    const deptDefaults = getRegionsForDepartment(dept, activeType);
+    setLocations(deptDefaults);
+    setRegionPool(buildPoolForDepartment(dept, activeType));
+  };
+
+  const handleSelectPersonnelType = (type: PersonnelType) => {
+    setPersonnelType(type);
+    setLocations(prev => normalizeLocationsForType(prev, type, activeDept));
+    setRegionPool(prev => normalizeLocationsForType(prev, type, activeDept));
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadError(null);
+
+    try {
+      const parsed = await parsePersonnelFile(file, activeType);
+      if (parsed.length === 0) {
+        setUploadError('Dosyada geçerli personel satırı bulunamadı. Lütfen "Sıra No" ve "Personel Adı" sütunlarını kontrol edin.');
+        return;
+      }
+      setPersonnel(parsed);
+      setUploadedFileName(file.name);
+    } catch (err) {
+      setUploadError('Dosya okunamadı. Lütfen geçerli bir .xlsx veya .csv şablonu yükleyin.');
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleLoadSampleList = () => {
+    const sample = buildSamplePersonnel(activeType, activeDept);
+    setPersonnel(sample);
+    setUploadedFileName(`Sistem ${activeDept} ${activeType} Listesi (${sample.length} kişi)`);
+    setUploadError(null);
+  };
+
+  const handleAddManualPerson = () => {
+    const trimmed = newPersonName.trim();
+    if (!trimmed) return;
+    const nextOrder = personnel.length > 0 ? Math.max(...personnel.map(p => p.orderNo)) + 1 : 1;
+    const defaultRole = getDefaultRoleForType(activeType, personnel.length, personnel.length + 1);
+    const def = roleDefinitions[defaultRole];
+
+    setPersonnel(prev => [
+      ...prev,
+      {
+        id: `p-man-${Date.now()}`,
+        orderNo: nextOrder,
+        name: trimmed,
+        role: defaultRole,
+        experience: def.exp,
+        workloadFactor: def.duty,
+        ankaraFactor: def.ankara,
+        previousDutyDays: 0,
+      },
+    ]);
+    setNewPersonName('');
+  };
+
+  const handleRemovePerson = (id: string) => {
+    setPersonnel(prev => prev.filter(p => p.id !== id));
+  };
+
+  const handleUpdatePerson = (id: string, field: keyof Personnel, value: string | number) => {
+    const targetPerson = personnel.find(p => p.id === id);
+    if (field === 'role' && value === 'Öğrenci Pilot' && activeType === 'Pilot' && targetPerson) {
+      setStudentPilotModalPerson(targetPerson.name);
+    }
+
+    setPersonnel(prev =>
+      prev.map(p => {
+        if (p.id !== id) return p;
+        const updated: Personnel = { ...p, [field]: value };
+
+        if (field === 'role' && roleDefinitions[value as string]) {
+          const def = roleDefinitions[value as string];
+          updated.workloadFactor = def.duty;
+          updated.ankaraFactor = def.ankara;
+          updated.experience = def.exp;
+        } else if (field === 'workloadFactor') {
+          const num = Number(value);
+          if (!isNaN(num)) {
+            updated.workloadFactor = num;
+            updated.ankaraFactor = Number(Math.max(0.1, 2.0 - num).toFixed(1));
+          }
+        } else if (field === 'ankaraFactor') {
+          const num = Number(value);
+          if (!isNaN(num)) {
+            updated.ankaraFactor = num;
+          }
+        }
+
+        return updated;
+      })
+    );
+  };
+
+  // Region count & toggle logic
+  const handleSelectRegionCount = (count: number) => {
+    const clamped = Math.max(1, Math.min(regionPool.length, count));
+    const chosen = regionPool.slice(0, clamped).map(r => {
+      const existing = locations.find(l => l.id === r.id);
+      return existing ? existing : { ...r };
+    });
+    setLocations(chosen);
+  };
+
+  const handleToggleRegion = (region: Location) => {
+    const exists = locations.some(l => l.id === region.id);
+    if (exists) {
+      setLocations(prev => prev.filter(l => l.id !== region.id));
+    } else {
+      setLocations(prev => [...prev, { ...region }]);
+    }
+  };
+
+  const handleUpdateLocationSlots = (
+    id: string,
+    field: 'requiredExperienced' | 'requiredNew' | 'requiredMixed' | 'rotationDays',
+    val: number
+  ) => {
+    const safeVal =
+      field === 'rotationDays'
+        ? Math.max(3, Math.min(30, isNaN(val) ? conditions.rotationDays : val))
+        : Math.max(0, isNaN(val) ? 0 : val);
+    const patch = (l: Location): Location => {
+      if (l.id !== id) return l;
+      if (field === 'rotationDays') {
+        return { ...l, rotationDays: safeVal };
+      }
+      if (isPilot) {
+        return { ...l, requiredExperienced: 0, requiredNew: 0, requiredMixed: safeVal };
+      }
+      return { ...l, [field]: safeVal };
+    };
+    setLocations(prev => prev.map(patch));
+    setRegionPool(prev => prev.map(patch));
+  };
+
+  const handleConvertAllRegionsToMixed = () => {
+    const convert = (l: Location): Location => {
+      const total =
+        (l.requiredExperienced || 0) + (l.requiredNew || 0) + (l.requiredMixed || 0);
+      return {
+        ...l,
+        requiredExperienced: 0,
+        requiredNew: 0,
+        requiredMixed: Math.max(1, total),
+      };
+    };
+    setLocations(prev => prev.map(convert));
+    setRegionPool(prev => prev.map(convert));
+  };
+
+  const handleSetAllPersonnelNF = () => {
+    setPersonnel(prev => prev.map(p => ({ ...p, experience: 'N/F' })));
+  };
+
+  const handleAddCustomRegion = () => {
+    const trimmed = customRegionName.trim();
+    if (!trimmed) return;
+    const newLoc: Location = isPilot
+      ? {
+          id: `reg-custom-${Date.now()}`,
+          name: trimmed,
+          requiredExperienced: 0,
+          requiredNew: 0,
+          requiredMixed: 2,
+        }
+      : {
+          id: `reg-custom-${Date.now()}`,
+          name: trimmed,
+          requiredExperienced: 1,
+          requiredNew: 0,
+          requiredMixed: 0,
+        };
+    setRegionPool(prev => [...prev, newLoc]);
+    setLocations(prev => [...prev, newLoc]);
+    setCustomRegionName('');
+  };
+
+  const canProceedFromStep = (currentStep: number): boolean => {
+    if (currentStep === 1) return Boolean(department);
+    if (currentStep === 2) return Boolean(personnelType);
+    if (currentStep === 3) return personnel.length > 0;
+    if (currentStep === 4) return locations.length > 0;
+    if (currentStep === 5) {
+      return (
+        personnel.length > 0 &&
+        locations.length > 0 &&
+        Boolean(conditions.startDate) &&
+        Boolean(conditions.endDate) &&
+        conditions.endDate >= conditions.startDate
+      );
+    }
+    return true;
+  };
+
+  const handleNext = () => {
+    if (step === 2) {
+      setLocations(prev =>
+        normalizeLocationsForType(
+          prev.length > 0 ? prev : getRegionsForDepartment(activeDept, activeType),
+          activeType,
+          activeDept
+        )
+      );
+      setRegionPool(prev => normalizeLocationsForType(prev, activeType, activeDept));
+    }
+    if (step === 3 && locations.length === 0) {
+      setLocations(getRegionsForDepartment(activeDept, activeType));
+    }
+    if (step < 5 && canProceedFromStep(step)) {
+      setStep(step + 1);
+    }
+  };
+
+  const handleBack = () => {
+    if (step > 1) setStep(step - 1);
+  };
+
+  const handleFinish = () => {
+    if (!department || !personnelType) return;
+    if (!canProceedFromStep(5)) return;
+    onCompleteAndGenerate(department, personnelType, personnel, locations, conditions);
+  };
+
+  const totalDailyExp = locations.reduce((sum, l) => sum + (l.requiredExperienced || 0), 0);
+  const totalDailyNew = locations.reduce((sum, l) => sum + (l.requiredNew || 0), 0);
+  const totalDailyMixed = locations.reduce((sum, l) => sum + (l.requiredMixed || 0), 0);
+
+  return (
+    <div className="max-w-6xl mx-auto w-full py-4 space-y-6">
+      {/* Progress Stepper */}
+      <nav aria-label="Kurulum adımları" className="bg-white border border-slate-200 rounded-xl px-6 py-4">
+        <ol className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+          {STEPS.map(item => {
+            const isActive = step === item.id;
+            const isCompleted = step > item.id;
+            const isClickable = item.id < step || (item.id === step) || (item.id === step + 1 && canProceedFromStep(step));
+            return (
+              <li key={item.id}>
+                <button
+                  type="button"
+                  disabled={!isClickable}
+                  onClick={() => isClickable && setStep(item.id)}
+                  className={`w-full flex items-center gap-2.5 text-left px-3 py-2 rounded-lg border transition-colors ${
+                    isActive
+                      ? 'bg-indigo-50 border-indigo-200 text-indigo-900'
+                      : isCompleted
+                      ? 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                      : 'bg-white border-transparent text-slate-400 cursor-not-allowed'
+                  }`}
+                >
+                  <span
+                    className={`w-6 h-6 rounded-md flex items-center justify-center text-xs font-mono font-semibold shrink-0 ${
+                      isActive
+                        ? 'bg-indigo-600 text-white'
+                        : isCompleted
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-slate-100 text-slate-500'
+                    }`}
+                  >
+                    {isCompleted ? <Check className="w-3.5 h-3.5" /> : `0${item.id}`}
+                  </span>
+                  <span className="text-xs font-semibold truncate">{item.label}</span>
+                </button>
+              </li>
+            );
+          })}
+        </ol>
+      </nav>
+
+      {/* Main Step Surface */}
+      <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-6">
+        {/* STEP 1: BÖLÜM SEÇİMİ */}
+        {step === 1 && (
+          <div className="space-y-6">
+            <div className="border-b border-slate-100 pb-4">
+              <div className="text-xs font-medium text-indigo-600 mb-1">Adım 01 / 05</div>
+              <h2 className="text-xl font-bold text-slate-900">Hava Aracı Bölümü Seçimi</h2>
+              <p className="text-sm text-slate-500 mt-1">
+                Görev çizelgesinin hazırlanacağı hava aracı filosunu seçin.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+              {DEPARTMENTS.map(dept => {
+                const selected = department === dept.id;
+                return (
+                  <button
+                    key={dept.id}
+                    type="button"
+                    onClick={() => handleSelectDepartment(dept.id)}
+                    className={`text-left p-6 rounded-xl border transition-all flex flex-col justify-between gap-4 ${
+                      selected
+                        ? 'border-indigo-600 bg-indigo-50/50 ring-2 ring-indigo-600/20'
+                        : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/50'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between">
+                      <div
+                        className={`p-2.5 rounded-lg ${
+                          selected ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        <Plane className="w-5 h-5" />
+                      </div>
+                      {selected && (
+                        <span className="text-xs font-semibold text-indigo-700 flex items-center gap-1">
+                          <Check className="w-4 h-4" /> Seçildi
+                        </span>
+                      )}
+                    </div>
+                    <div>
+                      <h3 className="text-lg font-bold text-slate-900">{dept.title}</h3>
+                      <p className="text-xs font-medium text-slate-600 mt-0.5">{dept.subtitle}</p>
+                      <p className="text-xs text-slate-500 mt-2 leading-relaxed">{dept.description}</p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* STEP 2: PERSONEL TÜRÜ SEÇİMİ */}
+        {step === 2 && (
+          <div className="space-y-6">
+            <div className="border-b border-slate-100 pb-4">
+              <div className="text-xs font-medium text-indigo-600 mb-1">
+                Adım 02 / 05 · {activeDept}
+              </div>
+              <h2 className="text-xl font-bold text-slate-900">Personel Türü Seçimi</h2>
+              <p className="text-sm text-slate-500 mt-1">
+                Planlama yapılacak kadro türünü belirleyin; görev rolleri ve katsayı tanımları buna göre hazırlanır.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {PERSONNEL_TYPES.map(type => {
+                const selected = personnelType === type.id;
+                const roleList = Object.keys(getRoleDefinitions(type.id));
+                return (
+                  <button
+                    key={type.id}
+                    type="button"
+                    onClick={() => handleSelectPersonnelType(type.id)}
+                    className={`text-left p-6 rounded-xl border transition-all flex flex-col justify-between gap-4 ${
+                      selected
+                        ? 'border-indigo-600 bg-indigo-50/50 ring-2 ring-indigo-600/20'
+                        : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/50'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between">
+                      <div
+                        className={`p-2.5 rounded-lg ${
+                          selected ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        <Users className="w-5 h-5" />
+                      </div>
+                      {selected && (
+                        <span className="text-xs font-semibold text-indigo-700 flex items-center gap-1">
+                          <Check className="w-4 h-4" /> Seçildi
+                        </span>
+                      )}
+                    </div>
+                    <div>
+                      <h3 className="text-lg font-bold text-slate-900">{type.title}</h3>
+                      <p className="text-xs text-slate-500 mt-1 leading-relaxed">{type.description}</p>
+                      <div className="mt-4 pt-3 border-t border-slate-200/70 text-xs text-slate-600">
+                        <span className="font-semibold text-slate-700">Tanımlı Görevler: </span>
+                        {roleList.join(' · ')}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* STEP 3: CANLI YOKLAMA, ÖRNEK BOŞ ŞABLON İNDİRME VE PERSONEL YÜKLEME */}
+        {step === 3 && (
+          <div className="space-y-6">
+            <div className="border-b border-slate-100 pb-4">
+              <div className="text-xs font-medium text-indigo-600 mb-1">
+                Adım 03 / 05 · {activeDept} · {activeType}
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <h2 className="text-xl font-bold text-slate-900">
+                  Canlı Yoklama Bağlantısı ve Personel Listesi
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setShowYoklamaInfo(!showYoklamaInfo)}
+                  className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <span>Yoklama Bilgileri</span>
+                  {showYoklamaInfo ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                </button>
+              </div>
+              {showYoklamaInfo && (
+                <p className="text-sm text-slate-500 mt-2 p-3 bg-slate-50 rounded-lg border border-slate-200">
+                  Pilot ve Teknisyen yoklama sistemlerinden <code className="font-mono text-slate-700">"Personel"</code> sayfası (C: İsim Soyisim, E: AT-802 / T-70 / Bell-429 ve Görev) canlı çekilir; eklendikçe/çıkarıldıkça otomatik güncellenir.
+                </p>
+              )}
+            </div>
+
+            {/* Download Template Panel */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {/* Download Template Panel */}
+              <div className="border border-slate-200 rounded-xl p-5 bg-slate-50/50 flex flex-col justify-between gap-4">
+                <div>
+                  <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                    <FileSpreadsheet className="w-4 h-4 text-indigo-600" />
+                    1. Örnek Boş Şablonu İndir
+                  </div>
+                  <p className="text-xs text-slate-600 mt-2 leading-relaxed">
+                    İndirilecek şablonda <strong>Sıra No</strong> ve <strong>Personel Adı</strong> sütunları hazır bulunur. Listeyi Excel veya CSV olarak doldurup sağ taraftan yükleyebilirsiniz.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => downloadPersonnelTemplate(activeDept, activeType, 'xlsx')}
+                    className="px-4 py-2 bg-white border border-slate-300 hover:border-indigo-400 hover:text-indigo-700 text-slate-800 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-4 h-4" />
+                    Excel Şablonu İndir (.xlsx)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => downloadPersonnelTemplate(activeDept, activeType, 'csv')}
+                    className="px-4 py-2 bg-white border border-slate-300 hover:border-indigo-400 hover:text-indigo-700 text-slate-700 rounded-lg text-xs font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-4 h-4" />
+                    CSV İndir (.csv)
+                  </button>
+                </div>
+              </div>
+
+              {/* Upload List Panel */}
+              <div className="border border-slate-200 rounded-xl p-5 bg-slate-50/50 flex flex-col justify-between gap-4">
+                <div>
+                  <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                    <Upload className="w-4 h-4 text-indigo-600" />
+                    2. Dosyadan Yükle veya Örnek Liste Doldur
+                  </div>
+                  <p className="text-xs text-slate-600 mt-2 leading-relaxed">
+                    Hazırladığınız <code className="font-mono text-slate-800">.xlsx</code>,{' '}
+                    <code className="font-mono text-slate-800">.xls</code> veya{' '}
+                    <code className="font-mono text-slate-800">.csv</code> dosyasını seçin ya da hızlı test için örnek listeyi yükleyin.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".xlsx,.xls,.csv"
+                    onChange={handleFileUpload}
+                    className="hidden"
+                    id="personnel-file-upload"
+                  />
+                  <label
+                    htmlFor="personnel-file-upload"
+                    className="cursor-pointer px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Upload className="w-4 h-4" />
+                    Dosya Seç ve Yükle
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleLoadSampleList}
+                    className="px-4 py-2 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Sistem Listesini Yenile
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {uploadError && (
+              <div className="flex items-center gap-2 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{uploadError}</span>
+              </div>
+            )}
+
+            {/* Loaded / Editable Personnel List Preview */}
+            <div className="border border-slate-200 rounded-xl overflow-hidden">
+              <div className="bg-slate-50 px-4 py-3 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="text-xs font-semibold text-slate-800">
+                  Aktif Personel Listesi ({personnel.length} Kişi)
+                  {uploadedFileName && (
+                    <span className="font-normal text-slate-500 ml-2">· {uploadedFileName}</span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={newPersonName}
+                    onChange={e => setNewPersonName(e.target.value)}
+                    onKeyDown={e => e.key === 'Enter' && handleAddManualPerson()}
+                    placeholder="Manuel personel adı..."
+                    className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white outline-none focus:border-indigo-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddManualPerson}
+                    disabled={!newPersonName.trim()}
+                    className="px-3 py-1.5 bg-slate-900 text-white rounded-lg text-xs font-medium hover:bg-slate-800 disabled:opacity-40 flex items-center gap-1 whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Ekle
+                  </button>
+                </div>
+              </div>
+
+              {personnel.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-500">
+                  Henüz personel listesi yok. Canlı yoklamadan otomatik çekilmesini bekleyebilir, şablon dosyanızı yükleyebilir veya yukarıdan manuel ekleme yapabilirsiniz.
+                </div>
+              ) : (
+                <div className="max-h-72 overflow-y-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="bg-slate-50 text-slate-600 sticky top-0 border-b border-slate-200">
+                      <tr>
+                        <th className="py-2.5 px-4 font-semibold w-24">Sıra No</th>
+                        <th className="py-2.5 px-4 font-semibold">Personel Adı</th>
+                        <th className="py-2.5 px-4 font-semibold w-56">Görevi ({activeType})</th>
+                        <th className="py-2.5 px-4 font-semibold text-right w-20">İşlem</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {personnel.map(p => (
+                        <tr key={p.id} className="hover:bg-slate-50/70">
+                          <td className="py-2 px-4 font-mono tabular-nums text-slate-600">
+                            <input
+                              type="number"
+                              min={1}
+                              value={p.orderNo}
+                              onChange={e =>
+                                handleUpdatePerson(p.id, 'orderNo', Math.max(1, parseInt(e.target.value) || 1))
+                              }
+                              className="w-14 px-2 py-1 border border-slate-200 rounded text-xs font-mono tabular-nums bg-white"
+                            />
+                          </td>
+                          <td className="py-2 px-4">
+                            <input
+                              type="text"
+                              value={p.name}
+                              onChange={e => handleUpdatePerson(p.id, 'name', e.target.value)}
+                              className="w-full px-2 py-1 border border-transparent hover:border-slate-200 focus:border-indigo-500 rounded font-medium text-slate-800 bg-transparent focus:bg-white outline-none"
+                            />
+                          </td>
+                          <td className="py-2 px-4">
+                            <select
+                              value={p.role}
+                              onChange={e => handleUpdatePerson(p.id, 'role', e.target.value)}
+                              className={`w-full px-2 py-1 border border-slate-200 rounded-md text-xs font-medium bg-white outline-none focus:border-indigo-500 ${
+                                ROLE_COLORS[p.role]
+                                  ? ROLE_COLORS[p.role].split(' ').find(c => c.startsWith('text-')) ||
+                                    'text-slate-700'
+                                  : 'text-slate-700'
+                              }`}
+                            >
+                              {Object.keys(roleDefinitions)
+                                .filter(
+                                  role =>
+                                    role !== 'Öğrenci Pilot' ||
+                                    activeDept === 'AT-802' ||
+                                    activeDept === 'TÜMÜ' ||
+                                    p.role === 'Öğrenci Pilot'
+                                )
+                                .map(role => (
+                                  <option key={role} value={role}>
+                                    {role}
+                                  </option>
+                                ))}
+                            </select>
+                          </td>
+                          <td className="py-2 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() => handleRemovePerson(p.id)}
+                              className="text-slate-400 hover:text-red-600 p-1 transition-colors"
+                              title="Listeden çıkar"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {studentPilotCount > 0 && (
+              <div className="p-3.5 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900 flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-bold">Karain Eğitim Merkezi ({studentPilotCount} Öğrenci Pilot):</span>{' '}
+                  Seçilen Öğrenci Pilotlar için yalnızca <strong>Antalya</strong> görevi yazılır; planlama sezon boyunca{' '}
+                  <strong>14 Gün Antalya Görevi → FMI → 14 Gün Antalya Görevi → FMI</strong> döngüsüyle ilerler.
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* STEP 4: BÖLGE SAYISI VE BÖLGELERİN SEÇİMİ */}
+        {step === 4 && (
+          <div className="space-y-6">
+            <div className="border-b border-slate-100 pb-4">
+              <div className="text-xs font-medium text-indigo-600 mb-1">
+                Adım 04 / 05 · {activeDept} · {activeType} ({personnel.length} Personel)
+              </div>
+              <h2 className="text-xl font-bold text-slate-900">Bölge Sayısı ve Görev Bölgeleri Seçimi</h2>
+              <p className="text-sm text-slate-500 mt-1">
+                Kaç bölgede nöbet/görev yürütüleceğini belirleyin ve aktif üslerin günlük personel ihtiyacını ayarlayın.
+              </p>
+            </div>
+
+            {/* Quick Region Count Selector */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 bg-slate-50 border border-slate-200 rounded-xl">
+              <div>
+                <div className="text-xs font-semibold text-slate-800">Aktif Bölge Sayısı</div>
+                <div className="text-xs text-slate-500 mt-0.5">
+                  Hızlı seçim yapabilir veya aşağıdan tek tek bölge işaretleyebilirsiniz.
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 bg-white p-1 rounded-lg border border-slate-200">
+                {regionPool.map((_, idx) => {
+                  const num = idx + 1;
+                  return (
+                    <button
+                      key={num}
+                      type="button"
+                      onClick={() => handleSelectRegionCount(num)}
+                      className={`px-3 py-1.5 rounded-md text-xs font-mono font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                        locations.length === num
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      {num} Bölge
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {!isPilot && (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-xs">
+                <span className="text-slate-600">
+                  Tecrübe ayrımı yoksa veya karma ekip planlanacaksa{' '}
+                  <strong className="text-slate-800">N/F (Bilgi Yok / Karma)</strong> sütununu kullanabilirsiniz.
+                </span>
+                <button
+                  type="button"
+                  onClick={handleConvertAllRegionsToMixed}
+                  className="px-3 py-1.5 bg-white border border-slate-300 hover:border-indigo-400 hover:text-indigo-700 text-slate-700 rounded-lg font-medium transition-colors whitespace-nowrap shrink-0"
+                >
+                  Tüm Bölgeleri N/F (Karma) Yap
+                </button>
+              </div>
+            )}
+
+            {/* Regions List */}
+            <div className="border border-slate-200 rounded-xl overflow-hidden overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                  <tr>
+                    <th className="py-3 px-4 font-semibold w-12 text-center">Seç</th>
+                    <th className="py-3 px-4 font-semibold">Bölge Adı</th>
+                    {isPilot ? (
+                      <th className="py-3 px-4 font-semibold text-center w-40">
+                        Günlük Pilot (Kişi)
+                      </th>
+                    ) : (
+                      <>
+                        <th className="py-3 px-4 font-semibold text-center w-28">
+                          Günlük Tecrübeli
+                        </th>
+                        {showTechNewColumn && (
+                          <th className="py-3 px-4 font-semibold text-center w-28">Günlük Yeni</th>
+                        )}
+                        <th className="py-3 px-4 font-semibold text-center w-36">
+                          N/F (Bilgi Yok / Karma)
+                        </th>
+                      </>
+                    )}
+                    <th className="py-3 px-4 font-semibold text-center w-40">
+                      Bölge Gün Görev Sayısı
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {regionPool.map(region => {
+                    const activeLoc = locations.find(l => l.id === region.id);
+                    const isChecked = Boolean(activeLoc);
+                    const currentSource = activeLoc || region;
+                    const isStandby = isBell429StandbyRegion(region);
+                    const regionDutyDays =
+                      currentSource.rotationDays ?? (isStandby ? 7 : conditions.rotationDays);
+
+                    return (
+                      <tr
+                        key={region.id}
+                        className={isChecked ? 'bg-white' : 'bg-slate-50/50 text-slate-400'}
+                      >
+                        <td className="py-3 px-4 text-center">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => handleToggleRegion(region)}
+                            className="w-4 h-4 text-indigo-600 border-slate-300 rounded focus:ring-indigo-500 cursor-pointer"
+                          />
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="flex items-center gap-2 font-semibold text-sm text-slate-800">
+                            <MapPin
+                              className={`w-4 h-4 shrink-0 ${
+                                isChecked
+                                  ? isStandby
+                                    ? 'text-amber-600'
+                                    : 'text-indigo-600'
+                                  : 'text-slate-300'
+                              }`}
+                            />
+                            <div>
+                              <span className={isChecked ? 'text-slate-900' : 'text-slate-400'}>
+                                {region.name}
+                              </span>
+                              {isStandby && (
+                                <span className="ml-2 text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
+                                  Bell-429 · 7 Gün Bekleme
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                        {isPilot ? (
+                          <td className="py-3 px-4 text-center">
+                            <input
+                              type="number"
+                              min={0}
+                              disabled={!isChecked}
+                              value={
+                                (currentSource.requiredMixed || 0) > 0
+                                  ? currentSource.requiredMixed
+                                  : Math.max(
+                                      1,
+                                      (currentSource.requiredExperienced || 0) +
+                                        (currentSource.requiredNew || 0)
+                                    )
+                              }
+                              onChange={e =>
+                                handleUpdateLocationSlots(
+                                  region.id,
+                                  'requiredMixed',
+                                  parseInt(e.target.value)
+                                )
+                              }
+                              className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
+                            />
+                          </td>
+                        ) : (
+                          <>
+                            <td className="py-3 px-4 text-center">
+                              <input
+                                type="number"
+                                min={0}
+                                disabled={!isChecked}
+                                value={currentSource.requiredExperienced}
+                                onChange={e =>
+                                  handleUpdateLocationSlots(
+                                    region.id,
+                                    'requiredExperienced',
+                                    parseInt(e.target.value)
+                                  )
+                                }
+                                className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
+                              />
+                            </td>
+                            {showTechNewColumn && (
+                              <td className="py-3 px-4 text-center">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  disabled={!isChecked}
+                                  value={currentSource.requiredNew}
+                                  onChange={e =>
+                                    handleUpdateLocationSlots(
+                                      region.id,
+                                      'requiredNew',
+                                      parseInt(e.target.value)
+                                    )
+                                  }
+                                  className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
+                                />
+                              </td>
+                            )}
+                            <td className="py-3 px-4 text-center">
+                              <input
+                                type="number"
+                                min={0}
+                                disabled={!isChecked}
+                                value={currentSource.requiredMixed || 0}
+                                onChange={e =>
+                                  handleUpdateLocationSlots(
+                                    region.id,
+                                    'requiredMixed',
+                                    parseInt(e.target.value)
+                                  )
+                                }
+                                className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
+                              />
+                            </td>
+                          </>
+                        )}
+                        <td className="py-3 px-4 text-center">
+                          <div className="inline-flex items-center gap-1.5">
+                            <input
+                              type="number"
+                              min={3}
+                              max={30}
+                              disabled={!isChecked}
+                              value={regionDutyDays}
+                              onChange={e =>
+                                handleUpdateLocationSlots(
+                                  region.id,
+                                  'rotationDays',
+                                  parseInt(e.target.value)
+                                )
+                              }
+                              className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
+                            />
+                            <span className="text-[11px] text-slate-400">gün</span>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Add custom region & summary */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-1">
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={customRegionName}
+                  onChange={e => setCustomRegionName(e.target.value)}
+                  onKeyDown={e => e.key === 'Enter' && handleAddCustomRegion()}
+                  placeholder="Ek bölge ekle (örn. Bursa)..."
+                  className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white outline-none focus:border-indigo-500"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddCustomRegion}
+                  disabled={!customRegionName.trim()}
+                  className="px-3 py-2 bg-slate-900 text-white rounded-lg text-xs font-medium hover:bg-slate-800 disabled:opacity-40 flex items-center gap-1 whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Bölge Ekle
+                </button>
+              </div>
+              <div className="text-xs text-slate-600 font-mono tabular-nums">
+                Seçili: <strong className="text-slate-900">{locations.length} Bölge</strong> · Günlük İhtiyaç:{' '}
+                {isPilot ? (
+                  <strong className="text-indigo-700">{totalDailyMixed} Pilot</strong>
+                ) : (
+                  <strong className="text-indigo-700">
+                    {totalDailyExp} Tecrübeli
+                    {showTechNewColumn ? ` + ${totalDailyNew} Yeni` : ''}
+                    {totalDailyMixed > 0 ? ` + ${totalDailyMixed} N/F (Karma)` : ''}
+                  </strong>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* STEP 5: KOŞULLAR, KATSAYILAR VE SEZON TARİHLERİ */}
+        {step === 5 && (
+          <div className="space-y-6">
+            <div className="border-b border-slate-100 pb-4">
+              <div className="text-xs font-medium text-indigo-600 mb-1">
+                Adım 05 / 05 · {activeDept} · {activeType} · {locations.length} Bölge
+              </div>
+              <h2 className="text-xl font-bold text-slate-900">
+                Koşullar, Katsayılar ve Sezon Tarihleri
+              </h2>
+              <p className="text-sm text-slate-500 mt-1">
+                Yüklenen listedeki her personelin görevini, Görev ve Ankara katsayılarını, sezon tarihlerini ve geçmiş program kurallarını belirleyin.
+              </p>
+            </div>
+
+            {/* Date Range & Live Calculation Metrics */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div className="lg:col-span-5 grid grid-cols-2 gap-3 p-4 bg-slate-50 border border-slate-200 rounded-xl">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                    Sezon Başlangıcı
+                  </label>
+                  <input
+                    type="date"
+                    value={conditions.startDate}
+                    onChange={e =>
+                      setConditions(prev => ({ ...prev, startDate: e.target.value }))
+                    }
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono bg-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                    Sezon Bitişi
+                  </label>
+                  <input
+                    type="date"
+                    value={conditions.endDate}
+                    min={conditions.startDate}
+                    onChange={e =>
+                      setConditions(prev => ({ ...prev, endDate: e.target.value }))
+                    }
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono bg-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="p-3.5 bg-white border border-slate-200 rounded-xl">
+                  <div className="text-xs text-slate-500">Sezon Süresi</div>
+                  <div className="text-lg font-bold text-slate-900 font-mono tabular-nums mt-1">
+                    {targetStats.totalSeasonDays} Gün
+                  </div>
+                </div>
+                <div className="p-3.5 bg-white border border-slate-200 rounded-xl">
+                  <div className="text-xs text-slate-500">Günlük İhtiyaç</div>
+                  <div className="text-lg font-bold text-slate-900 font-mono tabular-nums mt-1">
+                    {targetStats.dailyTotalSlots} Kişi
+                  </div>
+                </div>
+                <div className="p-3.5 bg-indigo-50/60 border border-indigo-200 rounded-xl">
+                  <div className="text-xs text-indigo-700 font-medium">1.0 Baz Hedef</div>
+                  <div className="text-lg font-bold text-indigo-900 font-mono tabular-nums mt-1">
+                    ~{Math.round(targetStats.baseDutyDays)} Gün
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Historical Program Rules & Sub-Conditions */}
+            <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
+                  <SlidersHorizontal className="w-4 h-4 text-indigo-600" />
+                  Alt Koşullar: Görev Başlangıcı, FMI ve Dağılım Kuralları
+                </div>
+                <span className="text-[11px] font-medium text-slate-500">
+                  Kapalı devre mantıksal dağıtım motoru
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Görev Günü Hangi Gün Başlar
+                  </label>
+                  <select
+                    value={conditions.dutyStartDayOfWeek ?? 1}
+                    onChange={e =>
+                      setConditions(prev => ({
+                        ...prev,
+                        dutyStartDayOfWeek: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-medium text-slate-800 bg-white focus:border-indigo-500 outline-none"
+                  >
+                    {WEEKDAY_OPTIONS.map(opt => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Standart Görev Süresi (Gün)
+                  </label>
+                  <input
+                    type="number"
+                    min={3}
+                    max={30}
+                    value={conditions.rotationDays}
+                    onChange={e =>
+                      setConditions(prev => ({
+                        ...prev,
+                        rotationDays: Math.max(3, parseInt(e.target.value) || 14),
+                      }))
+                    }
+                    className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-mono tabular-nums bg-white"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Görev Bitişi FMI Süresi (Gün)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={14}
+                    value={conditions.fmiDays}
+                    onChange={e =>
+                      setConditions(prev => ({
+                        ...prev,
+                        fmiDays: Math.max(0, parseInt(e.target.value) || 0),
+                      }))
+                    }
+                    className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-mono tabular-nums bg-white"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    FMI Dönüşü En Az Ankara (Gün)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={14}
+                    disabled={!conditions.requireAnkaraAfterFmi}
+                    value={conditions.minAnkaraDaysAfterFmi ?? 1}
+                    onChange={e =>
+                      setConditions(prev => ({
+                        ...prev,
+                        minAnkaraDaysAfterFmi: Math.max(1, parseInt(e.target.value) || 1),
+                      }))
+                    }
+                    className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-mono tabular-nums bg-white disabled:bg-slate-100 disabled:text-slate-400"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-200">
+                <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer p-2.5 rounded-lg bg-white border border-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(conditions.requireAnkaraAfterFmi)}
+                    onChange={e =>
+                      setConditions(prev => ({
+                        ...prev,
+                        requireAnkaraAfterFmi: e.target.checked,
+                      }))
+                    }
+                    className="mt-0.5 w-4 h-4 text-indigo-600 rounded border-slate-300"
+                  />
+                  <span>
+                    <strong className="block text-slate-900">
+                      Her FMI Dönüşü Ankara Mesai Zorunlu
+                    </strong>
+                    FMI dinlenmesi biten personel, en az seçilen gün kadar Ankara mesaisi yaptıktan sonra yeni saha görevine gönderilir.
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer p-2.5 rounded-lg bg-white border border-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={conditions.equalizeStandardPersonnel !== false}
+                    onChange={e =>
+                      setConditions(prev => ({
+                        ...prev,
+                        equalizeStandardPersonnel: e.target.checked,
+                      }))
+                    }
+                    className="mt-0.5 w-4 h-4 text-indigo-600 rounded border-slate-300"
+                  />
+                  <span>
+                    <strong className="block text-slate-900">
+                      1.0 / 1.0 Eşit Görev Dağılımı (Zorunlu)
+                    </strong>
+                    Katsayıları değişmeyen (1.0 / 1.0) ve ikincil sorumluluğu bulunmayan personel arasında görev günleri eşit dağıtılır.
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer p-2.5 rounded-lg bg-white border border-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={conditions.staggeredStart}
+                    onChange={e =>
+                      setConditions(prev => ({ ...prev, staggeredStart: e.target.checked }))
+                    }
+                    className="mt-0.5 w-4 h-4 text-indigo-600 rounded border-slate-300"
+                  />
+                  <span>
+                    <strong className="block text-slate-900">Bindirmeli Rotasyon</strong>
+                    İlk grupta ekipler kademeli devir yapacak şekilde yarı süreli başlangıç uygular.
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer p-2.5 rounded-lg bg-white border border-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={conditions.protectSpecialRolesOnFirstShift}
+                    onChange={e =>
+                      setConditions(prev => ({
+                        ...prev,
+                        protectSpecialRolesOnFirstShift: e.target.checked,
+                      }))
+                    }
+                    className="mt-0.5 w-4 h-4 text-indigo-600 rounded border-slate-300"
+                  />
+                  <span>
+                    <strong className="block text-slate-900">İlk Grup Yönetici Koruması</strong>
+                    Katsayısı &lt; 1.0 olanlar ilk başlangıçta sahaya çıkmaz.
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer p-2.5 rounded-lg bg-white border border-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={conditions.requireSecondaryRoleAnkaraPresence !== false}
+                    onChange={e =>
+                      setConditions(prev => ({
+                        ...prev,
+                        requireSecondaryRoleAnkaraPresence: e.target.checked,
+                      }))
+                    }
+                    className="mt-0.5 w-4 h-4 text-indigo-600 rounded border-slate-300"
+                  />
+                  <span>
+                    <strong className="block text-slate-900">
+                      İkincil Görevlilerde En Az 1 Kişi Ankara Mesai Şartı
+                    </strong>
+                    Düz pilot / teknisyen dışındaki rollerde (Başpilot, Müdür, Harekat ve Kalite, Daire Bşk. Yrd., Tip Şefi vb.) her gün en az 1 kişi Ankara mesaide bırakılır.
+                  </span>
+                </label>
+
+                {!isPilot && (
+                  <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer p-2.5 rounded-lg bg-white border border-slate-200">
+                    <input
+                      type="checkbox"
+                      checked={conditions.requireTechMaintenanceAnkaraRotation !== false}
+                      onChange={e =>
+                        setConditions(prev => ({
+                          ...prev,
+                          requireTechMaintenanceAnkaraRotation: e.target.checked,
+                        }))
+                      }
+                      className="mt-0.5 w-4 h-4 text-indigo-600 rounded border-slate-300"
+                    />
+                    <span>
+                      <strong className="block text-slate-900">
+                        Bakım Yönetimi / Yer Destek / Takımhane Devir Daim Şartı
+                      </strong>
+                      Bu görevlerden birden fazla kişi seçilirse en az 1 kişi Ankara&apos;da kalacak şekilde kendi aralarında devir daim yapar.
+                    </span>
+                  </label>
+                )}
+
+                {!isPilot && (activeDept === 'Bell-429' || activeDept === 'TÜMÜ') && (
+                  <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer p-2.5 rounded-lg bg-white border border-cyan-200">
+                    <input
+                      type="checkbox"
+                      checked={conditions.bell429TechSupport4DayFmi !== false}
+                      onChange={e =>
+                        setConditions(prev => ({
+                          ...prev,
+                          bell429TechSupport4DayFmi: e.target.checked,
+                        }))
+                      }
+                      className="mt-0.5 w-4 h-4 text-cyan-600 rounded border-slate-300"
+                    />
+                    <span>
+                      <strong className="block text-slate-900">
+                        Teknisyen Bell-429 5 Gün Destekleme Sonrası 4 Gün FMI + Pazartesi Mesai
+                      </strong>
+                      İzmir ve Antalya 5 günlük destekleme görev yerinden hemen sonra FMI başlatana 4 gün FMI izni verilir ve Pazartesi mesaiye katılır.
+                    </span>
+                  </label>
+                )}
+              </div>
+
+              <div className="pt-2 border-t border-slate-200 flex items-center justify-between">
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={conditions.includePreviousDutyBalance}
+                    onChange={e =>
+                      setConditions(prev => ({
+                        ...prev,
+                        includePreviousDutyBalance: e.target.checked,
+                      }))
+                    }
+                    className="w-4 h-4 text-indigo-600 rounded border-slate-300"
+                  />
+                  <span>
+                    Geçmiş program / önceki dönem görev günlerini dengeleme hesabına dahil et
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            {/* Bell-429 Görev Koşulu Seçimi (Koşul 1 / Koşul 2) */}
+            {(activeDept === 'Bell-429' || activeDept === 'TÜMÜ') && (
+              <div className="p-4 bg-white border border-indigo-200 rounded-xl space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-bold text-slate-900">
+                      Bell-429 {activeType} Görev Koşulu Seçimi (Koşul 1 / Koşul 2)
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      {isPilot
+                        ? 'Bölge yerleşik pilotlarının (Muğla-Ula, İzmir, Antalya) bindirmeli açılış ve devir düzenini seçin.'
+                        : 'Bölge yerleşik teknisyenlerinin (Antalya: Dursun Şimşek, İzmir: Ümit Naillioğlu) görev ve 5 günlük destekleme düzenini seçin.'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {(
+                    [
+                      {
+                        mode: 'KOSUL_1' as Bell429PilotConditionMode,
+                        title: 'Koşul 1 — Mevcut Standart Dağılım',
+                        desc: `Tüm Bell-429 ${isPilot ? 'pilotları' : 'teknisyenleri'} standart Ankara merkezli rotasyon ve eşit/katsayılı dağılım kuralları ile planlanır.`,
+                      },
+                      {
+                        mode: 'KOSUL_2' as Bell429PilotConditionMode,
+                        title: isPilot
+                          ? 'Koşul 2 — Bölge Yerleşik Pilot Bindirme Devri'
+                          : 'Koşul 2 — Bölge Yerleşik Teknisyen + 5 Gün Destekleme',
+                        desc: isPilot
+                          ? 'Muğla-Ula (Hakan Kozlu, Bilge Erdoğan), İzmir (Gürhan Aydın, Serhat İvecan) ve Antalya (Yücel Kıvrak, Adem Bilgin) pilotları bindirme kuralı ile çalışır: ilk kişi 1 hafta, diğer kişi 2 hafta görev yapar; sonrasında 2 haftalık periyotlarla birbirini değiştirir.'
+                          : 'Dursun Şimşek (Antalya) ve Ümit Naillioğlu (İzmir) 2 hafta görev yapar, ardından 5 gün FMI dinlenmesine geçtiklerinde Ankara’dan çıkan diğer Bell-429 teknisyeni 5 günlük destekleme görevi yapar.',
+                      },
+                    ]
+                  ).map(opt => {
+                    const currentMode = conditions.bell429PilotConditionMode || 'KOSUL_1';
+                    const selected = currentMode === opt.mode;
+                    return (
+                      <label
+                        key={opt.mode}
+                        className={`flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer transition-colors text-xs ${
+                          selected
+                            ? 'bg-indigo-50/70 border-indigo-400 text-slate-900'
+                            : 'bg-slate-50/60 border-slate-200 text-slate-600 hover:bg-slate-50'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="bell429PilotConditionMode"
+                          checked={selected}
+                          onChange={() =>
+                            setConditions(prev => ({
+                              ...prev,
+                              bell429PilotConditionMode: opt.mode,
+                            }))
+                          }
+                          className="mt-0.5 w-4 h-4 text-indigo-600 border-slate-300"
+                        />
+                        <span>
+                          <strong className="block text-slate-900 mb-0.5">{opt.title}</strong>
+                          <span className="leading-relaxed">{opt.desc}</span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Bell-429 Özel Koşul: Ankara 1 & 2 Bekleme Ekibi Seçimi */}
+            {(activeDept === 'Bell-429' || activeDept === 'TÜMÜ') && (
+              <div className="p-4 bg-white border border-amber-200 rounded-xl space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-bold text-slate-900">
+                      Bell-429 Özel Koşul: Ankara 1 &amp; Ankara 2 Bekleme Ekibi ({activeType})
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Ankara mesaide olan seçili Bell-429 personeli 7 günlük Ankara 1 / Ankara 2 Bekleme görevine atanır. Seçim boş bırakılırsa uygun tüm kadro dahil edilir.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConditions(prev => ({
+                          ...prev,
+                          bell429StandbyPersonnelIds: personnel.map(p => p.id),
+                        }))
+                      }
+                      className="px-2.5 py-1 text-[11px] font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-md transition-colors"
+                    >
+                      Tümünü Seç
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConditions(prev => ({
+                          ...prev,
+                          bell429StandbyPersonnelIds: personnel
+                            .filter(p => Math.abs((p.workloadFactor || 0) - 1) < 0.01)
+                            .map(p => p.id),
+                        }))
+                      }
+                      className="px-2.5 py-1 text-[11px] font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-md transition-colors"
+                    >
+                      Sadece 1.0 / 1.0
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConditions(prev => ({
+                          ...prev,
+                          bell429StandbyPersonnelIds: [],
+                        }))
+                      }
+                      className="px-2.5 py-1 text-[11px] font-medium bg-white border border-slate-200 hover:bg-slate-50 text-slate-600 rounded-md transition-colors"
+                    >
+                      Temizle
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-44 overflow-y-auto p-1">
+                  {[...personnel]
+                    .sort((a, b) => a.orderNo - b.orderNo)
+                    .map(p => {
+                      const selectedIds = conditions.bell429StandbyPersonnelIds || [];
+                      const isSelected = selectedIds.includes(p.id);
+                      return (
+                        <label
+                          key={p.id}
+                          className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors ${
+                            isSelected
+                              ? 'bg-amber-50 border-amber-300 text-slate-900 font-medium'
+                              : 'bg-slate-50/70 border-slate-200 text-slate-600 hover:bg-slate-100/70'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={e => {
+                              const checked = e.target.checked;
+                              setConditions(prev => {
+                                const current = prev.bell429StandbyPersonnelIds || [];
+                                const next = checked
+                                  ? Array.from(new Set([...current, p.id]))
+                                  : current.filter(id => id !== p.id);
+                                return { ...prev, bell429StandbyPersonnelIds: next };
+                              });
+                            }}
+                            className="w-3.5 h-3.5 text-amber-600 rounded border-slate-300 shrink-0"
+                          />
+                          <span className="truncate">{p.name}</span>
+                          <span className="ml-auto text-[10px] text-slate-400 shrink-0">
+                            {p.role}
+                          </span>
+                        </label>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+
+            {/* Personnel Coefficients Table */}
+            <div className="border border-slate-200 rounded-xl overflow-hidden">
+              {!isPilot && (
+                <div className="bg-slate-50 px-4 py-2.5 border-b border-slate-200 flex items-center justify-between text-xs">
+                  <span className="text-slate-600">
+                    Tecrübe bilgisi girilmeyecekse personeli <strong className="text-slate-800">N/F (Bilgi Yok / Karma)</strong> olarak seçebilirsiniz.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleSetAllPersonnelNF}
+                    className="px-3 py-1 bg-white border border-slate-300 hover:border-indigo-400 hover:text-indigo-700 text-slate-700 rounded-md font-medium transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Tümünü N/F (Karma) Yap
+                  </button>
+                </div>
+              )}
+              <div className="overflow-x-auto max-h-[380px]">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-slate-50 text-slate-600 sticky top-0 z-10 border-b border-slate-200">
+                    <tr>
+                      <th className="py-2.5 px-3 font-semibold w-16">Sıra</th>
+                      <th className="py-2.5 px-3 font-semibold min-w-[160px]">Personel Adı</th>
+                      <th className="py-2.5 px-3 font-semibold min-w-[190px]">Görevi</th>
+                      {!isPilot && (
+                        <th className="py-2.5 px-3 font-semibold w-36">Tecrübe</th>
+                      )}
+                      <th className="py-2.5 px-3 font-semibold text-center w-28">Görev K.</th>
+                      <th className="py-2.5 px-3 font-semibold text-center w-32">Ankara / İdari K.</th>
+                      {conditions.includePreviousDutyBalance && (
+                        <th className="py-2.5 px-3 font-semibold text-center w-28">Geçmiş Gün</th>
+                      )}
+                      <th className="py-2.5 px-3 font-semibold text-right w-28">Hedef Görev</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {[...personnel]
+                      .sort((a, b) => a.orderNo - b.orderNo)
+                      .map(p => (
+                        <tr key={p.id} className="hover:bg-slate-50/70">
+                          <td className="py-2 px-3 font-mono tabular-nums text-slate-500">
+                            {p.orderNo}
+                          </td>
+                          <td className="py-2 px-3">
+                            <input
+                              type="text"
+                              value={p.name}
+                              onChange={e => handleUpdatePerson(p.id, 'name', e.target.value)}
+                              className="w-full px-2 py-1 border border-transparent hover:border-slate-200 focus:border-indigo-500 rounded font-semibold text-slate-800 bg-transparent focus:bg-white outline-none"
+                            />
+                          </td>
+                          <td className="py-2 px-3">
+                            <select
+                              value={p.role}
+                              onChange={e => handleUpdatePerson(p.id, 'role', e.target.value)}
+                              className={`w-full px-2 py-1.5 border border-slate-200 rounded-md text-xs font-medium bg-white outline-none focus:border-indigo-500 ${
+                                ROLE_COLORS[p.role]
+                                  ? ROLE_COLORS[p.role].split(' ').find(c => c.startsWith('text-')) ||
+                                    'text-slate-700'
+                                  : 'text-slate-700'
+                              }`}
+                            >
+                              {Object.keys(roleDefinitions).map(role => (
+                                <option key={role} value={role}>
+                                  {role}
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                          {!isPilot && (
+                            <td className="py-2 px-3">
+                              <select
+                                value={p.experience}
+                                onChange={e =>
+                                  handleUpdatePerson(
+                                    p.id,
+                                    'experience',
+                                    e.target.value as ExperienceLevel
+                                  )
+                                }
+                                className="w-full px-2 py-1.5 border border-slate-200 rounded-md text-xs bg-white text-slate-700 outline-none focus:border-indigo-500"
+                              >
+                                <option value="Tecrübeli">Tecrübeli</option>
+                                <option value="Yeni">Yeni</option>
+                                <option value="N/F">N/F (Bilgi Yok)</option>
+                              </select>
+                            </td>
+                          )}
+                          <td className="py-2 px-3 text-center">
+                            <input
+                              type="number"
+                              min={0.1}
+                              max={2.0}
+                              step={0.1}
+                              value={p.workloadFactor}
+                              onChange={e =>
+                                handleUpdatePerson(
+                                  p.id,
+                                  'workloadFactor',
+                                  parseFloat(e.target.value)
+                                )
+                              }
+                              className="w-16 text-center px-2 py-1 border border-slate-300 rounded-md font-mono tabular-nums text-xs bg-white focus:border-indigo-500 outline-none"
+                            />
+                          </td>
+                          <td className="py-2 px-3 text-center">
+                            <input
+                              type="number"
+                              min={0.1}
+                              max={2.0}
+                              step={0.1}
+                              value={p.ankaraFactor}
+                              onChange={e =>
+                                handleUpdatePerson(p.id, 'ankaraFactor', parseFloat(e.target.value))
+                              }
+                              className="w-16 text-center px-2 py-1 border border-slate-300 rounded-md font-mono tabular-nums text-xs bg-white focus:border-indigo-500 outline-none"
+                            />
+                          </td>
+                          {conditions.includePreviousDutyBalance && (
+                            <td className="py-2 px-3 text-center">
+                              <input
+                                type="number"
+                                min={0}
+                                value={p.previousDutyDays || 0}
+                                onChange={e =>
+                                  handleUpdatePerson(
+                                    p.id,
+                                    'previousDutyDays',
+                                    Math.max(0, parseInt(e.target.value) || 0)
+                                  )
+                                }
+                                className="w-16 text-center px-2 py-1 border border-slate-300 rounded-md font-mono tabular-nums text-xs bg-white focus:border-indigo-500 outline-none"
+                              />
+                            </td>
+                          )}
+                          <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-indigo-700">
+                            ~{targetStats.targetsByPersonId[p.id] ?? 0} gün
+                          </td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Generation Progress Indicator */}
+        {step === 5 && isGenerating && (
+          <div className="p-4 bg-indigo-50/70 border border-indigo-200 rounded-xl space-y-2.5">
+            <div className="flex items-center justify-between gap-4 text-xs">
+              <span className="font-semibold text-slate-800 truncate">
+                {generationProgress?.stage || 'Planlama hesaplanıyor...'}
+              </span>
+              <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums">
+                <span className="text-slate-600">
+                  Geçen süre:{' '}
+                  {(() => {
+                    const sec = generationProgress?.elapsedSeconds ?? 0;
+                    if (sec < 60) return `${sec} sn`;
+                    return `${Math.floor(sec / 60)} dk ${String(sec % 60).padStart(2, '0')} sn`;
+                  })()}
+                </span>
+                <span className="font-bold text-indigo-700">
+                  %{generationProgress?.percent ?? 0}
+                </span>
+              </div>
+            </div>
+            <div className="w-full h-2 bg-indigo-100 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-indigo-600 rounded-full transition-all duration-300 ease-out"
+                style={{ width: `${Math.max(4, Math.min(100, generationProgress?.percent ?? 0))}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Footer Navigation Controls */}
+        <div className="pt-4 border-t border-slate-200 flex items-center justify-between">
+          <button
+            type="button"
+            onClick={handleBack}
+            disabled={step === 1 || isGenerating}
+            className="px-4 py-2 border border-slate-300 rounded-lg text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            Geri
+          </button>
+
+          {step < 5 ? (
+            <button
+              type="button"
+              onClick={handleNext}
+              disabled={!canProceedFromStep(step)}
+              className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+            >
+              Devam Et
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleFinish}
+              disabled={isGenerating || !canProceedFromStep(5)}
+              className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold disabled:opacity-50 flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 font-mono tabular-nums"
+            >
+              {isGenerating ? (
+                <>
+                  <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                  Planlama Hesaplanıyor... %{generationProgress?.percent ?? 0}
+                </>
+              ) : (
+                <>
+                  <Play className="w-4 h-4" />
+                  Rotasyonu Oluştur
+                </>
+              )}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <StudentPilotInfoModal
+        personName={studentPilotModalPerson}
+        onClose={() => setStudentPilotModalPerson(null)}
+      />
+    </div>
+  );
+};
+
+export default SetupWizard;

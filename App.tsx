@@ -1,0 +1,659 @@
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { Calendar as CalendarIcon, List, BarChart3, SlidersHorizontal } from 'lucide-react';
+import ConfigurationForm from './components/TaskForm';
+import ScheduleView from './components/ScheduleView';
+import Dashboard from './components/Dashboard';
+import SetupWizard from './components/SetupWizard';
+import {
+  DepartmentType,
+  FMIPostponement,
+  GenerationProgress,
+  Location,
+  Personnel,
+  PersonnelType,
+  PlanningConditions,
+  RosterAssignment,
+  YoklamaSyncResponse,
+} from './types';
+import {
+  DEFAULT_CONDITIONS,
+  DEFAULT_PILOT_YOKLAMA_URL,
+  DEFAULT_TECH_YOKLAMA_URL,
+  STANDARD_REGIONS,
+  buildSamplePersonnel,
+  getRegionsForDepartment,
+} from './constants/planningConfig';
+import { generateRoster } from './services/geminiService';
+import {
+  fetchYoklamaSync,
+  reconcilePersonnelWithYoklama,
+} from './services/yoklamaService';
+
+const makeRosterKey = (dept: DepartmentType, pType: PersonnelType) => `${dept}::${pType}`;
+
+const buildInitialRosterMap = (): Record<string, Personnel[]> => {
+  const depts: DepartmentType[] = ['AT-802', 'T-70', 'Bell-429', 'TÜMÜ'];
+  const types: PersonnelType[] = ['Pilot', 'Uçuş Teknisyeni'];
+  const map: Record<string, Personnel[]> = {};
+  depts.forEach(d => {
+    types.forEach(t => {
+      map[makeRosterKey(d, t)] = buildSamplePersonnel(t, d);
+    });
+  });
+  return map;
+};
+
+const App: React.FC = () => {
+  const [viewMode, setViewMode] = useState<'wizard' | 'workspace'>('wizard');
+  const [wizardInitialStep, setWizardInitialStep] = useState<number>(1);
+
+  const [department, setDepartment] = useState<DepartmentType | null>('AT-802');
+  const [personnelType, setPersonnelType] = useState<PersonnelType | null>('Pilot');
+  const [rosterMap, setRosterMap] = useState<Record<string, Personnel[]>>(buildInitialRosterMap);
+  const [locations, setLocations] = useState<Location[]>(() => getRegionsForDepartment('AT-802', 'Pilot'));
+  const [conditions, setConditions] = useState<PlanningConditions>(DEFAULT_CONDITIONS);
+
+  const activeDepartment = department || 'AT-802';
+  const activePersonnelType = personnelType || 'Pilot';
+  const activeRosterKey = makeRosterKey(activeDepartment, activePersonnelType);
+  const personnel = rosterMap[activeRosterKey] || [];
+
+  const setPersonnel: React.Dispatch<React.SetStateAction<Personnel[]>> = useCallback(
+    updater => {
+      setRosterMap(prev => {
+        const current = prev[activeRosterKey] || [];
+        const next = typeof updater === 'function' ? updater(current) : updater;
+        return { ...prev, [activeRosterKey]: next };
+      });
+    },
+    [activeRosterKey]
+  );
+
+  const [schedule, setSchedule] = useState<RosterAssignment[]>([]);
+  const [fmiPostponements, setFmiPostponements] = useState<FMIPostponement[]>([]);
+
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [generationProgress, setGenerationProgress] = useState<GenerationProgress | null>(null);
+  const [activeTab, setActiveTab] = useState<'roster' | 'dashboard'>('roster');
+  const [error, setError] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  // Live Yoklama Sync State
+  const [liveSyncEnabled, setLiveSyncEnabled] = useState<boolean>(true);
+  const [yoklamaData, setYoklamaData] = useState<YoklamaSyncResponse | null>(null);
+  const [isSyncingYoklama, setIsSyncingYoklama] = useState<boolean>(false);
+
+  const rosterMapRef = useRef<Record<string, Personnel[]>>(rosterMap);
+  rosterMapRef.current = rosterMap;
+
+  useEffect(() => {
+    if (successMsg) {
+      const timer = setTimeout(() => {
+        setSuccessMsg(null);
+      }, 4000);
+      return () => clearTimeout(timer);
+    }
+  }, [successMsg]);
+
+  const applyYoklamaReconcile = useCallback(
+    (
+      syncRes: YoklamaSyncResponse,
+      targetDept: DepartmentType,
+      targetType: PersonnelType,
+      announceChanges: boolean
+    ) => {
+      const key = makeRosterKey(targetDept, targetType);
+      const existing = rosterMapRef.current[key] || [];
+      const sourceHasRows =
+        targetType === 'Pilot'
+          ? syncRes.sources.pilot.hasRows
+          : syncRes.sources.technician.hasRows;
+      const result = reconcilePersonnelWithYoklama(
+        existing,
+        syncRes.records,
+        targetDept,
+        targetType,
+        sourceHasRows
+      );
+
+      if (result.matchedCount === 0 && result.addedCount === 0 && result.removedCount === 0) {
+        return;
+      }
+
+      if (result.addedCount > 0 || result.removedCount > 0 || result.matchedCount > 0) {
+        setRosterMap(prev => ({ ...prev, [key]: result.nextPersonnel }));
+        if (announceChanges && (result.addedCount > 0 || result.removedCount > 0)) {
+          const parts: string[] = [];
+          if (result.addedCount > 0) parts.push(`${result.addedCount} eklendi`);
+          if (result.removedCount > 0) parts.push(`${result.removedCount} çıkarıldı`);
+          setSuccessMsg(`Canlı yoklama güncellendi (${targetDept} ${targetType}): ${parts.join(', ')}.`);
+        }
+      }
+    },
+    []
+  );
+
+  const handleSyncYoklama = useCallback(
+    async (silent = false) => {
+      setIsSyncingYoklama(true);
+      if (!silent) setError(null);
+      try {
+        const res = await fetchYoklamaSync({
+          pilotUrl: DEFAULT_PILOT_YOKLAMA_URL,
+          techUrl: DEFAULT_TECH_YOKLAMA_URL,
+        });
+        setYoklamaData(res);
+
+        const currentDept = department || 'AT-802';
+        const currentType = personnelType || 'Pilot';
+        applyYoklamaReconcile(
+          res,
+          currentDept,
+          currentType,
+          !silent || (rosterMapRef.current[makeRosterKey(currentDept, currentType)]?.length || 0) > 0
+        );
+
+        if (!silent) {
+          const matching = res.records.filter(
+            r =>
+              (currentDept === 'TÜMÜ' || r.department === currentDept) &&
+              r.personnelType === currentType
+          ).length;
+          if (matching > 0) {
+            setSuccessMsg(
+              `Canlı yoklamadan ${currentDept} · ${currentType} için ${matching} personel senkronize edildi.`
+            );
+          } else if (res.records.length > 0) {
+            setSuccessMsg(
+              `Yoklamadan toplam ${res.records.length} kayıt alındı (${currentDept} · ${currentType} için kayıt bulunamadı).`
+            );
+          }
+        }
+      } catch (err) {
+        if (!silent) {
+          setError(
+            err instanceof Error ? err.message : 'Yoklama bağlantısı sırasında hata oluştu.'
+          );
+        }
+      } finally {
+        setIsSyncingYoklama(false);
+      }
+    },
+    [department, personnelType, applyYoklamaReconcile]
+  );
+
+  // Initial sync on mount + 30-second live polling while enabled
+  useEffect(() => {
+    handleSyncYoklama(true);
+    if (!liveSyncEnabled) return;
+    const intervalId = window.setInterval(() => {
+      handleSyncYoklama(true);
+    }, 30000);
+    return () => window.clearInterval(intervalId);
+  }, [liveSyncEnabled, handleSyncYoklama]);
+
+  // Reconcile automatically when user switches fleet (AT-802 / T-70 / Bell-429) or type (Pilot / Teknisyen)
+  useEffect(() => {
+    if (!yoklamaData || yoklamaData.records.length === 0) return;
+    const currentDept = department || 'AT-802';
+    const currentType = personnelType || 'Pilot';
+    applyYoklamaReconcile(yoklamaData, currentDept, currentType, false);
+  }, [department, personnelType, yoklamaData, applyYoklamaReconcile]);
+
+  const handleCompleteWizardAndGenerate = async (
+    dept: DepartmentType,
+    pType: PersonnelType,
+    finalPersonnel: Personnel[],
+    finalLocations: Location[],
+    finalConditions: PlanningConditions
+  ) => {
+    setDepartment(dept);
+    setPersonnelType(pType);
+    setRosterMap(prev => ({
+      ...prev,
+      [makeRosterKey(dept, pType)]: finalPersonnel,
+    }));
+    setLocations(finalLocations);
+    setConditions(finalConditions);
+
+    setIsGenerating(true);
+    setError(null);
+    setFmiPostponements([]);
+    const startedAt = Date.now();
+    setGenerationProgress({ percent: 2, stage: 'Planlama başlatılıyor...', elapsedSeconds: 0 });
+    const timer = window.setInterval(() => {
+      const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+      setGenerationProgress(prev =>
+        prev
+          ? { ...prev, elapsedSeconds: elapsed }
+          : { percent: 2, stage: 'Planlama başlatılıyor...', elapsedSeconds: elapsed }
+      );
+    }, 500);
+
+    try {
+      const generatedRoster = await generateRoster(
+        dept,
+        pType,
+        finalPersonnel,
+        finalLocations,
+        finalConditions,
+        progress => {
+          const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+          setGenerationProgress({
+            percent: progress.percent,
+            stage: progress.stage,
+            elapsedSeconds: elapsed,
+          });
+        }
+      );
+      setSchedule(generatedRoster);
+      setViewMode('workspace');
+      setActiveTab('roster');
+      setSuccessMsg(`${dept} ${pType} görev çizelgesi oluşturuldu.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Planlama oluşturulurken bir hata oluştu.');
+    } finally {
+      window.clearInterval(timer);
+      setIsGenerating(false);
+      setGenerationProgress(null);
+    }
+  };
+
+  const handleRegenerateFromSidebar = async (nextConditions?: PlanningConditions) => {
+    const activeDept = department || 'AT-802';
+    const activeType = personnelType || 'Pilot';
+    const activeConds = nextConditions || conditions;
+
+    setIsGenerating(true);
+    setError(null);
+    setFmiPostponements([]);
+    const startedAt = Date.now();
+    setGenerationProgress({ percent: 2, stage: 'Planlama başlatılıyor...', elapsedSeconds: 0 });
+    const timer = window.setInterval(() => {
+      const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+      setGenerationProgress(prev =>
+        prev
+          ? { ...prev, elapsedSeconds: elapsed }
+          : { percent: 2, stage: 'Planlama başlatılıyor...', elapsedSeconds: elapsed }
+      );
+    }, 500);
+
+    try {
+      const generatedRoster = await generateRoster(
+        activeDept,
+        activeType,
+        personnel,
+        locations,
+        activeConds,
+        progress => {
+          const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+          setGenerationProgress({
+            percent: progress.percent,
+            stage: progress.stage,
+            elapsedSeconds: elapsed,
+          });
+        }
+      );
+      setSchedule(generatedRoster);
+      if (generatedRoster.length > 0) {
+        setActiveTab('roster');
+        setSuccessMsg('Görev çizelgesi güncellendi.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Beklenmeyen bir hata oluştu');
+    } finally {
+      window.clearInterval(timer);
+      setIsGenerating(false);
+      setGenerationProgress(null);
+    }
+  };
+
+  const handleOpenWizard = (step = 1) => {
+    setWizardInitialStep(step);
+    setViewMode('wizard');
+  };
+
+  const handleSwapAssignments = (
+    sourceAssignmentId: string,
+    targetPersonId: string,
+    targetDateStr: string
+  ) => {
+    setError(null);
+    const newSchedule = [...schedule];
+
+    const sourceIndex = newSchedule.findIndex(a => a.id === sourceAssignmentId);
+    if (sourceIndex === -1) return;
+    const sourceAssignment = newSchedule[sourceIndex];
+
+    const targetAssignmentIndex = newSchedule.findIndex(
+      a =>
+        a.personnelId === targetPersonId &&
+        targetDateStr >= a.startDate &&
+        targetDateStr <= a.endDate
+    );
+
+    const hasConflict = (
+      personId: string,
+      start: string,
+      end: string,
+      excludeAssignmentId?: string
+    ) => {
+      return newSchedule.some(
+        a =>
+          a.personnelId === personId &&
+          a.id !== excludeAssignmentId &&
+          ((start >= a.startDate && start <= a.endDate) ||
+            (end >= a.startDate && end <= a.endDate) ||
+            (start <= a.startDate && end >= a.endDate))
+      );
+    };
+
+    if (targetAssignmentIndex > -1) {
+      const targetAssignment = newSchedule[targetAssignmentIndex];
+
+      if (
+        hasConflict(
+          sourceAssignment.personnelId,
+          targetAssignment.startDate,
+          targetAssignment.endDate,
+          sourceAssignment.id
+        )
+      ) {
+        setError('Çakışma: Kaynak personel bu tarihlerde başka bir görevde.');
+        return;
+      }
+      if (
+        hasConflict(
+          targetAssignment.personnelId,
+          sourceAssignment.startDate,
+          sourceAssignment.endDate,
+          targetAssignment.id
+        )
+      ) {
+        setError('Çakışma: Hedef personel bu tarihlerde başka bir görevde.');
+        return;
+      }
+
+      const tempPersonId = sourceAssignment.personnelId;
+      newSchedule[sourceIndex] = { ...sourceAssignment, personnelId: targetAssignment.personnelId };
+      newSchedule[targetAssignmentIndex] = { ...targetAssignment, personnelId: tempPersonId };
+
+      setSchedule(newSchedule);
+      setSuccessMsg('Görevler başarıyla değiştirildi.');
+    } else {
+      if (hasConflict(targetPersonId, sourceAssignment.startDate, sourceAssignment.endDate)) {
+        setError('Çakışma: Hedef personel bu tarihlerde uygun değil.');
+        return;
+      }
+      newSchedule[sourceIndex] = { ...sourceAssignment, personnelId: targetPersonId };
+      setSchedule(newSchedule);
+      setSuccessMsg('Görev yeni personele atandı.');
+    }
+  };
+
+  const handleDeferFMI = (
+    fmiAssignmentId: string,
+    daysToDefer: number,
+    reason: 'ANKARA_MESAI' | 'EKSTRA_GOREV',
+    extraLocationId?: string
+  ) => {
+    const assignment = schedule.find(a => a.id === fmiAssignmentId);
+    if (!assignment || assignment.type !== 'FMI') return;
+
+    const originalStart = new Date(assignment.startDate + 'T00:00:00Z');
+    const originalEnd = new Date(assignment.endDate + 'T00:00:00Z');
+    const totalDays =
+      Math.ceil((originalEnd.getTime() - originalStart.getTime()) / (1000 * 60 * 60 * 24)) + 1;
+
+    if (daysToDefer >= totalDays) {
+      setError('Tüm FMI günlerini erteleyemezsiniz (en az 1 gün kalmalı).');
+      return;
+    }
+
+    const newFmiStart = new Date(originalStart);
+    newFmiStart.setUTCDate(newFmiStart.getUTCDate() + daysToDefer);
+    const newFmiStartStr = newFmiStart.toISOString().split('T')[0];
+
+    const activityEnd = new Date(newFmiStart);
+    activityEnd.setUTCDate(activityEnd.getUTCDate() - 1);
+    const activityEndStr = activityEnd.toISOString().split('T')[0];
+
+    const newSchedule = schedule.map(a => {
+      if (a.id === fmiAssignmentId) {
+        return { ...a, startDate: newFmiStartStr };
+      }
+      return a;
+    });
+
+    if (reason === 'EKSTRA_GOREV') {
+      newSchedule.push({
+        id: crypto.randomUUID(),
+        personnelId: assignment.personnelId,
+        startDate: assignment.startDate,
+        endDate: activityEndStr,
+        type: 'GOREV',
+        locationId: extraLocationId,
+        note: 'FMI Ertelendi - Ekstra Görev',
+      });
+    }
+
+    const postponement: FMIPostponement = {
+      id: crypto.randomUUID(),
+      personnelId: assignment.personnelId,
+      originalFmiDate: assignment.startDate,
+      daysDeferred: daysToDefer,
+      reason,
+      extraTaskLocation: locations.find(l => l.id === extraLocationId)?.name,
+    };
+
+    setSchedule(newSchedule);
+    setFmiPostponements(prev => [...prev, postponement]);
+    setSuccessMsg(`FMI başarıyla güncellendi. ${daysToDefer} gün ertelendi.`);
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 flex flex-col">
+      {/* Three-zone Top Navigation Bar */}
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-20">
+        <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
+          <button
+            type="button"
+            onClick={() => handleOpenWizard(1)}
+            className="text-base sm:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 text-left"
+          >
+            Personel Görev Planlama
+          </button>
+
+          <nav className="flex items-center gap-6 text-sm font-medium text-slate-600">
+            <button
+              type="button"
+              onClick={() => handleOpenWizard(1)}
+              className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors ${
+                viewMode === 'wizard'
+                  ? 'border-indigo-600 text-slate-900 font-semibold'
+                  : 'border-transparent hover:text-slate-900'
+              }`}
+            >
+              Kurulum Sihirbazı
+            </button>
+            <button
+              type="button"
+              disabled={schedule.length === 0}
+              onClick={() => {
+                setViewMode('workspace');
+                setActiveTab('roster');
+              }}
+              className={`flex items-center gap-1.5 whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                viewMode === 'workspace' && activeTab === 'roster'
+                  ? 'border-indigo-600 text-slate-900 font-semibold'
+                  : 'border-transparent hover:text-slate-900'
+              }`}
+            >
+              <List className="w-4 h-4" />
+              Çizelge
+            </button>
+            <button
+              type="button"
+              disabled={schedule.length === 0}
+              onClick={() => {
+                setViewMode('workspace');
+                setActiveTab('dashboard');
+              }}
+              className={`flex items-center gap-1.5 whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                viewMode === 'workspace' && activeTab === 'dashboard'
+                  ? 'border-indigo-600 text-slate-900 font-semibold'
+                  : 'border-transparent hover:text-slate-900'
+              }`}
+            >
+              <BarChart3 className="w-4 h-4" />
+              Analiz
+            </button>
+          </nav>
+
+          <div className="shrink-0">
+            {viewMode === 'workspace' ? (
+              <button
+                type="button"
+                onClick={() => handleOpenWizard(1)}
+                className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                Yeni Planlama
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={schedule.length === 0}
+                onClick={() => setViewMode('workspace')}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+              >
+                Çizelgeye Dön
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1 max-w-[1600px] mx-auto w-full px-4 sm:px-6 lg:px-8 py-6">
+        {error && (
+          <div className="mb-4 bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-lg text-xs flex items-start justify-between gap-3">
+            <div>
+              <strong>Hata:</strong> {error}
+            </div>
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              className="text-red-500 hover:text-red-800 font-semibold shrink-0"
+              aria-label="Kapat"
+            >
+              ×
+            </button>
+          </div>
+        )}
+        {successMsg && (
+          <div className="mb-4 bg-emerald-50 border border-emerald-200 text-emerald-700 px-4 py-3 rounded-lg text-xs">
+            {successMsg}
+          </div>
+        )}
+
+        {viewMode === 'wizard' ? (
+          <SetupWizard
+            key={wizardInitialStep}
+            department={department}
+            setDepartment={dept => setDepartment(dept)}
+            personnelType={personnelType}
+            setPersonnelType={pType => setPersonnelType(pType)}
+            personnel={personnel}
+            setPersonnel={setPersonnel}
+            locations={locations}
+            setLocations={setLocations}
+            conditions={conditions}
+            setConditions={setConditions}
+            onCompleteAndGenerate={handleCompleteWizardAndGenerate}
+            isGenerating={isGenerating}
+            generationProgress={generationProgress}
+            initialStep={wizardInitialStep}
+            liveSyncEnabled={liveSyncEnabled}
+            setLiveSyncEnabled={setLiveSyncEnabled}
+            yoklamaData={yoklamaData}
+            isSyncingYoklama={isSyncingYoklama}
+            onSyncYoklama={handleSyncYoklama}
+          />
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <div className="lg:col-span-3 space-y-6">
+              <ConfigurationForm
+                department={activeDepartment}
+                personnelType={activePersonnelType}
+                personnel={personnel}
+                setPersonnel={setPersonnel}
+                locations={locations}
+                setLocations={setLocations}
+                conditions={conditions}
+                setConditions={setConditions}
+                onGenerate={handleRegenerateFromSidebar}
+                onOpenWizard={handleOpenWizard}
+                isGenerating={isGenerating}
+                generationProgress={generationProgress}
+                schedule={schedule}
+                onSwapAssignments={handleSwapAssignments}
+                onDeferFMI={handleDeferFMI}
+                liveSyncEnabled={liveSyncEnabled}
+                setLiveSyncEnabled={setLiveSyncEnabled}
+                yoklamaData={yoklamaData}
+                isSyncingYoklama={isSyncingYoklama}
+                onSyncYoklama={handleSyncYoklama}
+              />
+            </div>
+
+            <div className="lg:col-span-9">
+              {schedule.length === 0 ? (
+                <div className="h-[500px] flex flex-col items-center justify-center text-slate-400 bg-white rounded-xl border border-dashed border-slate-300 p-8 text-center">
+                  <div className="bg-slate-50 p-5 rounded-full mb-4">
+                    <CalendarIcon className="w-9 h-9 text-slate-300" />
+                  </div>
+                  <h3 className="text-base font-semibold text-slate-900 mb-1">
+                    Planlama Bekleniyor
+                  </h3>
+                  <p className="max-w-md mx-auto text-xs text-slate-500 mb-4">
+                    Kurulum sihirbazını tamamlayarak bölüm, personel listesi ve bölge seçimlerini yapın.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenWizard(1)}
+                    className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-xs font-semibold hover:bg-indigo-700 transition-colors"
+                  >
+                    Kurulum Sihirbazını Aç
+                  </button>
+                </div>
+              ) : activeTab === 'roster' ? (
+                <ScheduleView
+                  department={activeDepartment}
+                  personnelType={activePersonnelType}
+                  conditions={conditions}
+                  assignments={schedule}
+                  locations={locations}
+                  personnel={personnel}
+                  onSwapAssignments={handleSwapAssignments}
+                />
+              ) : (
+                <Dashboard
+                  department={activeDepartment}
+                  personnelType={activePersonnelType}
+                  locations={locations}
+                  conditions={conditions}
+                  assignments={schedule}
+                  personnel={personnel}
+                  fmiPostponements={fmiPostponements}
+                />
+              )}
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+};
+
+export default App;

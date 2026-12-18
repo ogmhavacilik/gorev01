@@ -1,0 +1,1937 @@
+import {
+  DepartmentType,
+  Location,
+  Personnel,
+  PersonnelType,
+  PlanningConditions,
+  RosterAssignment,
+} from '../types';
+import {
+  STANDARD_PLAIN_ROLES,
+  TECH_MAINTENANCE_ROLES,
+  isBell429StandbyRegion,
+} from '../constants/planningConfig';
+import { calculateTargetStats } from '../constants/rosterMath';
+
+export interface RosterGenerationProgress {
+  percent: number;
+  stage: string;
+}
+
+type SlotCategory = 'EXP' | 'NEW' | 'MIXED';
+type OccupancyKind = 'GOREV' | 'STANDBY_ANKARA' | 'FMI';
+type AllowedPool = 'ALL' | 'ANKARA_ONLY';
+
+interface PendingShiftBlock {
+  locationId: string;
+  locationName: string;
+  locationOrder: number;
+  category: SlotCategory;
+  blockStart: string;
+  blockEnd: string;
+  isFirstWave: boolean;
+  isAnkaraStandby: boolean;
+  isSupportDuty?: boolean;
+  allowedPool: AllowedPool;
+}
+
+const parseDateUTC = (dateStr: string): Date => new Date(`${dateStr}T00:00:00Z`);
+
+const formatDateUTC = (date: Date): string => date.toISOString().split('T')[0];
+
+const addDays = (dateStr: string, days: number): string => {
+  const d = parseDateUTC(dateStr);
+  d.setUTCDate(d.getUTCDate() + days);
+  return formatDateUTC(d);
+};
+
+const minDateStr = (a: string, b: string): string => (a <= b ? a : b);
+const maxDateStr = (a: string, b: string): string => (a >= b ? a : b);
+
+const diffDaysInclusive = (start: string, end: string): number => {
+  if (end < start) return 0;
+  const s = parseDateUTC(start).getTime();
+  const e = parseDateUTC(end).getTime();
+  return Math.floor((e - s) / (1000 * 60 * 60 * 24)) + 1;
+};
+
+const dateRange = (start: string, end: string): string[] => {
+  if (end < start) return [];
+  const dates: string[] = [];
+  const cur = parseDateUTC(start);
+  const limit = parseDateUTC(end);
+  while (cur <= limit && dates.length < 750) {
+    dates.push(formatDateUTC(cur));
+    cur.setUTCDate(cur.getUTCDate() + 1);
+  }
+  return dates;
+};
+
+const getFirstWeekdayOnOrAfter = (
+  startDateStr: string,
+  endDateStr: string,
+  targetWeekday: number
+): string => {
+  const safeWeekday = targetWeekday >= 0 && targetWeekday <= 6 ? targetWeekday : 1;
+  const d = parseDateUTC(startDateStr);
+  const day = d.getUTCDay();
+  const offset = (safeWeekday - day + 7) % 7;
+  d.setUTCDate(d.getUTCDate() + offset);
+  const firstMatch = formatDateUTC(d);
+  return firstMatch <= endDateStr ? firstMatch : startDateStr;
+};
+
+const isStandardOneToOnePerson = (p: Personnel): boolean =>
+  Math.abs((Number(p.workloadFactor) || 0) - 1.0) < 0.001 &&
+  Math.abs((Number(p.ankaraFactor) || 0) - 1.0) < 0.001;
+
+const isSecondaryRolePerson = (p: Personnel): boolean =>
+  p.role !== 'Öğrenci Pilot' &&
+  (!STANDARD_PLAIN_ROLES.has(p.role) || (Number(p.workloadFactor) || 1.0) < 1.0);
+
+const matchKosul2LocationForPerson = (
+  person: Personnel,
+  activeLocations: Location[]
+): Location | null => {
+  const upper = person.name.toLocaleUpperCase('tr');
+  const normLoc = (name: string) =>
+    name.toLocaleUpperCase('tr').replace(/[\s_-]+/g, '');
+
+  if (
+    upper.includes('MUĞLA-ULA') ||
+    upper.includes('MUGLA-ULA') ||
+    upper.includes('MUĞLA - ULA') ||
+    upper.includes('(ULA)')
+  ) {
+    return (
+      activeLocations.find(
+        l =>
+          l.id === 'reg-mugla-ula' ||
+          normLoc(l.name).includes('MUGLAULA') ||
+          normLoc(l.name).includes('MUĞLAULA')
+      ) || null
+    );
+  }
+
+  if (upper.includes('(İZMİR)') || upper.includes('(IZMIR)')) {
+    return (
+      activeLocations.find(
+        l =>
+          l.id === 'reg-izmir' ||
+          normLoc(l.name).includes('İZMİR') ||
+          normLoc(l.name).includes('IZMIR')
+      ) || null
+    );
+  }
+
+  if (upper.includes('(ANTALYA)')) {
+    return (
+      activeLocations.find(
+        l => l.id === 'reg-antalya' || normLoc(l.name).includes('ANTALYA')
+      ) || null
+    );
+  }
+
+  return null;
+};
+
+const isBell429RegionalBaseName = (person: Personnel): boolean => {
+  const upper = person.name.toLocaleUpperCase('tr');
+  return (
+    upper.includes('MUĞLA-ULA') ||
+    upper.includes('MUGLA-ULA') ||
+    upper.includes('MUĞLA - ULA') ||
+    upper.includes('(ULA)') ||
+    upper.includes('(İZMİR)') ||
+    upper.includes('(IZMIR)') ||
+    upper.includes('(ANTALYA)')
+  );
+};
+
+const yieldToUI = (ms = 35): Promise<void> =>
+  new Promise(resolve => {
+    setTimeout(resolve, ms);
+  });
+
+export const generateClosedLoopRoster = async (
+  department: DepartmentType,
+  personnelType: PersonnelType,
+  personnel: Personnel[],
+  locations: Location[],
+  conditions: PlanningConditions,
+  onProgress?: (progress: RosterGenerationProgress) => void
+): Promise<RosterAssignment[]> => {
+  if (personnel.length === 0) {
+    throw new Error('Planlama oluşturmak için en az 1 personel bulunmalıdır.');
+  }
+  if (locations.length === 0) {
+    throw new Error('Planlama oluşturmak için en az 1 görev bölgesi seçilmelidir.');
+  }
+  const seasonStart = conditions.startDate && conditions.startDate.trim() !== '' ? conditions.startDate : '2026-05-01';
+  const seasonEnd = conditions.endDate && conditions.endDate.trim() !== '' ? conditions.endDate : '2026-11-15';
+  if (seasonEnd < seasonStart) {
+    throw new Error('Sezon bitiş tarihi başlangıç tarihinden küçük olamaz.');
+  }
+
+  onProgress?.({ percent: 15, stage: 'Kadro, katsayılar ve alt koşullar doğrulanıyor...' });
+  await yieldToUI(35);
+
+  const dutyStartDayOfWeek =
+    typeof conditions.dutyStartDayOfWeek === 'number' ? conditions.dutyStartDayOfWeek : 1;
+  const firstDutyStart = getFirstWeekdayOnOrAfter(seasonStart, seasonEnd, dutyStartDayOfWeek);
+  const rotationDays = Math.max(3, conditions.rotationDays || 14);
+  const halfRotationDays = Math.max(3, Math.floor(rotationDays / 2));
+  const fmiDays = Math.max(0, conditions.fmiDays ?? 5);
+  const requireAnkaraAfterFmi = Boolean(conditions.requireAnkaraAfterFmi);
+  const minAnkaraDaysAfterFmi = requireAnkaraAfterFmi
+    ? Math.max(1, conditions.minAnkaraDaysAfterFmi || 1)
+    : 0;
+  const equalizeStandard = conditions.equalizeStandardPersonnel !== false;
+  const enforceSecondaryAnkara = conditions.requireSecondaryRoleAnkaraPresence !== false;
+  const enforceMaintAnkara = conditions.requireTechMaintenanceAnkaraRotation !== false;
+  const hasBell429Context = department === 'Bell-429' || department === 'TÜMÜ';
+  const isBell429Kosul2 =
+    hasBell429Context &&
+    conditions.bell429PilotConditionMode === 'KOSUL_2';
+  const useTechSupport4DayFmi =
+    hasBell429Context &&
+    personnelType === 'Uçuş Teknisyeni' &&
+    conditions.bell429TechSupport4DayFmi !== false;
+  const supportsNewSplit = department === 'AT-802' || department === 'TÜMÜ';
+
+  const effectiveLocations =
+    personnelType === 'Uçuş Teknisyeni' && !supportsNewSplit
+      ? locations.map(l => ({ ...l, requiredNew: 0 }))
+      : locations;
+
+  const stats = calculateTargetStats(personnel, effectiveLocations, seasonStart, seasonEnd, conditions);
+
+  // Per-person calendar occupancy & mandatory post-FMI Ankara reserve sets
+  const occupancy = new Map<string, Map<string, OccupancyKind>>();
+  const ankaraReserve = new Map<string, Set<string>>();
+  const supportMondayReserve = new Map<string, Set<string>>();
+  const assignedFieldDays = new Map<string, number>();
+  const assignedFieldPeriods = new Map<string, number>();
+  const assignedStandbyDays = new Map<string, number>();
+  const assignedSupportDays = new Map<string, number>();
+  const lastDutyEndByPerson = new Map<string, string>();
+  const lastStandbyEndByPerson = new Map<string, string>();
+  const locationVisits = new Map<string, Map<string, number>>();
+  const personById = new Map<string, Personnel>();
+
+  personnel.forEach(p => {
+    personById.set(p.id, p);
+    occupancy.set(p.id, new Map<string, OccupancyKind>());
+    ankaraReserve.set(p.id, new Set<string>());
+    supportMondayReserve.set(p.id, new Set<string>());
+    assignedFieldDays.set(p.id, 0);
+    assignedFieldPeriods.set(p.id, 0);
+    assignedStandbyDays.set(p.id, 0);
+    assignedSupportDays.set(p.id, 0);
+    locationVisits.set(p.id, new Map<string, number>());
+  });
+
+  // Secondary role & technician maintenance Ankara-presence groups
+  const secondaryRoleGroup = personnel.filter(isSecondaryRolePerson);
+  const secondaryRoleIdSet = new Set(secondaryRoleGroup.map(p => p.id));
+
+  const maintGroup =
+    personnelType === 'Uçuş Teknisyeni'
+      ? personnel.filter(p => TECH_MAINTENANCE_ROLES.has(p.role))
+      : [];
+  const maintGroupIdSet = new Set(maintGroup.map(p => p.id));
+
+  const studentPilots =
+    personnelType === 'Pilot'
+      ? personnel.filter(p => p.role === 'Öğrenci Pilot')
+      : [];
+  const studentPilotIdSet = new Set(studentPilots.map(p => p.id));
+
+  // Valid Bell-429 Ankara 1/2 Bekleme standby team (only filter if matching IDs exist in current personnel)
+  const rawStandbyIds = conditions.bell429StandbyPersonnelIds || [];
+  const validStandbyIdSet = new Set(
+    rawStandbyIds.filter(id => personById.has(id))
+  );
+
+  // Koşul 2 Regional Base Personnel (Bell-429)
+  const kosul2PilotsByLocId = new Map<string, Personnel[]>();
+  const kosul2RegionalPilotIds = new Set<string>();
+  if (isBell429Kosul2) {
+    const sorted = [...personnel].sort((a, b) => a.orderNo - b.orderNo);
+    for (const p of sorted) {
+      const matchedLoc = matchKosul2LocationForPerson(p, locations);
+      if (matchedLoc && !isBell429StandbyRegion(matchedLoc)) {
+        const list = kosul2PilotsByLocId.get(matchedLoc.id) || [];
+        list.push(p);
+        kosul2PilotsByLocId.set(matchedLoc.id, list);
+        kosul2RegionalPilotIds.add(p.id);
+      } else if (isBell429RegionalBaseName(p)) {
+        kosul2RegionalPilotIds.add(p.id);
+      }
+    }
+  }
+
+  const assignments: RosterAssignment[] = [];
+
+  onProgress?.({ percent: 38, stage: 'Bölge hatları, bekleme görevleri ve başlangıç turları hazırlanıyor...' });
+  await yieldToUI(40);
+
+  const markRange = (personId: string, start: string, end: string, kind: OccupancyKind) => {
+    const map = occupancy.get(personId);
+    if (!map) return;
+    for (const day of dateRange(start, end)) {
+      map.set(day, kind);
+    }
+  };
+
+  const getSupportMondayReserveEnd = (afterFmiStart: string): string => {
+    const weekday = parseDateUTC(afterFmiStart).getUTCDay();
+    const daysToMonday = (1 - weekday + 7) % 7;
+    const mondayDate = addDays(afterFmiStart, daysToMonday);
+    const minEnd =
+      requireAnkaraAfterFmi && minAnkaraDaysAfterFmi > 0
+        ? addDays(afterFmiStart, minAnkaraDaysAfterFmi - 1)
+        : afterFmiStart;
+    return maxDateStr(mondayDate, minEnd);
+  };
+
+  const markAnkaraReserveAfterDuty = (
+    personId: string,
+    dutyEnd: string,
+    customFmiDays = fmiDays,
+    joinMondayAfterFmi = false
+  ) => {
+    if (
+      (!joinMondayAfterFmi && (!requireAnkaraAfterFmi || minAnkaraDaysAfterFmi <= 0)) ||
+      dutyEnd >= seasonEnd
+    ) {
+      return;
+    }
+    const reserve = joinMondayAfterFmi
+      ? supportMondayReserve.get(personId)
+      : ankaraReserve.get(personId);
+    if (!reserve) return;
+    const ankaraStart = addDays(dutyEnd, customFmiDays + 1);
+    if (ankaraStart > seasonEnd) return;
+    const rawEnd = joinMondayAfterFmi
+      ? getSupportMondayReserveEnd(ankaraStart)
+      : addDays(ankaraStart, minAnkaraDaysAfterFmi - 1);
+    const ankaraEnd = minDateStr(rawEnd, seasonEnd);
+    for (const day of dateRange(ankaraStart, ankaraEnd)) {
+      reserve.add(day);
+    }
+  };
+
+  const placeFmiAfterDuty = (personId: string, dutyEnd: string, customFmiDays = fmiDays) => {
+    if (customFmiDays <= 0 || dutyEnd >= seasonEnd) return;
+    const fmiStart = addDays(dutyEnd, 1);
+    const fmiMaxEnd = minDateStr(addDays(dutyEnd, customFmiDays), seasonEnd);
+    const personMap = occupancy.get(personId);
+    if (!personMap) return;
+
+    let segStart: string | null = null;
+    let prevDay = '';
+
+    for (const day of dateRange(fmiStart, fmiMaxEnd)) {
+      if (!personMap.has(day)) {
+        personMap.set(day, 'FMI');
+        if (!segStart) segStart = day;
+        prevDay = day;
+      } else if (segStart) {
+        assignments.push({
+          id: crypto.randomUUID(),
+          personnelId: personId,
+          startDate: segStart,
+          endDate: prevDay,
+          type: 'FMI',
+          note: 'Görev Sonrası FMI Dinlenme',
+        });
+        segStart = null;
+      }
+    }
+    if (segStart) {
+      assignments.push({
+        id: crypto.randomUUID(),
+        personnelId: personId,
+        startDate: segStart,
+        endDate: prevDay,
+        type: 'FMI',
+        note: 'Görev Sonrası FMI Dinlenme',
+      });
+    }
+  };
+
+  // 2. Build Persistent Slot Lines & Chronological Shift Blocks
+  const blockQueue: PendingShiftBlock[] = [];
+
+  const pushLocWavesToQueue = (
+    loc: Location,
+    locIdx: number,
+    category: SlotCategory,
+    startCursor: string,
+    initialDuration: number,
+    locRotDays: number,
+    startWaveNumber: number,
+    allowedPool: AllowedPool
+  ) => {
+    const isStandby = isBell429StandbyRegion(loc);
+    let cursor = startCursor;
+    let wave = startWaveNumber;
+    while (cursor <= seasonEnd) {
+      const len = wave === 0 ? initialDuration : locRotDays;
+      const blockEnd = minDateStr(addDays(cursor, len - 1), seasonEnd);
+      blockQueue.push({
+        locationId: loc.id,
+        locationName: loc.name,
+        locationOrder: locIdx,
+        category,
+        blockStart: cursor,
+        blockEnd,
+        isFirstWave: wave === 0,
+        isAnkaraStandby: isStandby,
+        allowedPool,
+      });
+      cursor = addDays(blockEnd, 1);
+      wave += 1;
+    }
+  };
+
+  const assignFixedLocalSegmentOrFallback = (
+    person: Personnel,
+    loc: Location,
+    locIdx: number,
+    segStart: string,
+    segEnd: string
+  ) => {
+    const personMap = occupancy.get(person.id);
+    if (!personMap) return;
+
+    let activeStart: string | null = null;
+    let activeEnd = '';
+    let gapStart: string | null = null;
+    let gapEnd = '';
+
+    const flushActive = () => {
+      if (!activeStart) return;
+      markRange(person.id, activeStart, activeEnd, 'GOREV');
+      assignments.push({
+        id: crypto.randomUUID(),
+        personnelId: person.id,
+        locationId: loc.id,
+        startDate: activeStart,
+        endDate: activeEnd,
+        type: 'GOREV',
+        note: `${loc.name} Görevi (Koşul 2 Bölge Pilotu)`,
+      });
+      const days = diffDaysInclusive(activeStart, activeEnd);
+      assignedFieldDays.set(person.id, (assignedFieldDays.get(person.id) || 0) + days);
+      assignedFieldPeriods.set(person.id, (assignedFieldPeriods.get(person.id) || 0) + 1);
+      lastDutyEndByPerson.set(person.id, activeEnd);
+      const visits = locationVisits.get(person.id);
+      if (visits) visits.set(loc.id, (visits.get(loc.id) || 0) + 1);
+      placeFmiAfterDuty(person.id, activeEnd);
+      activeStart = null;
+    };
+
+    const flushGap = () => {
+      if (!gapStart) return;
+      blockQueue.push({
+        locationId: loc.id,
+        locationName: loc.name,
+        locationOrder: locIdx,
+        category: 'MIXED',
+        blockStart: gapStart,
+        blockEnd: gapEnd,
+        isFirstWave: false,
+        isAnkaraStandby: false,
+        allowedPool: 'ANKARA_ONLY',
+      });
+      gapStart = null;
+    };
+
+    for (const day of dateRange(segStart, segEnd)) {
+      if (!personMap.has(day)) {
+        flushGap();
+        if (!activeStart) activeStart = day;
+        activeEnd = day;
+      } else {
+        flushActive();
+        if (!gapStart) gapStart = day;
+        gapEnd = day;
+      }
+    }
+    flushActive();
+    flushGap();
+  };
+
+  if (personnelType === 'Pilot') {
+    let globalIdx = 0;
+
+    // Schedule Öğrenci Pilot (Karain Eğitim Merkezi · Antalya: 14 gün Görev → FMI → 14 gün Görev → FMI)
+    const antalyaLoc = locations.find(
+      l => l.id === 'reg-antalya' || l.name.toLocaleUpperCase('tr').includes('ANTALYA')
+    );
+    const antalyaCount = antalyaLoc
+      ? (antalyaLoc.requiredMixed || 0) > 0
+        ? antalyaLoc.requiredMixed!
+        : Math.max(0, (antalyaLoc.requiredExperienced || 0) + (antalyaLoc.requiredNew || 0))
+      : 2;
+    const studentAntalyaCoverageByDay = new Map<string, number>();
+
+    if (studentPilots.length > 0 && antalyaCount > 0) {
+      const targetAntalyaLocId = antalyaLoc?.id || 'reg-antalya';
+      const studentRotDays = Math.max(3, antalyaLoc?.rotationDays || rotationDays);
+
+      if (studentPilots.length <= antalyaCount) {
+        for (const student of studentPilots) {
+          let cursor = firstDutyStart;
+          while (cursor <= seasonEnd) {
+            const segEnd = minDateStr(addDays(cursor, studentRotDays - 1), seasonEnd);
+            markRange(student.id, cursor, segEnd, 'GOREV');
+            assignments.push({
+              id: crypto.randomUUID(),
+              personnelId: student.id,
+              locationId: targetAntalyaLocId,
+              startDate: cursor,
+              endDate: segEnd,
+              type: 'GOREV',
+              note: 'Antalya · Karain Eğitim Merkezi (Öğrenci Pilot)',
+            });
+            const days = diffDaysInclusive(cursor, segEnd);
+            assignedFieldDays.set(student.id, (assignedFieldDays.get(student.id) || 0) + days);
+            assignedFieldPeriods.set(student.id, (assignedFieldPeriods.get(student.id) || 0) + 1);
+            lastDutyEndByPerson.set(student.id, segEnd);
+            const visits = locationVisits.get(student.id);
+            if (visits) visits.set(targetAntalyaLocId, (visits.get(targetAntalyaLocId) || 0) + 1);
+            for (const d of dateRange(cursor, segEnd)) {
+              studentAntalyaCoverageByDay.set(d, (studentAntalyaCoverageByDay.get(d) || 0) + 1);
+            }
+            placeFmiAfterDuty(student.id, segEnd, fmiDays);
+            cursor = addDays(segEnd, fmiDays + 1);
+          }
+        }
+      } else {
+        // Antalya günlük kontenjanını aşmayacak şekilde öğrenci pilotları vardiya sırasıyla dağıt
+        let studentCursorIdx = 0;
+        for (let seat = 0; seat < antalyaCount; seat++) {
+          let cursor = firstDutyStart;
+          let waveIdx = 0;
+          while (cursor <= seasonEnd) {
+            const targetDur =
+              waveIdx === 0 && seat % 2 === 1
+                ? Math.min(studentRotDays, halfRotationDays)
+                : studentRotDays;
+            let chosenStudent: Personnel | null = null;
+            for (let attempt = 0; attempt < studentPilots.length; attempt++) {
+              const cand = studentPilots[(studentCursorIdx + attempt) % studentPilots.length];
+              const pMap = occupancy.get(cand.id);
+              const segEndTry = minDateStr(addDays(cursor, targetDur - 1), seasonEnd);
+              const isFree = dateRange(cursor, segEndTry).every(d => !pMap?.has(d));
+              if (isFree) {
+                chosenStudent = cand;
+                studentCursorIdx = (studentCursorIdx + attempt + 1) % studentPilots.length;
+                break;
+              }
+            }
+            if (!chosenStudent) {
+              cursor = addDays(cursor, 1);
+              continue;
+            }
+            const segEnd = minDateStr(addDays(cursor, targetDur - 1), seasonEnd);
+            markRange(chosenStudent.id, cursor, segEnd, 'GOREV');
+            assignments.push({
+              id: crypto.randomUUID(),
+              personnelId: chosenStudent.id,
+              locationId: targetAntalyaLocId,
+              startDate: cursor,
+              endDate: segEnd,
+              type: 'GOREV',
+              note: 'Antalya · Karain Eğitim Merkezi (Öğrenci Pilot)',
+            });
+            const days = diffDaysInclusive(cursor, segEnd);
+            assignedFieldDays.set(chosenStudent.id, (assignedFieldDays.get(chosenStudent.id) || 0) + days);
+            assignedFieldPeriods.set(chosenStudent.id, (assignedFieldPeriods.get(chosenStudent.id) || 0) + 1);
+            lastDutyEndByPerson.set(chosenStudent.id, segEnd);
+            const visits = locationVisits.get(chosenStudent.id);
+            if (visits) visits.set(targetAntalyaLocId, (visits.get(targetAntalyaLocId) || 0) + 1);
+            for (const d of dateRange(cursor, segEnd)) {
+              studentAntalyaCoverageByDay.set(d, (studentAntalyaCoverageByDay.get(d) || 0) + 1);
+            }
+            placeFmiAfterDuty(chosenStudent.id, segEnd, fmiDays);
+            cursor = addDays(segEnd, 1);
+            waveIdx += 1;
+          }
+        }
+      }
+    }
+
+    locations.forEach((loc, locIdx) => {
+      const isStandby = isBell429StandbyRegion(loc);
+      const locRotDays = Math.max(3, loc.rotationDays || (isStandby ? 7 : rotationDays));
+      const count =
+        (loc.requiredMixed || 0) > 0
+          ? loc.requiredMixed!
+          : Math.max(0, (loc.requiredExperienced || 0) + (loc.requiredNew || 0));
+
+      const localPilots = isBell429Kosul2 && !isStandby ? kosul2PilotsByLocId.get(loc.id) || [] : [];
+
+      if (isBell429Kosul2 && localPilots.length >= 2 && count >= 1) {
+        const p1 = localPilots[0];
+        const p2 = localPilots[1];
+        const firstShortDays = Math.min(locRotDays, halfRotationDays); // İlk kişi 1 hafta (7 gün)
+
+        if (count >= 2) {
+          // Hat 1: İkinci bölge pilotu (p2) 2 hafta ile başlar, ardından p1 ve p2 sırayla 2 haftalık periyotlarla değişir
+          const seat1OpeningEnd = minDateStr(addDays(firstDutyStart, locRotDays - 1), seasonEnd);
+          assignFixedLocalSegmentOrFallback(p2, loc, locIdx, firstDutyStart, seat1OpeningEnd);
+
+          let seat1Cursor = addDays(seat1OpeningEnd, 1);
+          let turn = 1;
+          while (seat1Cursor <= seasonEnd) {
+            const currentLocal = turn % 2 === 1 ? p1 : p2;
+            const segEnd = minDateStr(addDays(seat1Cursor, locRotDays - 1), seasonEnd);
+            assignFixedLocalSegmentOrFallback(currentLocal, loc, locIdx, seat1Cursor, segEnd);
+            seat1Cursor = addDays(segEnd, 1);
+            turn += 1;
+          }
+
+          // Hat 2 (Bindirmeli): İlk kişi (p1) 1 hafta görev yapar, ardından tüm sezon Ankara pilotları 2 haftalık bindirmeli devir yapar
+          const seat2OpeningEnd = minDateStr(addDays(firstDutyStart, firstShortDays - 1), seasonEnd);
+          assignFixedLocalSegmentOrFallback(p1, loc, locIdx, firstDutyStart, seat2OpeningEnd);
+
+          const ankaraStart = addDays(seat2OpeningEnd, 1);
+          if (ankaraStart <= seasonEnd) {
+            pushLocWavesToQueue(loc, locIdx, 'MIXED', ankaraStart, locRotDays, locRotDays, 1, 'ANKARA_ONLY');
+          }
+        } else {
+          // Tek hatlı durumda: İlk kişi (p1) 1 hafta, diğer kişi (p2) 2 hafta, ardından sırayla 2'şer hafta birbirini değiştirir
+          const firstEnd = minDateStr(addDays(firstDutyStart, firstShortDays - 1), seasonEnd);
+          assignFixedLocalSegmentOrFallback(p1, loc, locIdx, firstDutyStart, firstEnd);
+
+          let seat1Cursor = addDays(firstEnd, 1);
+          let turn = 1;
+          while (seat1Cursor <= seasonEnd) {
+            const currentLocal = turn % 2 === 1 ? p2 : p1;
+            const segEnd = minDateStr(addDays(seat1Cursor, locRotDays - 1), seasonEnd);
+            assignFixedLocalSegmentOrFallback(currentLocal, loc, locIdx, seat1Cursor, segEnd);
+            seat1Cursor = addDays(segEnd, 1);
+            turn += 1;
+          }
+        }
+
+        // 2'den fazla günlük ihtiyaç tanımlanmışsa kalan hatlar Ankara pilotlarından tamamlanır
+        for (let extraSeat = 2; extraSeat < count; extraSeat++) {
+          pushLocWavesToQueue(
+            loc,
+            locIdx,
+            'MIXED',
+            firstDutyStart,
+            locRotDays,
+            locRotDays,
+            0,
+            'ANKARA_ONLY'
+          );
+        }
+      } else if (isBell429Kosul2 && localPilots.length === 1 && count >= 1) {
+        const pOnly = localPilots[0];
+        const openingEnd = minDateStr(addDays(firstDutyStart, locRotDays - 1), seasonEnd);
+        assignFixedLocalSegmentOrFallback(pOnly, loc, locIdx, firstDutyStart, openingEnd);
+
+        const afterOpening = addDays(openingEnd, 1);
+        if (afterOpening <= seasonEnd) {
+          pushLocWavesToQueue(loc, locIdx, 'MIXED', afterOpening, locRotDays, locRotDays, 1, 'ANKARA_ONLY');
+        }
+        for (let extraSeat = 1; extraSeat < count; extraSeat++) {
+          pushLocWavesToQueue(
+            loc,
+            locIdx,
+            'MIXED',
+            firstDutyStart,
+            locRotDays,
+            locRotDays,
+            0,
+            'ANKARA_ONLY'
+          );
+        }
+      } else if (studentPilots.length > 0 && antalyaLoc && loc.id === antalyaLoc.id) {
+        const poolMode: AllowedPool = isBell429Kosul2 ? 'ANKARA_ONLY' : 'ALL';
+        const allSeasonDays = dateRange(firstDutyStart, seasonEnd);
+        for (let i = 0; i < count; i++) {
+          const initialDuration =
+            !isStandby && conditions.staggeredStart
+              ? globalIdx % 2 === 0
+                ? locRotDays
+                : Math.min(locRotDays, halfRotationDays)
+              : locRotDays;
+          let gapStart: string | null = null;
+          let gapEnd = '';
+          const flushUncovered = () => {
+            if (!gapStart) return;
+            if (gapStart === firstDutyStart && gapEnd === seasonEnd) {
+              pushLocWavesToQueue(loc, locIdx, 'MIXED', firstDutyStart, initialDuration, locRotDays, 0, poolMode);
+            } else {
+              let cursor = gapStart;
+              let wave = 0;
+              while (cursor <= gapEnd) {
+                const segEnd = minDateStr(addDays(cursor, locRotDays - 1), gapEnd);
+                blockQueue.push({
+                  locationId: loc.id,
+                  locationName: loc.name,
+                  locationOrder: locIdx,
+                  category: 'MIXED',
+                  blockStart: cursor,
+                  blockEnd: segEnd,
+                  isFirstWave: wave === 0 && cursor === firstDutyStart,
+                  isAnkaraStandby: isStandby,
+                  allowedPool: poolMode,
+                });
+                cursor = addDays(segEnd, 1);
+                wave += 1;
+              }
+            }
+            gapStart = null;
+          };
+          for (const d of allSeasonDays) {
+            if ((studentAntalyaCoverageByDay.get(d) || 0) > i) {
+              flushUncovered();
+            } else {
+              if (!gapStart) gapStart = d;
+              gapEnd = d;
+            }
+          }
+          flushUncovered();
+          if (!isStandby) globalIdx += 1;
+        }
+      } else {
+        const poolMode: AllowedPool = isBell429Kosul2 ? 'ANKARA_ONLY' : 'ALL';
+        for (let i = 0; i < count; i++) {
+          const initialDuration =
+            !isStandby && conditions.staggeredStart
+              ? globalIdx % 2 === 0
+                ? locRotDays
+                : Math.min(locRotDays, halfRotationDays)
+              : locRotDays;
+          pushLocWavesToQueue(loc, locIdx, 'MIXED', firstDutyStart, initialDuration, locRotDays, 0, poolMode);
+          if (!isStandby) globalIdx += 1;
+        }
+      }
+    });
+  } else {
+    let expIdx = 0;
+    let newIdx = 0;
+    let mixedIdx = 0;
+    let localTechBaseIdx = 0;
+
+    locations.forEach((loc, locIdx) => {
+      const isStandby = isBell429StandbyRegion(loc);
+      const locRotDays = Math.max(3, loc.rotationDays || (isStandby ? 7 : rotationDays));
+      const expCount = Math.max(0, loc.requiredExperienced || 0);
+      const newCount = supportsNewSplit ? Math.max(0, loc.requiredNew || 0) : 0;
+      const mixedCount = Math.max(0, loc.requiredMixed || 0);
+      const localTechs = isBell429Kosul2 && !isStandby ? kosul2PilotsByLocId.get(loc.id) || [] : [];
+
+      if (isBell429Kosul2 && localTechs.length >= 1 && expCount + newCount + mixedCount >= 1) {
+        const localTech = localTechs[0];
+        const supportCat: SlotCategory = 'MIXED';
+        const supportDays = Math.max(1, fmiDays || 5);
+        // Bindirmeli başlangıçta Antalya ve İzmir destekleme haftaları ile 4 gün FMI'lar çakışmasın diye ikinci sabit üssün açılışını kaydır
+        const initialLocalDays =
+          conditions.staggeredStart && localTechBaseIdx % 2 === 1
+            ? Math.max(4, Math.min(locRotDays, supportDays))
+            : locRotDays;
+        localTechBaseIdx += 1;
+
+        // Hat 1: Bölge sabit teknisyeni görev yapar -> 5 gün FMI döneminde Ankara'dan 5 günlük Bell-429 Dış Görev Destekleme planlanır
+        let cursor = firstDutyStart;
+        let cycle = 0;
+        while (cursor <= seasonEnd) {
+          const cycleDays = cycle === 0 ? initialLocalDays : locRotDays;
+          const dutyEnd = minDateStr(addDays(cursor, cycleDays - 1), seasonEnd);
+          assignFixedLocalSegmentOrFallback(localTech, loc, locIdx, cursor, dutyEnd);
+
+          const supportStart = addDays(dutyEnd, 1);
+          if (supportStart > seasonEnd) break;
+
+          const supportEnd = minDateStr(addDays(supportStart, supportDays - 1), seasonEnd);
+          blockQueue.push({
+            locationId: loc.id,
+            locationName: loc.name,
+            locationOrder: locIdx,
+            category: supportCat,
+            blockStart: supportStart,
+            blockEnd: supportEnd,
+            isFirstWave: false,
+            isAnkaraStandby: false,
+            isSupportDuty: true,
+            allowedPool: 'ANKARA_ONLY',
+          });
+
+          cursor = addDays(supportEnd, 1);
+          cycle += 1;
+        }
+
+        // Kalan ihtiyaç hatları (ör. ikinci teknisyen kadrosu varsa) Ankara havuzundan tamamlanır
+        let remExp = expCount;
+        let remNew = newCount;
+        let remMixed = mixedCount;
+        if (remMixed > 0) {
+          remMixed -= 1;
+        } else if (remExp > 0) {
+          remExp -= 1;
+        } else if (remNew > 0) {
+          remNew -= 1;
+        }
+
+        const remExpCat: SlotCategory =
+          department === 'TÜMÜ' && remNew === 0 ? 'MIXED' : 'EXP';
+
+        for (let i = 0; i < remExp; i++) {
+          const initialDuration = conditions.staggeredStart
+            ? expIdx % 2 === 0
+              ? locRotDays
+              : Math.min(locRotDays, halfRotationDays)
+            : locRotDays;
+          pushLocWavesToQueue(loc, locIdx, remExpCat, firstDutyStart, initialDuration, locRotDays, 0, 'ANKARA_ONLY');
+          expIdx += 1;
+        }
+        for (let i = 0; i < remNew; i++) {
+          const initialDuration = conditions.staggeredStart
+            ? newIdx % 2 === 0
+              ? Math.min(locRotDays, halfRotationDays)
+              : locRotDays
+            : locRotDays;
+          pushLocWavesToQueue(loc, locIdx, 'NEW', firstDutyStart, initialDuration, locRotDays, 0, 'ANKARA_ONLY');
+          newIdx += 1;
+        }
+        for (let i = 0; i < remMixed; i++) {
+          const initialDuration = conditions.staggeredStart
+            ? mixedIdx % 2 === 0
+              ? locRotDays
+              : Math.min(locRotDays, halfRotationDays)
+            : locRotDays;
+          pushLocWavesToQueue(loc, locIdx, 'MIXED', firstDutyStart, initialDuration, locRotDays, 0, 'ANKARA_ONLY');
+          mixedIdx += 1;
+        }
+      } else {
+        const poolMode: AllowedPool = isBell429Kosul2 ? 'ANKARA_ONLY' : 'ALL';
+        const expSlotCat: SlotCategory =
+          department === 'TÜMÜ' && newCount === 0 ? 'MIXED' : 'EXP';
+        for (let i = 0; i < expCount; i++) {
+          const initialDuration =
+            !isStandby && conditions.staggeredStart
+              ? expIdx % 2 === 0
+                ? locRotDays
+                : Math.min(locRotDays, halfRotationDays)
+              : locRotDays;
+          pushLocWavesToQueue(loc, locIdx, expSlotCat, firstDutyStart, initialDuration, locRotDays, 0, poolMode);
+          if (!isStandby) expIdx += 1;
+        }
+
+        for (let i = 0; i < newCount; i++) {
+          const initialDuration =
+            !isStandby && conditions.staggeredStart
+              ? newIdx % 2 === 0
+                ? Math.min(locRotDays, halfRotationDays)
+                : locRotDays
+              : locRotDays;
+          pushLocWavesToQueue(loc, locIdx, 'NEW', firstDutyStart, initialDuration, locRotDays, 0, poolMode);
+          if (!isStandby) newIdx += 1;
+        }
+
+        for (let i = 0; i < mixedCount; i++) {
+          const initialDuration =
+            !isStandby && conditions.staggeredStart
+              ? mixedIdx % 2 === 0
+                ? locRotDays
+                : Math.min(locRotDays, halfRotationDays)
+              : locRotDays;
+          pushLocWavesToQueue(loc, locIdx, 'MIXED', firstDutyStart, initialDuration, locRotDays, 0, poolMode);
+          if (!isStandby) mixedIdx += 1;
+        }
+      }
+    });
+  }
+
+  const categoryPriority = (cat: SlotCategory): number =>
+    cat === 'EXP' ? 0 : cat === 'NEW' ? 1 : 2;
+
+  const sortQueue = () => {
+    blockQueue.sort((a, b) => {
+      // Chronological scheduling prevents future weeks' support/field duties from stealing current week's AB1/AB2 full-week standby candidates
+      if (a.blockStart !== b.blockStart) return a.blockStart.localeCompare(b.blockStart);
+      if (a.isAnkaraStandby !== b.isAnkaraStandby) return a.isAnkaraStandby ? 1 : -1;
+      if (Boolean(a.isSupportDuty) !== Boolean(b.isSupportDuty)) return a.isSupportDuty ? -1 : 1;
+      const cp = categoryPriority(a.category) - categoryPriority(b.category);
+      if (cp !== 0) return cp;
+      return a.locationOrder - b.locationOrder;
+    });
+  };
+  sortQueue();
+
+  onProgress?.({
+    percent: 65,
+    stage: 'Görev, Ankara mesai şartları, FMI ve katsayı dengesi hesaplanıyor...',
+  });
+  await yieldToUI(40);
+
+  const isFreeForRange = (
+    personId: string,
+    start: string,
+    end: string,
+    respectAnkaraReserve: boolean,
+    respectSupportReserve: boolean
+  ): boolean => {
+    const map = occupancy.get(personId);
+    const reserve = ankaraReserve.get(personId);
+    const supReserve = supportMondayReserve.get(personId);
+    if (!map) return false;
+    for (const day of dateRange(start, end)) {
+      if (map.has(day)) return false;
+      if (respectAnkaraReserve && reserve?.has(day)) return false;
+      if (respectSupportReserve && supReserve?.has(day)) return false;
+    }
+    return true;
+  };
+
+  const getMaxFreeEndFrom = (
+    personId: string,
+    start: string,
+    maxEnd: string,
+    respectAnkaraReserve: boolean,
+    respectSupportReserve: boolean
+  ): string | null => {
+    const map = occupancy.get(personId);
+    const reserve = ankaraReserve.get(personId);
+    const supReserve = supportMondayReserve.get(personId);
+    if (!map) return null;
+    let lastFree: string | null = null;
+    for (const day of dateRange(start, maxEnd)) {
+      if (map.has(day)) break;
+      if (respectAnkaraReserve && reserve?.has(day)) break;
+      if (respectSupportReserve && supReserve?.has(day)) break;
+      lastFree = day;
+    }
+    return lastFree;
+  };
+
+  const isPhysicallyInAnkaraMesai = (personId: string, day: string): boolean => {
+    const kind = occupancy.get(personId)?.get(day);
+    return !kind || kind === 'STANDBY_ANKARA';
+  };
+
+  const preservesGroupAnkaraPresence = (
+    personId: string,
+    block: PendingShiftBlock,
+    dutyEnd: string
+  ): boolean => {
+    // Ankara 1/2 Bekleme ekibi Ankara içinde nöbet tuttuğu için Ankara varlığını bozmaz
+    if (block.isAnkaraStandby) return true;
+
+    const effectiveFmi = block.isSupportDuty && useTechSupport4DayFmi ? 4 : fmiDays;
+    const checkEnd = effectiveFmi > 0 ? minDateStr(addDays(dutyEnd, effectiveFmi), seasonEnd) : dutyEnd;
+    const days = dateRange(block.blockStart, checkEnd);
+
+    if (
+      enforceSecondaryAnkara &&
+      secondaryRoleGroup.length >= 2 &&
+      secondaryRoleIdSet.has(personId)
+    ) {
+      for (const day of days) {
+        const anotherInAnkara = secondaryRoleGroup.some(
+          other => other.id !== personId && isPhysicallyInAnkaraMesai(other.id, day)
+        );
+        if (!anotherInAnkara) return false;
+      }
+    }
+
+    if (
+      enforceMaintAnkara &&
+      maintGroup.length >= 2 &&
+      maintGroupIdSet.has(personId)
+    ) {
+      for (const day of days) {
+        const anotherMaintInAnkara = maintGroup.some(
+          other => other.id !== personId && isPhysicallyInAnkaraMesai(other.id, day)
+        );
+        if (!anotherMaintInAnkara) return false;
+      }
+    }
+
+    return true;
+  };
+
+  const totalStandbySlots = effectiveLocations
+    .filter(isBell429StandbyRegion)
+    .reduce((sum, l) => {
+      const c =
+        (l.requiredMixed || 0) > 0
+          ? l.requiredMixed!
+          : Math.max(0, (l.requiredExperienced || 0) + (l.requiredNew || 0));
+      return sum + c;
+    }, 0);
+  const totalStandbyManDays = totalStandbySlots * Math.max(1, diffDaysInclusive(firstDutyStart, seasonEnd));
+  const standbyEligibleCount = Math.max(
+    1,
+    validStandbyIdSet.size > 0
+      ? validStandbyIdSet.size
+      : isBell429Kosul2
+      ? Math.max(1, personnel.length - kosul2RegionalPilotIds.size)
+      : personnel.length
+  );
+  const idealStandbyDays = Math.max(7, totalStandbyManDays / standbyEligibleCount);
+
+  const totalSupportManDays = blockQueue
+    .filter(b => b.isSupportDuty)
+    .reduce((s, b) => s + diffDaysInclusive(b.blockStart, b.blockEnd), 0);
+  const supportEligibleCount = Math.max(
+    1,
+    isBell429Kosul2 ? personnel.length - kosul2RegionalPilotIds.size : personnel.length
+  );
+  const idealSupportDays = Math.max(5, totalSupportManDays / supportEligibleCount);
+
+  const scoreCandidate = (p: Personnel, block: PendingShiftBlock): number => {
+    if (block.isAnkaraStandby) {
+      const currentStandby = assignedStandbyDays.get(p.id) || 0;
+      const standbyRatio = currentStandby / idealStandbyDays;
+      const lastSbEnd = lastStandbyEndByPerson.get(p.id);
+      const sbIdleDays = lastSbEnd ? diffDaysInclusive(lastSbEnd, block.blockStart) : 500;
+      const restScore = -Math.min(sbIdleDays, 500) * 0.002;
+      const orderScore = (p.orderNo || 999) * 0.00001;
+      return standbyRatio + restScore + orderScore;
+    }
+
+    if (block.isSupportDuty) {
+      const currentSupport = assignedSupportDays.get(p.id) || 0;
+      const supportRatio = currentSupport / idealSupportDays;
+      const lastEnd = lastDutyEndByPerson.get(p.id);
+      const idleDays = lastEnd ? diffDaysInclusive(lastEnd, block.blockStart) : 500;
+      const restScore = -Math.min(idleDays, 500) * 0.003;
+      const factorBonus = -(Number(p.workloadFactor) || 1.0) * 0.01;
+      const orderScore = (p.orderNo || 999) * 0.00001;
+      return supportRatio + factorBonus + restScore + orderScore;
+    }
+
+    const prev = conditions.includePreviousDutyBalance ? Number(p.previousDutyDays) || 0 : 0;
+    const minRequiredDutyDays = 3 * rotationDays;
+    const idealTotal = Math.max(minRequiredDutyDays, stats.baseDutyDays * (Number(p.workloadFactor) || 0.1));
+    const currentAssigned = assignedFieldDays.get(p.id) || 0;
+    const completionRatio = (currentAssigned + prev) / idealTotal;
+
+    const factorBonus = -(Number(p.workloadFactor) || 1.0) * 0.01;
+
+    const lastEnd = lastDutyEndByPerson.get(p.id);
+    const idleDays = lastEnd ? diffDaysInclusive(lastEnd, block.blockStart) : 500;
+    // Stronger rotation bonus for maintenance/secondary roles so they rotate fairly ("devir daim")
+    const restWeight =
+      maintGroupIdSet.has(p.id) || secondaryRoleIdSet.has(p.id) ? 0.004 : 0.001;
+    const restScore = -Math.min(idleDays, 500) * restWeight;
+
+    const visits = locationVisits.get(p.id)?.get(block.locationId) || 0;
+    const locationVarietyScore = visits * 0.015;
+
+    const orderScore = (p.orderNo || 999) * 0.00001;
+
+    return completionRatio + factorBonus + restScore + locationVarietyScore + orderScore;
+  };
+
+  interface FilterTier {
+    allowExperience: (p: Personnel, cat: SlotCategory) => boolean;
+    respectFirstWaveProtection: boolean;
+    respectAnkaraReserve: boolean;
+    respectSupportReserve: boolean;
+    respectGroupAnkaraPresence: boolean;
+    respectStandbyTeam: boolean;
+    respectPoolRestriction: boolean;
+    allowPartial: boolean;
+  }
+
+  const pickCandidate = (
+    block: PendingShiftBlock
+  ): { person: Personnel; actualEnd: string } | null => {
+    const matchesExact = (p: Personnel, cat: SlotCategory): boolean => {
+      if (cat === 'MIXED') return true;
+      if (personnelType === 'Uçuş Teknisyeni' && !supportsNewSplit) return true;
+      if (cat === 'EXP') return p.experience === 'Tecrübeli';
+      return p.experience === 'Yeni';
+    };
+
+    const matchesWithNF = (p: Personnel, cat: SlotCategory): boolean => {
+      if (matchesExact(p, cat)) return true;
+      return p.experience === 'N/F';
+    };
+
+    const tiers: FilterTier[] = [
+      // Strict tiers: all constraints active
+      {
+        allowExperience: matchesExact,
+        respectFirstWaveProtection: true,
+        respectAnkaraReserve: true,
+        respectSupportReserve: true,
+        respectGroupAnkaraPresence: true,
+        respectStandbyTeam: true,
+        respectPoolRestriction: true,
+        allowPartial: false,
+      },
+      {
+        allowExperience: matchesWithNF,
+        respectFirstWaveProtection: true,
+        respectAnkaraReserve: true,
+        respectSupportReserve: true,
+        respectGroupAnkaraPresence: true,
+        respectStandbyTeam: true,
+        respectPoolRestriction: true,
+        allowPartial: false,
+      },
+      {
+        allowExperience: matchesWithNF,
+        respectFirstWaveProtection: false,
+        respectAnkaraReserve: true,
+        respectSupportReserve: true,
+        respectGroupAnkaraPresence: true,
+        respectStandbyTeam: true,
+        respectPoolRestriction: true,
+        allowPartial: false,
+      },
+      {
+        allowExperience: () => true,
+        respectFirstWaveProtection: true,
+        respectAnkaraReserve: true,
+        respectSupportReserve: true,
+        respectGroupAnkaraPresence: true,
+        respectStandbyTeam: true,
+        respectPoolRestriction: true,
+        allowPartial: false,
+      },
+      {
+        allowExperience: () => true,
+        respectFirstWaveProtection: false,
+        respectAnkaraReserve: true,
+        respectSupportReserve: true,
+        respectGroupAnkaraPresence: true,
+        respectStandbyTeam: true,
+        respectPoolRestriction: true,
+        allowPartial: false,
+      },
+      // Prefer keeping whole blocks (e.g. 5-day support) intact over relaxing 1-day post-FMI reserve before partial splitting
+      {
+        allowExperience: matchesWithNF,
+        respectFirstWaveProtection: false,
+        respectAnkaraReserve: false,
+        respectSupportReserve: true,
+        respectGroupAnkaraPresence: true,
+        respectStandbyTeam: true,
+        respectPoolRestriction: true,
+        allowPartial: false,
+      },
+      {
+        allowExperience: () => true,
+        respectFirstWaveProtection: false,
+        respectAnkaraReserve: false,
+        respectSupportReserve: true,
+        respectGroupAnkaraPresence: true,
+        respectStandbyTeam: true,
+        respectPoolRestriction: true,
+        allowPartial: false,
+      },
+      // Whole-block fallback for Ankara 1/2 Bekleme when someone is in post-FMI Ankara reserve/Monday wait (AB1/AB2 IS in Ankara mesai)
+      {
+        allowExperience: () => true,
+        respectFirstWaveProtection: false,
+        respectAnkaraReserve: false,
+        respectSupportReserve: false,
+        respectGroupAnkaraPresence: true,
+        respectStandbyTeam: true,
+        respectPoolRestriction: true,
+        allowPartial: false,
+      },
+      {
+        allowExperience: matchesWithNF,
+        respectFirstWaveProtection: false,
+        respectAnkaraReserve: true,
+        respectSupportReserve: true,
+        respectGroupAnkaraPresence: true,
+        respectStandbyTeam: true,
+        respectPoolRestriction: true,
+        allowPartial: true,
+      },
+      {
+        allowExperience: () => true,
+        respectFirstWaveProtection: false,
+        respectAnkaraReserve: true,
+        respectSupportReserve: true,
+        respectGroupAnkaraPresence: true,
+        respectStandbyTeam: true,
+        respectPoolRestriction: true,
+        allowPartial: true,
+      },
+      {
+        allowExperience: () => true,
+        respectFirstWaveProtection: false,
+        respectAnkaraReserve: false,
+        respectSupportReserve: true,
+        respectGroupAnkaraPresence: true,
+        respectStandbyTeam: true,
+        respectPoolRestriction: true,
+        allowPartial: true,
+      },
+      // Final emergency fallback only for field/support missions if no non-reserved candidate exists
+      {
+        allowExperience: () => true,
+        respectFirstWaveProtection: false,
+        respectAnkaraReserve: false,
+        respectSupportReserve: block.isAnkaraStandby,
+        respectGroupAnkaraPresence: false,
+        respectStandbyTeam: !block.isAnkaraStandby,
+        respectPoolRestriction: true,
+        allowPartial: true,
+      },
+      {
+        allowExperience: () => true,
+        respectFirstWaveProtection: false,
+        respectAnkaraReserve: false,
+        respectSupportReserve: false,
+        respectGroupAnkaraPresence: false,
+        respectStandbyTeam: false,
+        respectPoolRestriction: true,
+        allowPartial: false,
+      },
+      {
+        allowExperience: () => true,
+        respectFirstWaveProtection: false,
+        respectAnkaraReserve: false,
+        respectSupportReserve: block.isAnkaraStandby,
+        respectGroupAnkaraPresence: false,
+        respectStandbyTeam: false,
+        respectPoolRestriction: true,
+        allowPartial: true,
+      },
+      {
+        allowExperience: () => true,
+        respectFirstWaveProtection: false,
+        respectAnkaraReserve: false,
+        respectSupportReserve: block.isAnkaraStandby,
+        respectGroupAnkaraPresence: false,
+        respectStandbyTeam: false,
+        respectPoolRestriction: false,
+        allowPartial: true,
+      },
+    ];
+
+    for (const tier of tiers) {
+      // Ankara 1/2 Bekleme (AB1 / AB2) MUST NEVER split mid-week across 2 people
+      if (block.isAnkaraStandby && tier.allowPartial) {
+        continue;
+      }
+      // In Koşul 2, regional base pilots/techs must NEVER be placed on Ankara 1/2 Bekleme
+      if (!tier.respectPoolRestriction && block.isAnkaraStandby && isBell429Kosul2) {
+        continue;
+      }
+
+      const candidates: Array<{ person: Personnel; actualEnd: string; spanDays: number; score: number }> = [];
+
+      for (const p of personnel) {
+        if (studentPilotIdSet.has(p.id)) continue;
+        if (!tier.allowExperience(p, block.category)) continue;
+
+        if (
+          (tier.respectPoolRestriction || (block.isAnkaraStandby && isBell429Kosul2)) &&
+          block.allowedPool === 'ANKARA_ONLY' &&
+          kosul2RegionalPilotIds.has(p.id)
+        ) {
+          continue;
+        }
+
+        if (
+          tier.respectStandbyTeam &&
+          block.isAnkaraStandby &&
+          validStandbyIdSet.size > 0 &&
+          !validStandbyIdSet.has(p.id)
+        ) {
+          continue;
+        }
+
+        if (
+          tier.respectFirstWaveProtection &&
+          conditions.protectSpecialRolesOnFirstShift &&
+          block.isFirstWave &&
+          !block.isAnkaraStandby &&
+          (Number(p.workloadFactor) || 1.0) < 1.0
+        ) {
+          continue;
+        }
+
+        if (!tier.allowPartial) {
+          if (
+            !isFreeForRange(
+              p.id,
+              block.blockStart,
+              block.blockEnd,
+              tier.respectAnkaraReserve,
+              tier.respectSupportReserve
+            )
+          ) {
+            continue;
+          }
+          if (
+            tier.respectGroupAnkaraPresence &&
+            !preservesGroupAnkaraPresence(p.id, block, block.blockEnd)
+          ) {
+            continue;
+          }
+          candidates.push({
+            person: p,
+            actualEnd: block.blockEnd,
+            spanDays: diffDaysInclusive(block.blockStart, block.blockEnd),
+            score: scoreCandidate(p, block),
+          });
+        } else {
+          const maxFreeEnd = getMaxFreeEndFrom(
+            p.id,
+            block.blockStart,
+            block.blockEnd,
+            tier.respectAnkaraReserve,
+            tier.respectSupportReserve
+          );
+          if (!maxFreeEnd) continue;
+          const spanDays = diffDaysInclusive(block.blockStart, maxFreeEnd);
+          const blockSpan = diffDaysInclusive(block.blockStart, block.blockEnd);
+          const remainderDays = maxFreeEnd < block.blockEnd ? blockSpan - spanDays : 0;
+          const minChunkFloor = block.isAnkaraStandby ? 3 : Math.max(5, halfRotationDays);
+          if (block.isAnkaraStandby && spanDays < 2 && maxFreeEnd < seasonEnd) {
+            continue;
+          }
+          if (tier.respectGroupAnkaraPresence) {
+            if (spanDays < Math.min(blockSpan, minChunkFloor)) {
+              continue;
+            }
+            if (remainderDays > 0 && remainderDays < minChunkFloor) {
+              continue;
+            }
+          }
+          if (
+            tier.respectGroupAnkaraPresence &&
+            !preservesGroupAnkaraPresence(p.id, block, maxFreeEnd)
+          ) {
+            continue;
+          }
+          candidates.push({
+            person: p,
+            actualEnd: maxFreeEnd,
+            spanDays,
+            score: scoreCandidate(p, block),
+          });
+        }
+      }
+
+      if (candidates.length > 0) {
+        candidates.sort((a, b) => {
+          if (tier.allowPartial && a.spanDays !== b.spanDays) {
+            return b.spanDays - a.spanDays;
+          }
+          return a.score - b.score;
+        });
+        return { person: candidates[0].person, actualEnd: candidates[0].actualEnd };
+      }
+    }
+
+    return null;
+  };
+
+  // 4. Process Chronological Shift Queue
+  while (blockQueue.length > 0) {
+    const block = blockQueue.shift()!;
+    if (block.blockEnd < block.blockStart) continue;
+    if (
+      block.isAnkaraStandby &&
+      diffDaysInclusive(block.blockStart, block.blockEnd) < 2 &&
+      block.blockEnd < seasonEnd
+    ) {
+      continue;
+    }
+
+    const chosen = pickCandidate(block);
+    if (!chosen) {
+      if (block.isAnkaraStandby) {
+        continue;
+      }
+      const nextStart = addDays(block.blockStart, 1);
+      if (nextStart <= block.blockEnd) {
+        blockQueue.push({ ...block, blockStart: nextStart });
+        sortQueue();
+      }
+      continue;
+    }
+
+    const { person, actualEnd } = chosen;
+
+    markRange(
+      person.id,
+      block.blockStart,
+      actualEnd,
+      block.isAnkaraStandby ? 'STANDBY_ANKARA' : 'GOREV'
+    );
+    assignments.push({
+      id: crypto.randomUUID(),
+      personnelId: person.id,
+      locationId: block.locationId,
+      startDate: block.blockStart,
+      endDate: actualEnd,
+      type: 'GOREV',
+      isSupportDuty: block.isSupportDuty || undefined,
+      note: block.isAnkaraStandby
+        ? `${block.locationName} (Ankara İçi 7 Gün)`
+        : block.isSupportDuty
+        ? `${block.locationName} · Bell-429 Dış Görev Destekleme`
+        : `${block.locationName} Görevi`,
+    });
+
+    const dutyDays = diffDaysInclusive(block.blockStart, actualEnd);
+    if (block.isAnkaraStandby) {
+      assignedStandbyDays.set(person.id, (assignedStandbyDays.get(person.id) || 0) + dutyDays);
+      lastStandbyEndByPerson.set(person.id, actualEnd);
+    } else if (block.isSupportDuty) {
+      assignedSupportDays.set(person.id, (assignedSupportDays.get(person.id) || 0) + dutyDays);
+      lastDutyEndByPerson.set(person.id, actualEnd);
+    } else {
+      assignedFieldDays.set(person.id, (assignedFieldDays.get(person.id) || 0) + dutyDays);
+      assignedFieldPeriods.set(person.id, (assignedFieldPeriods.get(person.id) || 0) + 1);
+      lastDutyEndByPerson.set(person.id, actualEnd);
+    }
+
+    const pVisits = locationVisits.get(person.id);
+    if (pVisits) {
+      pVisits.set(block.locationId, (pVisits.get(block.locationId) || 0) + 1);
+    }
+
+    // Place FMI rest & mandatory Ankara reserve only after field/support deployment (not Ankara standby)
+    if (!block.isAnkaraStandby) {
+      const dutyFmiDays = block.isSupportDuty && useTechSupport4DayFmi ? 4 : fmiDays;
+      const joinMonday = Boolean(block.isSupportDuty && useTechSupport4DayFmi);
+      placeFmiAfterDuty(person.id, actualEnd, dutyFmiDays);
+      markAnkaraReserveAfterDuty(person.id, actualEnd, dutyFmiDays, joinMonday);
+    }
+
+    if (actualEnd < block.blockEnd) {
+      const remainderStart = addDays(actualEnd, 1);
+      if (remainderStart <= block.blockEnd) {
+        blockQueue.push({
+          ...block,
+          blockStart: remainderStart,
+          isFirstWave: false,
+        });
+        sortQueue();
+      }
+    }
+  }
+
+  onProgress?.({
+    percent: 84,
+    stage: '1.0 / 1.0 personel arasında eşit görev dağılımı optimize ediliyor...',
+  });
+  await yieldToUI(35);
+
+  const standbyLocationIds = new Set(
+    locations.filter(isBell429StandbyRegion).map(l => l.id)
+  );
+
+  // 5. Post-Scheduling Equalization Pass for 1.0 / 1.0 Personnel (Field, Support, & Standby separately)
+  if (equalizeStandard) {
+    type EqDutyCategory = 'FIELD' | 'STANDBY' | 'SUPPORT';
+    const isStandbyAssignment = (a: RosterAssignment): boolean =>
+      Boolean(a.locationId && standbyLocationIds.has(a.locationId));
+
+    const getAssignmentCategory = (a: RosterAssignment): EqDutyCategory => {
+      if (isStandbyAssignment(a)) return 'STANDBY';
+      if (a.isSupportDuty) return 'SUPPORT';
+      return 'FIELD';
+    };
+
+    const getDutyFmiDays = (isStandby: boolean, isSupport: boolean): number => {
+      if (isStandby) return 0;
+      if (isSupport && useTechSupport4DayFmi) return 4;
+      return fmiDays;
+    };
+
+    const getEffectiveMetric = (personId: string, cat: EqDutyCategory): number => {
+      const p = personById.get(personId);
+      const prev =
+        cat === 'FIELD' && conditions.includePreviousDutyBalance && p
+          ? Number(p.previousDutyDays) || 0
+          : 0;
+      const duty = assignments
+        .filter(
+          a =>
+            a.personnelId === personId &&
+            a.type === 'GOREV' &&
+            getAssignmentCategory(a) === cat
+        )
+        .reduce((sum, a) => sum + diffDaysInclusive(a.startDate, a.endDate), 0);
+      return duty + prev;
+    };
+
+    const rebuildOccupancyFor = (personId: string) => {
+      const map = new Map<string, OccupancyKind>();
+      const reserve = new Set<string>();
+      const supReserve = new Set<string>();
+      for (const a of assignments) {
+        if (a.personnelId !== personId) continue;
+        const isStandby = isStandbyAssignment(a);
+        const isSupport = Boolean(a.isSupportDuty);
+        const kind: OccupancyKind =
+          a.type === 'FMI'
+            ? 'FMI'
+            : isStandby
+            ? 'STANDBY_ANKARA'
+            : 'GOREV';
+        for (const day of dateRange(a.startDate, a.endDate)) {
+          map.set(day, kind);
+        }
+        const durFmi = getDutyFmiDays(isStandby, isSupport);
+        const joinMonday = !isStandby && isSupport && useTechSupport4DayFmi;
+        if (
+          kind === 'GOREV' &&
+          !isStandby &&
+          (joinMonday || (requireAnkaraAfterFmi && minAnkaraDaysAfterFmi > 0)) &&
+          a.endDate < seasonEnd
+        ) {
+          const ankStart = addDays(a.endDate, durFmi + 1);
+          if (ankStart <= seasonEnd) {
+            const rawEnd = joinMonday
+              ? getSupportMondayReserveEnd(ankStart)
+              : addDays(ankStart, minAnkaraDaysAfterFmi - 1);
+            const ankEnd = minDateStr(rawEnd, seasonEnd);
+            const targetSet = joinMonday ? supReserve : reserve;
+            for (const day of dateRange(ankStart, ankEnd)) {
+              targetSet.add(day);
+            }
+          }
+        }
+      }
+      occupancy.set(personId, map);
+      ankaraReserve.set(personId, reserve);
+      supportMondayReserve.set(personId, supReserve);
+    };
+
+    const canAcceptDutyRange = (
+      personId: string,
+      dutyStart: string,
+      dutyEnd: string,
+      dutyCategory: EqDutyCategory,
+      ignoreAssignmentIds: Set<string>
+    ): boolean => {
+      const isStandbyDuty = dutyCategory === 'STANDBY';
+      const isSupportDuty = dutyCategory === 'SUPPORT';
+      if (studentPilotIdSet.has(personId)) {
+        return false;
+      }
+      if (isStandbyDuty && validStandbyIdSet.size > 0 && !validStandbyIdSet.has(personId)) {
+        return false;
+      }
+      if ((isStandbyDuty || isSupportDuty) && isBell429Kosul2 && kosul2RegionalPilotIds.has(personId)) {
+        return false;
+      }
+      const otherAssignments = assignments.filter(
+        a => a.personnelId === personId && !ignoreAssignmentIds.has(a.id || '')
+      );
+      const busy = new Set<string>();
+      const reserve = new Set<string>();
+
+      for (const a of otherAssignments) {
+        for (const day of dateRange(a.startDate, a.endDate)) {
+          busy.add(day);
+        }
+        const isOtherStandby = isStandbyAssignment(a);
+        const isOtherSupport = Boolean(a.isSupportDuty);
+        const otherFmi = getDutyFmiDays(isOtherStandby, isOtherSupport);
+        const otherJoinMon = !isOtherStandby && isOtherSupport && useTechSupport4DayFmi;
+        if (
+          a.type === 'GOREV' &&
+          !isOtherStandby &&
+          (otherJoinMon || (requireAnkaraAfterFmi && minAnkaraDaysAfterFmi > 0)) &&
+          a.endDate < seasonEnd
+        ) {
+          const ankStart = addDays(a.endDate, otherFmi + 1);
+          if (ankStart <= seasonEnd) {
+            const rawEnd = otherJoinMon
+              ? getSupportMondayReserveEnd(ankStart)
+              : addDays(ankStart, minAnkaraDaysAfterFmi - 1);
+            const ankEnd = minDateStr(rawEnd, seasonEnd);
+            for (const day of dateRange(ankStart, ankEnd)) {
+              reserve.add(day);
+            }
+          }
+        }
+      }
+
+      for (const day of dateRange(dutyStart, dutyEnd)) {
+        if (busy.has(day) || reserve.has(day)) return false;
+      }
+
+      const incomingFmi = getDutyFmiDays(isStandbyDuty, isSupportDuty);
+      const incomingJoinMon = !isStandbyDuty && isSupportDuty && useTechSupport4DayFmi;
+
+      if (!isStandbyDuty && incomingFmi > 0 && dutyEnd < seasonEnd) {
+        const fmiStart = addDays(dutyEnd, 1);
+        const fmiEnd = minDateStr(addDays(dutyEnd, incomingFmi), seasonEnd);
+        for (const a of otherAssignments) {
+          if (a.type === 'GOREV' || a.type === 'FMI') {
+            if (a.startDate <= fmiEnd && a.endDate >= fmiStart) return false;
+          }
+        }
+      }
+
+      if (
+        !isStandbyDuty &&
+        (incomingJoinMon || (requireAnkaraAfterFmi && minAnkaraDaysAfterFmi > 0)) &&
+        dutyEnd < seasonEnd
+      ) {
+        const ankStart = addDays(dutyEnd, incomingFmi + 1);
+        if (ankStart <= seasonEnd) {
+          const rawEnd = incomingJoinMon
+            ? getSupportMondayReserveEnd(ankStart)
+            : addDays(ankStart, minAnkaraDaysAfterFmi - 1);
+          const ankEnd = minDateStr(rawEnd, seasonEnd);
+          for (const a of otherAssignments) {
+            if (a.type === 'GOREV' && a.startDate <= ankEnd && a.endDate >= ankStart) {
+              return false;
+            }
+          }
+        }
+      }
+
+      return true;
+    };
+
+    const removeFmiImmediatelyAfter = (
+      personId: string,
+      dutyEnd: string,
+      customFmiDays = fmiDays
+    ): RosterAssignment[] => {
+      const span = Math.max(fmiDays, customFmiDays);
+      if (span <= 0 || dutyEnd >= seasonEnd) return [];
+      const fmiStart = addDays(dutyEnd, 1);
+      const fmiMaxEnd = minDateStr(addDays(dutyEnd, span), seasonEnd);
+      const removed: RosterAssignment[] = [];
+      for (let i = assignments.length - 1; i >= 0; i--) {
+        const a = assignments[i];
+        if (
+          a.personnelId === personId &&
+          a.type === 'FMI' &&
+          a.startDate >= fmiStart &&
+          a.endDate <= fmiMaxEnd
+        ) {
+          removed.push(a);
+          assignments.splice(i, 1);
+        }
+      }
+      return removed;
+    };
+
+    const addFmiAfter = (personId: string, dutyEnd: string, customFmiDays = fmiDays) => {
+      if (customFmiDays <= 0 || dutyEnd >= seasonEnd) return;
+      const fmiStart = addDays(dutyEnd, 1);
+      const fmiMaxEnd = minDateStr(addDays(dutyEnd, customFmiDays), seasonEnd);
+      const personBusy = new Set<string>();
+      for (const a of assignments) {
+        if (a.personnelId === personId) {
+          for (const day of dateRange(a.startDate, a.endDate)) personBusy.add(day);
+        }
+      }
+      let segStart: string | null = null;
+      let prevDay = '';
+      for (const day of dateRange(fmiStart, fmiMaxEnd)) {
+        if (!personBusy.has(day)) {
+          if (!segStart) segStart = day;
+          prevDay = day;
+        } else if (segStart) {
+          assignments.push({
+            id: crypto.randomUUID(),
+            personnelId: personId,
+            startDate: segStart,
+            endDate: prevDay,
+            type: 'FMI',
+            note: 'Görev Sonrası FMI Dinlenme',
+          });
+          segStart = null;
+        }
+      }
+      if (segStart) {
+        assignments.push({
+          id: crypto.randomUUID(),
+          personnelId: personId,
+          startDate: segStart,
+          endDate: prevDay,
+          type: 'FMI',
+          note: 'Görev Sonrası FMI Dinlenme',
+        });
+      }
+    };
+
+    // Group 1.0 / 1.0 plain-role personnel (excluding Koşul 2 dedicated base personnel & secondary roles)
+    const fieldPools: Personnel[][] = [];
+    const sharedPools: Personnel[][] = [];
+    const allStandard = personnel.filter(
+      p =>
+        isStandardOneToOnePerson(p) &&
+        STANDARD_PLAIN_ROLES.has(p.role) &&
+        !kosul2RegionalPilotIds.has(p.id) &&
+        !studentPilotIdSet.has(p.id)
+    );
+
+    if (allStandard.length >= 2) sharedPools.push(allStandard);
+
+    if (personnelType === 'Pilot' || !supportsNewSplit) {
+      if (allStandard.length >= 2) fieldPools.push(allStandard);
+    } else {
+      const expStd = allStandard.filter(p => p.experience === 'Tecrübeli');
+      const newStd = allStandard.filter(p => p.experience === 'Yeni');
+      const nfStd = allStandard.filter(p => p.experience === 'N/F');
+      if (expStd.length >= 2) fieldPools.push(expStd);
+      if (newStd.length >= 2) fieldPools.push(newStd);
+      if (nfStd.length >= 2) fieldPools.push(nfStd);
+    }
+
+    const runEqualizePass = (
+      pools: Personnel[][],
+      dutyCategory: EqDutyCategory,
+      minAllowedGap: number
+    ) => {
+      const isStandbyOnly = dutyCategory === 'STANDBY';
+      const isSupportOnly = dutyCategory === 'SUPPORT';
+      const dutyFmi = getDutyFmiDays(isStandbyOnly, isSupportOnly);
+
+      for (const pool of pools) {
+        for (let iter = 0; iter < 150; iter++) {
+          const metrics = pool
+            .map(p => ({ person: p, days: getEffectiveMetric(p.id, dutyCategory) }))
+            .sort((a, b) => b.days - a.days);
+
+          const highest = metrics[0];
+          const lowest = metrics[metrics.length - 1];
+          const gap = highest.days - lowest.days;
+          if (gap <= minAllowedGap) break;
+
+          let improved = false;
+
+          for (let hi = 0; hi < metrics.length && !improved; hi++) {
+            const donor = metrics[hi];
+            if (donor.days - lowest.days <= minAllowedGap) break;
+
+            for (let lo = metrics.length - 1; lo > hi && !improved; lo--) {
+              const recipient = metrics[lo];
+              const pairGap = donor.days - recipient.days;
+              if (pairGap <= minAllowedGap) continue;
+
+              const donorDuties = assignments
+                .filter(
+                  a =>
+                    a.personnelId === donor.person.id &&
+                    a.type === 'GOREV' &&
+                    getAssignmentCategory(a) === dutyCategory
+                )
+                .sort(
+                  (a, b) =>
+                    diffDaysInclusive(b.startDate, b.endDate) -
+                    diffDaysInclusive(a.startDate, a.endDate)
+                );
+              const recipDuties = assignments
+                .filter(
+                  a =>
+                    a.personnelId === recipient.person.id &&
+                    a.type === 'GOREV' &&
+                    getAssignmentCategory(a) === dutyCategory
+                )
+                .sort(
+                  (a, b) =>
+                    diffDaysInclusive(a.startDate, a.endDate) -
+                    diffDaysInclusive(b.startDate, b.endDate)
+                );
+
+              // Whole-block transfer (especially effective for 7-day Ankara Bekleme & 5-day support blocks)
+              for (const dDuty of donorDuties) {
+                const dLen = diffDaysInclusive(dDuty.startDate, dDuty.endDate);
+                if (dLen <= pairGap - 1 || ((isStandbyOnly || isSupportOnly) && dLen <= pairGap)) {
+                  const dRemovedFmi = isStandbyOnly
+                    ? []
+                    : removeFmiImmediatelyAfter(donor.person.id, dDuty.endDate, dutyFmi);
+                  const canTake = canAcceptDutyRange(
+                    recipient.person.id,
+                    dDuty.startDate,
+                    dDuty.endDate,
+                    dutyCategory,
+                    new Set()
+                  );
+                  if (canTake) {
+                    dDuty.personnelId = recipient.person.id;
+                    if (!isStandbyOnly) addFmiAfter(recipient.person.id, dDuty.endDate, dutyFmi);
+                    rebuildOccupancyFor(donor.person.id);
+                    rebuildOccupancyFor(recipient.person.id);
+                    improved = true;
+                    break;
+                  } else {
+                    assignments.push(...dRemovedFmi);
+                  }
+                }
+              }
+              if (improved) break;
+
+              // 1-for-1 block swap where donor block is longer than recipient block
+              for (const dDuty of donorDuties) {
+                const dLen = diffDaysInclusive(dDuty.startDate, dDuty.endDate);
+
+                for (const rDuty of recipDuties) {
+                  const rLen = diffDaysInclusive(rDuty.startDate, rDuty.endDate);
+                  const diffLen = dLen - rLen;
+                  if (diffLen <= 0 || diffLen >= pairGap) continue;
+
+                  const dRemovedFmi = isStandbyOnly
+                    ? []
+                    : removeFmiImmediatelyAfter(donor.person.id, dDuty.endDate, dutyFmi);
+                  const rRemovedFmi = isStandbyOnly
+                    ? []
+                    : removeFmiImmediatelyAfter(recipient.person.id, rDuty.endDate, dutyFmi);
+                  const ignoreIds = new Set<string>([dDuty.id || '', rDuty.id || '']);
+
+                  const dCanTakeR = canAcceptDutyRange(
+                    donor.person.id,
+                    rDuty.startDate,
+                    rDuty.endDate,
+                    dutyCategory,
+                    ignoreIds
+                  );
+                  const rCanTakeD = canAcceptDutyRange(
+                    recipient.person.id,
+                    dDuty.startDate,
+                    dDuty.endDate,
+                    dutyCategory,
+                    ignoreIds
+                  );
+
+                  if (dCanTakeR && rCanTakeD) {
+                    dDuty.personnelId = recipient.person.id;
+                    rDuty.personnelId = donor.person.id;
+                    if (!isStandbyOnly) addFmiAfter(recipient.person.id, dDuty.endDate, dutyFmi);
+                    if (!isStandbyOnly) addFmiAfter(donor.person.id, rDuty.endDate, dutyFmi);
+                    rebuildOccupancyFor(donor.person.id);
+                    rebuildOccupancyFor(recipient.person.id);
+                    improved = true;
+                    break;
+                  } else {
+                    assignments.push(...dRemovedFmi, ...rRemovedFmi);
+                  }
+                }
+                if (improved) break;
+              }
+              if (improved) break;
+
+              // Partial tail/head split transfer (only when gap warrants splitting by at least 1 week so no 1-6 day slivers are ever created)
+              const minSplitChunk = Math.max(7, halfRotationDays);
+              if (dutyCategory === 'FIELD' && pairGap >= minSplitChunk * 2) {
+                const desiredTransfer = Math.floor(pairGap / 2);
+                for (const dDuty of donorDuties) {
+                  const dLen = diffDaysInclusive(dDuty.startDate, dDuty.endDate);
+                  if (dLen < minSplitChunk * 2) continue;
+                  const maxChunk = Math.min(desiredTransfer, dLen - minSplitChunk);
+                  if (maxChunk < minSplitChunk) continue;
+
+                  for (let k = maxChunk; k >= minSplitChunk; k--) {
+                    const newDonorEnd = addDays(dDuty.endDate, -k);
+                    const transferStart = addDays(newDonorEnd, 1);
+                    const transferEnd = dDuty.endDate;
+
+                    const dRemovedFmi = removeFmiImmediatelyAfter(donor.person.id, dDuty.endDate, dutyFmi);
+                    const recipientCan = canAcceptDutyRange(
+                      recipient.person.id,
+                      transferStart,
+                      transferEnd,
+                      'FIELD',
+                      new Set()
+                    );
+
+                    const donorOriginalEnd = dDuty.endDate;
+                    dDuty.endDate = newDonorEnd;
+                    const donorFmiClean = canAcceptDutyRange(
+                      donor.person.id,
+                      dDuty.startDate,
+                      newDonorEnd,
+                      'FIELD',
+                      new Set([dDuty.id || ''])
+                    );
+
+                    if (recipientCan && donorFmiClean) {
+                      assignments.push({
+                        id: crypto.randomUUID(),
+                        personnelId: recipient.person.id,
+                        locationId: dDuty.locationId,
+                        startDate: transferStart,
+                        endDate: transferEnd,
+                        type: 'GOREV',
+                        note: dDuty.note,
+                      });
+                      addFmiAfter(donor.person.id, newDonorEnd, dutyFmi);
+                      addFmiAfter(recipient.person.id, transferEnd, dutyFmi);
+                      rebuildOccupancyFor(donor.person.id);
+                      rebuildOccupancyFor(recipient.person.id);
+                      improved = true;
+                      break;
+                    } else {
+                      dDuty.endDate = donorOriginalEnd;
+                      assignments.push(...dRemovedFmi);
+                    }
+                  }
+                  if (improved) break;
+                }
+              }
+            }
+          }
+
+          if (!improved) break;
+        }
+      }
+    };
+
+    // Pass 5A: Equalize external field duties
+    runEqualizePass(fieldPools, 'FIELD', 4);
+    // Pass 5B: Equalize Bell-429 Ankara 1/2 Bekleme duties
+    if (standbyLocationIds.size > 0) {
+      runEqualizePass(sharedPools, 'STANDBY', 7);
+    }
+    // Pass 5C: Equalize Bell-429 Dış Görev Destekleme (5-day support duties)
+    if (assignments.some(a => a.isSupportDuty)) {
+      runEqualizePass(sharedPools, 'SUPPORT', 5);
+    }
+  }
+
+  onProgress?.({ percent: 95, stage: 'FMI dinlenme blokları ve çakışma kontrolü yapılıyor...' });
+  await yieldToUI(30);
+
+  // 6. Sort & Coalesce contiguous identical segments (keep Ankara 1/2 Bekleme & 5-day support periods distinct)
+  assignments.sort((a, b) => {
+    if (a.personnelId !== b.personnelId) return a.personnelId.localeCompare(b.personnelId);
+    return a.startDate.localeCompare(b.startDate);
+  });
+
+  const coalesced: RosterAssignment[] = [];
+  for (const item of assignments) {
+    const prev = coalesced[coalesced.length - 1];
+    const isStandby = Boolean(item.locationId && standbyLocationIds.has(item.locationId));
+    const isSupport = Boolean(item.isSupportDuty);
+    if (
+      prev &&
+      !isStandby &&
+      !isSupport &&
+      !prev.isSupportDuty &&
+      prev.personnelId === item.personnelId &&
+      prev.type === item.type &&
+      prev.locationId === item.locationId &&
+      addDays(prev.endDate, 1) === item.startDate
+    ) {
+      prev.endDate = item.endDate;
+    } else {
+      coalesced.push({ ...item });
+    }
+  }
+
+  onProgress?.({ percent: 100, stage: 'Tamamlandı' });
+  return coalesced;
+};

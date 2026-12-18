@@ -1,0 +1,291 @@
+import { Location, RosterAssignment } from '../types';
+import { isBell429StandbyRegion, STANDARD_PLAIN_ROLES } from '../constants/planningConfig';
+
+export interface WeeklyPlanPersonInput {
+  id: string;
+  orderNo: number;
+  fullName: string;
+  role: string;
+  assignments: RosterAssignment[];
+}
+
+export interface WeeklyPlanFieldEntry {
+  orderNo: number;
+  ovStart: string;
+  fullName: string;
+  suffix: string;
+  isSupportDuty: boolean;
+  text: string;
+}
+
+export interface WeeklyPlanStandbyEntry {
+  labelOrder: number;
+  abTag: string;
+  ovStart: string;
+  fullName: string;
+  dateNote: string;
+  text: string;
+}
+
+export interface WeeklyPlanAvailableEntry {
+  fullName: string;
+  secondaryRole: string | null;
+  isFullWeek: boolean;
+  rangeText?: string;
+  hasFmiInWeek: boolean;
+  text: string;
+}
+
+export interface WeeklyPlanRowData {
+  weekKey: string;
+  title: string;
+  startDate: string;
+  endDate: string;
+  dotRangeText: string;
+  weekdaySpanText: string;
+  daysCount: number;
+  isOpening: boolean;
+  byLocation: Record<string, WeeklyPlanFieldEntry[]>;
+  standbyEntries: WeeklyPlanStandbyEntry[];
+  fullWeekAvailable: WeeklyPlanAvailableEntry[];
+  partialWeekAvailable: WeeklyPlanAvailableEntry[];
+}
+
+const addDaysUtc = (dateStr: string, offset: number): string => {
+  const dt = new Date(`${dateStr}T00:00:00Z`);
+  dt.setUTCDate(dt.getUTCDate() + offset);
+  return dt.toISOString().split('T')[0];
+};
+
+const diffDaysInclusive = (startStr: string, endStr: string): number => {
+  const s = new Date(`${startStr}T00:00:00Z`).getTime();
+  const e = new Date(`${endStr}T00:00:00Z`).getTime();
+  return Math.floor((e - s) / 86400000) + 1;
+};
+
+const fmtDotDate = (dateStr: string): string => {
+  const [y, m, d] = dateStr.split('-');
+  return `${d}.${m}.${y}`;
+};
+
+const fmtShortDayMon = (dateStr: string): string => {
+  const dt = new Date(`${dateStr}T00:00:00Z`);
+  return dt.toLocaleDateString('tr-TR', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+};
+
+const fmtWeekdayShort = (dateStr: string): string => {
+  const dt = new Date(`${dateStr}T00:00:00Z`);
+  return dt.toLocaleDateString('tr-TR', { weekday: 'short', timeZone: 'UTC' }).replace('.', '');
+};
+
+const compressDateRanges = (datesList: string[]): string => {
+  if (datesList.length === 0) return '';
+  const ranges: Array<{ s: string; e: string }> = [];
+  datesList.forEach(dStr => {
+    const last = ranges[ranges.length - 1];
+    if (last && addDaysUtc(last.e, 1) === dStr) {
+      last.e = dStr;
+    } else {
+      ranges.push({ s: dStr, e: dStr });
+    }
+  });
+  return ranges
+    .map(r => (r.s === r.e ? fmtShortDayMon(r.s) : `${fmtShortDayMon(r.s)}–${fmtShortDayMon(r.e)}`))
+    .join(', ');
+};
+
+export const buildWeeklyPlanRows = ({
+  allDates,
+  personnel,
+  locations,
+  fieldLocations,
+  dutyStartDayOfWeek = 4,
+}: {
+  allDates: string[];
+  personnel: WeeklyPlanPersonInput[];
+  locations: Location[];
+  fieldLocations: Location[];
+  dutyStartDayOfWeek?: number;
+}): WeeklyPlanRowData[] => {
+  if (allDates.length === 0) return [];
+
+  const orderedPersonnel = [...personnel].sort((a, b) => a.orderNo - b.orderNo);
+  const sStart = allDates[0];
+  const sEnd = allDates[allDates.length - 1];
+  const targetWeekday = dutyStartDayOfWeek >= 0 && dutyStartDayOfWeek <= 6 ? dutyStartDayOfWeek : 4;
+  const startDt = new Date(`${sStart}T00:00:00Z`);
+  const offsetToWeekday = (targetWeekday - startDt.getUTCDay() + 7) % 7;
+  const firstDutyWeekday = addDaysUtc(sStart, offsetToWeekday);
+
+  interface WeekSpan {
+    title: string;
+    startDate: string;
+    endDate: string;
+    daysCount: number;
+    isOpening: boolean;
+  }
+
+  const weekSpans: WeekSpan[] = [];
+  if (sStart < firstDutyWeekday && firstDutyWeekday <= sEnd) {
+    const openEnd = addDaysUtc(firstDutyWeekday, -1);
+    weekSpans.push({
+      title: 'Sezon Açılışı',
+      startDate: sStart,
+      endDate: openEnd,
+      daysCount: diffDaysInclusive(sStart, openEnd),
+      isOpening: true,
+    });
+  }
+
+  let curWeekStart = firstDutyWeekday <= sEnd ? firstDutyWeekday : sStart;
+  let weekCounter = 1;
+  while (curWeekStart <= sEnd) {
+    const candidateEnd = addDaysUtc(curWeekStart, 6);
+    const curWeekEnd = candidateEnd <= sEnd ? candidateEnd : sEnd;
+    weekSpans.push({
+      title: `${weekCounter}. Hafta`,
+      startDate: curWeekStart,
+      endDate: curWeekEnd,
+      daysCount: diffDaysInclusive(curWeekStart, curWeekEnd),
+      isOpening: false,
+    });
+    weekCounter += 1;
+    curWeekStart = addDaysUtc(curWeekStart, 7);
+  }
+
+  const locMap = new Map<string, Location>();
+  locations.forEach(l => locMap.set(l.id, l));
+
+  return weekSpans.map(wk => {
+    const weekDates: string[] = [];
+    let dc = wk.startDate;
+    while (dc <= wk.endDate) {
+      weekDates.push(dc);
+      dc = addDaysUtc(dc, 1);
+    }
+
+    const byLocation: Record<string, WeeklyPlanFieldEntry[]> = {};
+    fieldLocations.forEach(loc => {
+      const entries: WeeklyPlanFieldEntry[] = [];
+      orderedPersonnel.forEach(p => {
+        p.assignments.forEach(a => {
+          if (a.type !== 'GOREV' || a.locationId !== loc.id) return;
+          if (a.endDate < wk.startDate || a.startDate > wk.endDate) return;
+          const ovStart = a.startDate > wk.startDate ? a.startDate : wk.startDate;
+          const ovEnd = a.endDate < wk.endDate ? a.endDate : wk.endDate;
+          const isFullWeek = ovStart === wk.startDate && ovEnd === wk.endDate;
+          const tag = a.isSupportDuty ? 'Destek*' : '';
+          const rangeLbl =
+            ovStart === ovEnd
+              ? fmtShortDayMon(ovStart)
+              : `${fmtShortDayMon(ovStart)}–${fmtShortDayMon(ovEnd)}`;
+          let suffix = '';
+          if (!isFullWeek && tag) {
+            suffix = ` (${rangeLbl} · ${tag})`;
+          } else if (!isFullWeek) {
+            suffix = ` (${rangeLbl})`;
+          } else if (tag) {
+            suffix = ` (${tag})`;
+          }
+          entries.push({
+            orderNo: p.orderNo,
+            ovStart,
+            fullName: p.fullName,
+            suffix,
+            isSupportDuty: Boolean(a.isSupportDuty),
+            text: `${p.fullName}${suffix}`,
+          });
+        });
+      });
+      entries.sort((a, b) => a.ovStart.localeCompare(b.ovStart) || a.orderNo - b.orderNo);
+      byLocation[loc.id] = entries;
+    });
+
+    const standbyEntries: WeeklyPlanStandbyEntry[] = [];
+    orderedPersonnel.forEach(p => {
+      p.assignments.forEach(a => {
+        if (a.type !== 'GOREV' || !a.locationId) return;
+        const loc = locMap.get(a.locationId);
+        if (!loc || !isBell429StandbyRegion(loc)) return;
+        if (a.endDate < wk.startDate || a.startDate > wk.endDate) return;
+        const ovStart = a.startDate > wk.startDate ? a.startDate : wk.startDate;
+        const ovEnd = a.endDate < wk.endDate ? a.endDate : wk.endDate;
+        const isFullWeek = ovStart === wk.startDate && ovEnd === wk.endDate;
+        const abTag = loc.name.includes('1') ? 'AB1' : loc.name.includes('2') ? 'AB2' : 'AB';
+        const abOrd = loc.name.includes('1') ? 1 : loc.name.includes('2') ? 2 : 3;
+        const rangeLbl =
+          ovStart === ovEnd
+            ? fmtShortDayMon(ovStart)
+            : `${fmtShortDayMon(ovStart)}–${fmtShortDayMon(ovEnd)}`;
+        const dateNote = !isFullWeek ? ` (${rangeLbl})` : '';
+        standbyEntries.push({
+          labelOrder: abOrd,
+          abTag,
+          ovStart,
+          fullName: p.fullName,
+          dateNote,
+          text: `${abTag} · ${p.fullName}${dateNote}`,
+        });
+      });
+    });
+    standbyEntries.sort(
+      (a, b) => a.labelOrder - b.labelOrder || a.ovStart.localeCompare(b.ovStart)
+    );
+
+    const fullWeekAvailable: WeeklyPlanAvailableEntry[] = [];
+    const partialWeekAvailable: WeeklyPlanAvailableEntry[] = [];
+
+    orderedPersonnel.forEach(p => {
+      const freeDays: string[] = [];
+      let hasFmiInWeek = false;
+      weekDates.forEach(dStr => {
+        const occ = p.assignments.find(a => a.startDate <= dStr && a.endDate >= dStr);
+        if (!occ) {
+          freeDays.push(dStr);
+        } else if (occ.type === 'FMI') {
+          hasFmiInWeek = true;
+        }
+      });
+
+      const secondaryRole =
+        !STANDARD_PLAIN_ROLES.has(p.role) && p.role.trim() !== '' ? p.role : null;
+      const nameWithRole = secondaryRole ? `${p.fullName} (${secondaryRole})` : p.fullName;
+
+      if (freeDays.length === weekDates.length) {
+        fullWeekAvailable.push({
+          fullName: p.fullName,
+          secondaryRole,
+          isFullWeek: true,
+          hasFmiInWeek: false,
+          text: nameWithRole,
+        });
+      } else if (freeDays.length > 0) {
+        const rangeText = compressDateRanges(freeDays);
+        const reasonTag = hasFmiInWeek ? ' · FMI dışı' : '';
+        partialWeekAvailable.push({
+          fullName: p.fullName,
+          secondaryRole,
+          isFullWeek: false,
+          rangeText,
+          hasFmiInWeek,
+          text: `• ${nameWithRole} [${rangeText}${reasonTag}]`,
+        });
+      }
+    });
+
+    return {
+      weekKey: `${wk.startDate}_${wk.endDate}`,
+      title: wk.title,
+      startDate: wk.startDate,
+      endDate: wk.endDate,
+      dotRangeText: `${fmtDotDate(wk.startDate)} - ${fmtDotDate(wk.endDate)}`,
+      weekdaySpanText: `${fmtWeekdayShort(wk.startDate)}–${fmtWeekdayShort(wk.endDate)} · ${wk.daysCount} Gün`,
+      daysCount: wk.daysCount,
+      isOpening: wk.isOpening,
+      byLocation,
+      standbyEntries,
+      fullWeekAvailable,
+      partialWeekAvailable,
+    };
+  });
+};
