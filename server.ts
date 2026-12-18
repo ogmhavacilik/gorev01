@@ -10,6 +10,12 @@ import type {
 
 const PORT = 3000;
 
+const getServerSecretsConfig = () => ({
+  geminiApiKey: (process.env.GEMINI_API_KEY || '').trim(),
+  firebaseApiKey: (process.env.FIREBASE_API_KEY || '').trim(),
+});
+void getServerSecretsConfig;
+
 const DEFAULT_PILOT_YOKLAMA_URL =
   'https://docs.google.com/spreadsheets/d/1wjlnDNIGS_kAqHs226PHJQJaca7hokn7yiOLb-JR5x0/edit?gid=417699309#gid=417699309';
 const DEFAULT_TECH_YOKLAMA_URL =
