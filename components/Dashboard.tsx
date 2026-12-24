@@ -177,8 +177,8 @@ const Dashboard: React.FC<DashboardProps> = ({
     personnelRowsOrdered,
     chartData,
   } = useMemo(() => {
-    let minDate = new Date((conditions.startDate || '2026-05-01') + 'T00:00:00Z');
-    let maxDate = new Date((conditions.endDate || '2026-11-15') + 'T00:00:00Z');
+    let minDate = new Date((conditions.startDate || '2026-05-07') + 'T00:00:00Z');
+    let maxDate = new Date((conditions.endDate || '2026-11-11') + 'T00:00:00Z');
 
     assignments.forEach(a => {
       const s = new Date(a.startDate + 'T00:00:00Z');

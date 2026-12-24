@@ -74,21 +74,7 @@ const mapExternalRole = (
     ) {
       return 'Başpilot';
     }
-    if (
-      lower.includes('kaptan') ||
-      lower.includes('(t)') ||
-      lower.includes('tecrübe') ||
-      lower.includes('tecrube')
-    ) {
-      return 'Kaptan Pilot (T)';
-    }
-    if (department === 'Bell-429') {
-      return 'Kaptan Pilot (T)';
-    }
-    if (lower.includes('(y)') || lower.includes('yeni') || lower.includes('ikinci')) {
-      return 'Pilot (Y)';
-    }
-    return idx < Math.ceil(total / 2) ? 'Kaptan Pilot (T)' : 'Pilot (Y)';
+    return 'Kaptan Pilot (T)';
   }
 
   if (
@@ -105,13 +91,7 @@ const mapExternalRole = (
   if (lower.includes('takım') || lower.includes('takim') || lower.includes('alet')) {
     return 'Takımhane / Özel Alet';
   }
-  if (lower.includes('(t)') || lower.includes('tecrübe') || lower.includes('tecrube')) {
-    return 'Uçuş Teknisyeni (T)';
-  }
-  if (lower.includes('(y)') || lower.includes('yeni')) {
-    return 'Uçuş Teknisyeni (Y)';
-  }
-  return idx < Math.ceil(total / 2) ? 'Uçuş Teknisyeni (T)' : 'Uçuş Teknisyeni (Y)';
+  return 'Uçuş Teknisyeni (T)';
 };
 
 const parseCsvRows = (csvText: string): string[][] => {

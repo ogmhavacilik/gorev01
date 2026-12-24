@@ -169,8 +169,8 @@ export const generateClosedLoopRoster = async (
   if (locations.length === 0) {
     throw new Error('Planlama oluşturmak için en az 1 görev bölgesi seçilmelidir.');
   }
-  const seasonStart = conditions.startDate && conditions.startDate.trim() !== '' ? conditions.startDate : '2026-05-01';
-  const seasonEnd = conditions.endDate && conditions.endDate.trim() !== '' ? conditions.endDate : '2026-11-15';
+  const seasonStart = conditions.startDate && conditions.startDate.trim() !== '' ? conditions.startDate : '2026-05-07';
+  const seasonEnd = conditions.endDate && conditions.endDate.trim() !== '' ? conditions.endDate : '2026-11-11';
   if (seasonEnd < seasonStart) {
     throw new Error('Sezon bitiş tarihi başlangıç tarihinden küçük olamaz.');
   }
@@ -248,6 +248,18 @@ export const generateClosedLoopRoster = async (
       ? personnel.filter(p => p.role === 'Öğrenci Pilot')
       : [];
   const studentPilotIdSet = new Set(studentPilots.map(p => p.id));
+
+  // Per-secondary-role groups (e.g. Harekat ve Kalite, Müdür, Başpilot, Daire Başkan Yardımcısı, Tip Şefi, etc.)
+  // Whenever a secondary role has 2 or more members, at least 1 member of THAT EXACT role must stay in Ankara every day.
+  const secondaryMembersByRole = new Map<string, Personnel[]>();
+  for (const p of personnel) {
+    if (studentPilotIdSet.has(p.id)) continue;
+    const roleKey = (p.role || '').trim();
+    if (!roleKey || STANDARD_PLAIN_ROLES.has(roleKey)) continue;
+    const list = secondaryMembersByRole.get(roleKey) || [];
+    list.push(p);
+    secondaryMembersByRole.set(roleKey, list);
+  }
 
   // Valid Bell-429 Ankara 1/2 Bekleme standby team (only filter if matching IDs exist in current personnel)
   const rawStandbyIds = conditions.bell429StandbyPersonnelIds || [];
@@ -468,7 +480,17 @@ export const generateClosedLoopRoster = async (
   }
 
   // 2. Build Persistent Slot Lines & Chronological Shift Blocks
+  // External field/support duties go into blockQueue; Ankara 1/2 Bekleme goes into standbyBlockQueue
+  // so standby is selected AFTER field duties & FMI are placed, strictly from personnel already in Ankara.
   const blockQueue: PendingShiftBlock[] = [];
+  const standbyBlockQueue: PendingShiftBlock[] = [];
+  const enqueueBlock = (block: PendingShiftBlock) => {
+    if (block.isAnkaraStandby) {
+      standbyBlockQueue.push(block);
+    } else {
+      blockQueue.push(block);
+    }
+  };
 
   const pushLocWavesWithCoverage = (
     loc: Location,
@@ -524,7 +546,7 @@ export const generateClosedLoopRoster = async (
               ? initialDuration
               : locRotDays;
           const segEnd = minDateStr(addDays(cursor, len - 1), gapEnd);
-          blockQueue.push({
+          enqueueBlock({
             locationId: loc.id,
             locationName: loc.name,
             locationOrder: locIdx,
@@ -570,7 +592,7 @@ export const generateClosedLoopRoster = async (
     while (cursor <= seasonEnd) {
       const len = wave === 0 ? initialDuration : locRotDays;
       const blockEnd = minDateStr(addDays(cursor, len - 1), seasonEnd);
-      blockQueue.push({
+      enqueueBlock({
         locationId: loc.id,
         locationName: loc.name,
         locationOrder: locIdx,
@@ -1113,30 +1135,57 @@ export const generateClosedLoopRoster = async (
     return !kind || kind === 'STANDBY_ANKARA';
   };
 
+  const preservesSecondaryRoleAnkara = (
+    personId: string,
+    blockStart: string,
+    dutyEnd: string,
+    isAnkaraStandby: boolean,
+    isSupportDuty: boolean
+  ): boolean => {
+    if (isAnkaraStandby || !enforceSecondaryAnkara) return true;
+    const person = personById.get(personId);
+    if (!person) return true;
+    const roleKey = (person.role || '').trim();
+    if (!roleKey || STANDARD_PLAIN_ROLES.has(roleKey)) return true;
+    const sameRoleMembers = secondaryMembersByRole.get(roleKey);
+    if (!sameRoleMembers || sameRoleMembers.length < 2) return true;
+
+    const effectiveFmi = isSupportDuty && useTechSupport4DayFmi ? 4 : fmiDays;
+    const checkEnd = effectiveFmi > 0 ? minDateStr(addDays(dutyEnd, effectiveFmi), seasonEnd) : dutyEnd;
+    for (const day of dateRange(blockStart, checkEnd)) {
+      const anotherInAnkara = sameRoleMembers.some(
+        other => other.id !== personId && isPhysicallyInAnkaraMesai(other.id, day)
+      );
+      if (!anotherInAnkara) return false;
+    }
+    return true;
+  };
+
   const preservesGroupAnkaraPresence = (
     personId: string,
     block: PendingShiftBlock,
-    dutyEnd: string
+    dutyEnd: string,
+    checkSecondaryOnly = false
   ): boolean => {
     // Ankara 1/2 Bekleme ekibi Ankara içinde nöbet tuttuğu için Ankara varlığını bozmaz
     if (block.isAnkaraStandby) return true;
 
+    if (
+      !preservesSecondaryRoleAnkara(
+        personId,
+        block.blockStart,
+        dutyEnd,
+        false,
+        Boolean(block.isSupportDuty)
+      )
+    ) {
+      return false;
+    }
+    if (checkSecondaryOnly) return true;
+
     const effectiveFmi = block.isSupportDuty && useTechSupport4DayFmi ? 4 : fmiDays;
     const checkEnd = effectiveFmi > 0 ? minDateStr(addDays(dutyEnd, effectiveFmi), seasonEnd) : dutyEnd;
     const days = dateRange(block.blockStart, checkEnd);
-
-    if (
-      enforceSecondaryAnkara &&
-      secondaryRoleGroup.length >= 2 &&
-      secondaryRoleIdSet.has(personId)
-    ) {
-      for (const day of days) {
-        const anotherInAnkara = secondaryRoleGroup.some(
-          other => other.id !== personId && isPhysicallyInAnkaraMesai(other.id, day)
-        );
-        if (!anotherInAnkara) return false;
-      }
-    }
 
     if (
       enforceMaintAnkara &&
@@ -1256,10 +1305,12 @@ export const generateClosedLoopRoster = async (
     respectFirstWaveProtection: boolean;
     respectAnkaraReserve: boolean;
     respectSupportReserve: boolean;
+    respectSecondaryRoleAnkara: boolean;
     respectGroupAnkaraPresence: boolean;
     respectStandbyTeam: boolean;
     respectPoolRestriction: boolean;
     allowPartial: boolean;
+    relaxedMinChunk?: boolean;
   }
 
   const pickCandidate = (
@@ -1284,6 +1335,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: true,
         respectAnkaraReserve: true,
         respectSupportReserve: true,
+        respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
         respectPoolRestriction: true,
@@ -1294,6 +1346,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: true,
         respectAnkaraReserve: true,
         respectSupportReserve: true,
+        respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
         respectPoolRestriction: true,
@@ -1304,6 +1357,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: true,
         respectSupportReserve: true,
+        respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
         respectPoolRestriction: true,
@@ -1314,6 +1368,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: true,
         respectAnkaraReserve: true,
         respectSupportReserve: true,
+        respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
         respectPoolRestriction: true,
@@ -1324,6 +1379,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: true,
         respectSupportReserve: true,
+        respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
         respectPoolRestriction: true,
@@ -1335,6 +1391,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: false,
         respectSupportReserve: true,
+        respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
         respectPoolRestriction: true,
@@ -1345,17 +1402,19 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: false,
         respectSupportReserve: true,
+        respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
         respectPoolRestriction: true,
         allowPartial: false,
       },
-      // Whole-block fallback for Ankara 1/2 Bekleme when someone is in post-FMI Ankara reserve/Monday wait (AB1/AB2 IS in Ankara mesai)
+      // Whole-block fallback relaxing reserve/pool while STILL strictly protecting per-secondary-role Ankara presence
       {
         allowExperience: () => true,
         respectFirstWaveProtection: false,
         respectAnkaraReserve: false,
         respectSupportReserve: false,
+        respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
         respectPoolRestriction: true,
@@ -1366,6 +1425,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: true,
         respectSupportReserve: true,
+        respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
         respectPoolRestriction: true,
@@ -1376,6 +1436,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: true,
         respectSupportReserve: true,
+        respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
         respectPoolRestriction: true,
@@ -1386,51 +1447,47 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: false,
         respectSupportReserve: true,
+        respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
         respectPoolRestriction: true,
         allowPartial: true,
       },
-      // Final emergency fallback only for field/support missions if no non-reserved candidate exists
+      // Relax minimum chunk floor or other soft constraints BEFORE EVER breaking per-secondary-role Ankara presence
       {
         allowExperience: () => true,
         respectFirstWaveProtection: false,
         respectAnkaraReserve: false,
-        respectSupportReserve: block.isAnkaraStandby,
-        respectGroupAnkaraPresence: false,
-        respectStandbyTeam: !block.isAnkaraStandby,
+        respectSupportReserve: false,
+        respectSecondaryRoleAnkara: true,
+        respectGroupAnkaraPresence: true,
+        respectStandbyTeam: false,
         respectPoolRestriction: true,
         allowPartial: true,
+        relaxedMinChunk: true,
       },
       {
         allowExperience: () => true,
         respectFirstWaveProtection: false,
         respectAnkaraReserve: false,
         respectSupportReserve: false,
+        respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: false,
         respectStandbyTeam: false,
-        respectPoolRestriction: true,
+        respectPoolRestriction: false,
         allowPartial: false,
       },
       {
         allowExperience: () => true,
         respectFirstWaveProtection: false,
         respectAnkaraReserve: false,
-        respectSupportReserve: block.isAnkaraStandby,
-        respectGroupAnkaraPresence: false,
-        respectStandbyTeam: false,
-        respectPoolRestriction: true,
-        allowPartial: true,
-      },
-      {
-        allowExperience: () => true,
-        respectFirstWaveProtection: false,
-        respectAnkaraReserve: false,
-        respectSupportReserve: block.isAnkaraStandby,
+        respectSupportReserve: false,
+        respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: false,
         respectStandbyTeam: false,
         respectPoolRestriction: false,
         allowPartial: true,
+        relaxedMinChunk: true,
       },
     ];
 
@@ -1490,8 +1547,13 @@ export const generateClosedLoopRoster = async (
             continue;
           }
           if (
-            tier.respectGroupAnkaraPresence &&
-            !preservesGroupAnkaraPresence(p.id, block, block.blockEnd)
+            (tier.respectGroupAnkaraPresence || tier.respectSecondaryRoleAnkara) &&
+            !preservesGroupAnkaraPresence(
+              p.id,
+              block,
+              block.blockEnd,
+              !tier.respectGroupAnkaraPresence
+            )
           ) {
             continue;
           }
@@ -1513,11 +1575,15 @@ export const generateClosedLoopRoster = async (
           const spanDays = diffDaysInclusive(block.blockStart, maxFreeEnd);
           const blockSpan = diffDaysInclusive(block.blockStart, block.blockEnd);
           const remainderDays = maxFreeEnd < block.blockEnd ? blockSpan - spanDays : 0;
-          const minChunkFloor = block.isAnkaraStandby ? 3 : Math.max(5, halfRotationDays);
+          const minChunkFloor = tier.relaxedMinChunk
+            ? 1
+            : block.isAnkaraStandby
+            ? 3
+            : Math.max(5, halfRotationDays);
           if (block.isAnkaraStandby && spanDays < 2 && maxFreeEnd < seasonEnd) {
             continue;
           }
-          if (tier.respectGroupAnkaraPresence) {
+          if (tier.respectGroupAnkaraPresence && !tier.relaxedMinChunk) {
             if (spanDays < Math.min(blockSpan, minChunkFloor)) {
               continue;
             }
@@ -1526,8 +1592,13 @@ export const generateClosedLoopRoster = async (
             }
           }
           if (
-            tier.respectGroupAnkaraPresence &&
-            !preservesGroupAnkaraPresence(p.id, block, maxFreeEnd)
+            (tier.respectGroupAnkaraPresence || tier.respectSecondaryRoleAnkara) &&
+            !preservesGroupAnkaraPresence(
+              p.id,
+              block,
+              maxFreeEnd,
+              !tier.respectGroupAnkaraPresence
+            )
           ) {
             continue;
           }
@@ -1817,6 +1888,9 @@ export const generateClosedLoopRoster = async (
       }
 
       if (!isStandbyDuty) {
+        if (!preservesSecondaryRoleAnkara(personId, dutyStart, dutyEnd, false, isSupportDuty)) {
+          return false;
+        }
         const customPartners = ankaraPartnersByPersonId.get(personId);
         if (customPartners && customPartners.length > 0) {
           const checkEnd =
@@ -2126,13 +2200,196 @@ export const generateClosedLoopRoster = async (
 
     // Pass 5A: Equalize external field duties
     runEqualizePass(fieldPools, 'FIELD', 4);
-    // Pass 5B: Equalize Bell-429 Ankara 1/2 Bekleme duties
-    if (standbyLocationIds.size > 0) {
-      runEqualizePass(sharedPools, 'STANDBY', 7);
-    }
     // Pass 5C: Equalize Bell-429 Dış Görev Destekleme (5-day support duties)
     if (assignments.some(a => a.isSupportDuty)) {
       runEqualizePass(sharedPools, 'SUPPORT', 5);
+    }
+  }
+
+  // 5B. Schedule Ankara 1 & Ankara 2 Bekleme strictly AFTER all field duties, FMI, and equalization are finalized.
+  // Pick ONLY from personnel who are already free in Ankara for that entire standby week:
+  //   1) Prefer secondary-role / office-heavy personnel (higher Ankara presence, lower field workload factor)
+  //      so field-duty personnel are not unnecessarily consumed by Ankara standby.
+  //   2) Prefer personnel who have recently returned from FMI into Ankara mesai.
+  //   3) Prefer personnel with more free Ankara days across the season, rotating evenly within the same group.
+  if (standbyBlockQueue.length > 0) {
+    onProgress?.({
+      percent: 91,
+      stage: 'Ankara 1/2 Bekleme haftaları Ankara’da müsait personelden atanıyor...',
+    });
+    await yieldToUI(25);
+
+    const seasonDutyDaysList = dateRange(firstDutyStart, seasonEnd);
+    const totalDutyWindowDays = Math.max(1, seasonDutyDaysList.length);
+    const freeAnkaraDaysByPerson = new Map<string, number>();
+    for (const p of personnel) {
+      const pMap = occupancy.get(p.id);
+      let freeCount = 0;
+      for (const d of seasonDutyDaysList) {
+        const kind = pMap?.get(d);
+        if (!kind || kind === 'STANDBY_ANKARA') freeCount += 1;
+      }
+      freeAnkaraDaysByPerson.set(p.id, freeCount);
+    }
+
+    const lastFieldReturnDayByPerson = new Map<string, string[]>();
+    for (const a of assignments) {
+      if (a.type !== 'GOREV') continue;
+      if (a.locationId && standbyLocationIds.has(a.locationId)) continue;
+      const dutyFmi = a.isSupportDuty && useTechSupport4DayFmi ? 4 : fmiDays;
+      const returnDay = addDays(a.endDate, dutyFmi + 1);
+      const list = lastFieldReturnDayByPerson.get(a.personnelId) || [];
+      list.push(returnDay);
+      lastFieldReturnDayByPerson.set(a.personnelId, list);
+    }
+
+    const getPersonStandbyTarget = (p: Personnel): number => {
+      const roleTrim = (p.role || '').trim();
+      if (roleTrim === 'Daire Başkan Yardımcısı') {
+        // Ortalama veya en fazla bir tık üstü (aşırı bekleme yüklemesi yapma)
+        return Math.max(7, Math.round(idealStandbyDays * 1.1));
+      }
+      const isSecondaryOrOffice =
+        !STANDARD_PLAIN_ROLES.has(roleTrim) ||
+        (Number(p.ankaraFactor) || 1.0) > 1.0 ||
+        (Number(p.workloadFactor) ?? 1.0) < 1.0;
+      if (isSecondaryOrOffice) {
+        return Math.max(7, Math.round(idealStandbyDays * 1.2));
+      }
+      return Math.max(7, idealStandbyDays);
+    };
+
+    const scoreStandbyCandidate = (p: Personnel, block: PendingShiftBlock): number => {
+      const roleTrim = (p.role || '').trim();
+      const isDby = roleTrim === 'Daire Başkan Yardımcısı';
+      const isSecondaryOrOffice =
+        !STANDARD_PLAIN_ROLES.has(roleTrim) ||
+        (Number(p.ankaraFactor) || 1.0) > 1.0 ||
+        (Number(p.workloadFactor) ?? 1.0) < 1.0;
+
+      const currentStandby = assignedStandbyDays.get(p.id) || 0;
+      const personTarget = getPersonStandbyTarget(p);
+      // Primary factor: keep every person proportionally balanced around the average standby load
+      const standbyRatio = (currentStandby / personTarget) * 3.0;
+
+      // Soft cap so Daire Başkan Yardımcısı stays at average or at most ~1 week above average
+      const dbySoftCapDays = Math.max(7, Math.ceil((idealStandbyDays * 1.2) / 7) * 7);
+      const dbyCapPenalty = isDby && currentStandby >= dbySoftCapDays ? 5.0 : 0;
+
+      // Gentle tie-breaker bonuses (do not overwhelm proportional balance)
+      const secondaryBonus = isSecondaryOrOffice && !isDby ? -0.25 : isDby ? -0.05 : 0;
+
+      // Post-FMI Ankara returnee bonus (person who returned from FMI within 28 days before this standby week)
+      const returns = lastFieldReturnDayByPerson.get(p.id) || [];
+      const recentlyReturned = returns.some(retDay => {
+        if (retDay > block.blockStart) return false;
+        const daysSinceReturn = diffDaysInclusive(retDay, block.blockStart) - 1;
+        return daysSinceReturn >= 0 && daysSinceReturn <= 28;
+      });
+      const fmiReturnBonus = recentlyReturned ? -0.2 : 0;
+
+      // Slight bonus for higher free Ankara presence across the season
+      const freeRatio = (freeAnkaraDaysByPerson.get(p.id) || 0) / totalDutyWindowDays;
+      const ankaraPresenceBonus = -freeRatio * 0.15;
+
+      const lastSbEnd = lastStandbyEndByPerson.get(p.id);
+      const sbIdleDays = lastSbEnd ? diffDaysInclusive(lastSbEnd, block.blockStart) : 500;
+      const restScore = -Math.min(sbIdleDays, 500) * 0.002;
+      const orderScore = (p.orderNo || 999) * 0.00001;
+
+      return (
+        standbyRatio +
+        dbyCapPenalty +
+        secondaryBonus +
+        fmiReturnBonus +
+        ankaraPresenceBonus +
+        restScore +
+        orderScore
+      );
+    };
+
+    const standbyTiers: Array<{
+      respectStandbyTeam: boolean;
+      respectAnkaraReserve: boolean;
+      respectSupportReserve: boolean;
+      respectPoolRestriction: boolean;
+    }> = [
+      { respectStandbyTeam: true, respectAnkaraReserve: true, respectSupportReserve: true, respectPoolRestriction: true },
+      { respectStandbyTeam: true, respectAnkaraReserve: false, respectSupportReserve: true, respectPoolRestriction: true },
+      { respectStandbyTeam: true, respectAnkaraReserve: false, respectSupportReserve: false, respectPoolRestriction: true },
+      { respectStandbyTeam: false, respectAnkaraReserve: false, respectSupportReserve: true, respectPoolRestriction: true },
+      { respectStandbyTeam: false, respectAnkaraReserve: false, respectSupportReserve: false, respectPoolRestriction: true },
+    ];
+
+    standbyBlockQueue.sort((a, b) => {
+      if (a.blockStart !== b.blockStart) return a.blockStart.localeCompare(b.blockStart);
+      return a.locationOrder - b.locationOrder;
+    });
+
+    for (const block of standbyBlockQueue) {
+      if (block.blockEnd < block.blockStart) continue;
+      if (diffDaysInclusive(block.blockStart, block.blockEnd) < 2 && block.blockEnd < seasonEnd) {
+        continue;
+      }
+
+      let chosen: Personnel | null = null;
+      for (const tier of standbyTiers) {
+        const candidates: Array<{ person: Personnel; score: number }> = [];
+        for (const p of personnel) {
+          if (studentPilotIdSet.has(p.id)) continue;
+          if (
+            tier.respectPoolRestriction &&
+            isBell429Kosul2 &&
+            kosul2RegionalPilotIds.has(p.id)
+          ) {
+            continue;
+          }
+          if (
+            tier.respectStandbyTeam &&
+            validStandbyIdSet.size > 0 &&
+            !validStandbyIdSet.has(p.id)
+          ) {
+            continue;
+          }
+          if (
+            !isFreeForRange(
+              p.id,
+              block.blockStart,
+              block.blockEnd,
+              tier.respectAnkaraReserve,
+              tier.respectSupportReserve
+            )
+          ) {
+            continue;
+          }
+          candidates.push({ person: p, score: scoreStandbyCandidate(p, block) });
+        }
+        if (candidates.length > 0) {
+          candidates.sort((a, b) => a.score - b.score);
+          chosen = candidates[0].person;
+          break;
+        }
+      }
+
+      if (!chosen) continue;
+
+      markRange(chosen.id, block.blockStart, block.blockEnd, 'STANDBY_ANKARA');
+      assignments.push({
+        id: crypto.randomUUID(),
+        personnelId: chosen.id,
+        locationId: block.locationId,
+        startDate: block.blockStart,
+        endDate: block.blockEnd,
+        type: 'GOREV',
+        note: `${block.locationName} (Ankara İçi 7 Gün)`,
+      });
+      const sbDays = diffDaysInclusive(block.blockStart, block.blockEnd);
+      assignedStandbyDays.set(chosen.id, (assignedStandbyDays.get(chosen.id) || 0) + sbDays);
+      lastStandbyEndByPerson.set(chosen.id, block.blockEnd);
+      const pVisits = locationVisits.get(chosen.id);
+      if (pVisits) {
+        pVisits.set(block.locationId, (pVisits.get(block.locationId) || 0) + 1);
+      }
     }
   }
 

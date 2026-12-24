@@ -71,7 +71,7 @@ interface PeriodOption {
 
 interface TargetOption {
   key: string;
-  category: 'OTHER_LOCATION' | 'ANKARA_AVAILABLE' | 'DUTY_IN_WEEK';
+  category: 'OTHER_LOCATION' | 'ANKARA_AVAILABLE' | 'FMI_RECALL' | 'DUTY_IN_WEEK';
   targetPerson: Personnel;
   targetAssignmentId: string | null;
   targetKind: 'GOREV' | 'ANKARA';
@@ -83,6 +83,8 @@ interface TargetOption {
   isExactMatch: boolean;
   warnings: string[];
   isFixed: boolean;
+  isFmiRecall?: boolean;
+  fmiRangeText?: string;
 }
 
 const addDaysUtc = (dateStr: string, offset: number): string => {
@@ -150,8 +152,8 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
     return m;
   }, [locations]);
 
-  const seasonStart = conditions.startDate || '2026-05-01';
-  const seasonEnd = conditions.endDate || '2026-11-15';
+  const seasonStart = conditions.startDate || '2026-05-07';
+  const seasonEnd = conditions.endDate || '2026-11-11';
 
   // Build week buckets aligned to dutyStartDayOfWeek for Ankara weeks
   const seasonWeeks = useMemo(() => {
@@ -184,23 +186,42 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
     return weeks;
   }, [seasonStart, seasonEnd, conditions.dutyStartDayOfWeek]);
 
-  const dutyDaysByPersonId = useMemo(() => {
-    const map = new Map<string, number>();
+  const statsByPersonId = useMemo(() => {
+    const map = new Map<
+      string,
+      { fieldDays: number; fieldCount: number; standbyDays: number; standbyCount: number }
+    >();
     assignments.forEach(a => {
       if (a.type !== 'GOREV') return;
-      map.set(a.personnelId, (map.get(a.personnelId) || 0) + diffDaysInclusive(a.startDate, a.endDate));
+      const cur = map.get(a.personnelId) || {
+        fieldDays: 0,
+        fieldCount: 0,
+        standbyDays: 0,
+        standbyCount: 0,
+      };
+      const days = diffDaysInclusive(a.startDate, a.endDate);
+      const loc = a.locationId ? locMap.get(a.locationId) : undefined;
+      const isSb = Boolean(loc && isBell429StandbyRegion(loc));
+      if (isSb) {
+        cur.standbyDays += days;
+        cur.standbyCount += 1;
+      } else {
+        cur.fieldDays += days;
+        cur.fieldCount += 1;
+      }
+      map.set(a.personnelId, cur);
     });
     return map;
-  }, [assignments]);
+  }, [assignments, locMap]);
 
-  const dutyCountByPersonId = useMemo(() => {
-    const map = new Map<string, number>();
-    assignments.forEach(a => {
-      if (a.type !== 'GOREV') return;
-      map.set(a.personnelId, (map.get(a.personnelId) || 0) + 1);
-    });
-    return map;
-  }, [assignments]);
+  const getFieldDays = (personId: string) => statsByPersonId.get(personId)?.fieldDays || 0;
+  const getPersonStats = (personId: string) =>
+    statsByPersonId.get(personId) || {
+      fieldDays: 0,
+      fieldCount: 0,
+      standbyDays: 0,
+      standbyCount: 0,
+    };
 
   const selectedPerson = useMemo(
     () => sortedPersonnel.find(p => p.id === selectedPersonId) || null,
@@ -305,53 +326,41 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
     [personPeriods, periodFilter]
   );
 
-  // Step 3: Compatible swap targets for selectedPeriod
+  // Step 3: Compatible swap targets for selectedPeriod (NO partial overlaps; dedicated FMI recall section)
   const targetOptions = useMemo<{
     otherLocations: TargetOption[];
     ankaraAvailable: TargetOption[];
+    fmiRecall: TargetOption[];
     dutiesInWeek: TargetOption[];
   }>(() => {
     const otherLocations: TargetOption[] = [];
     const ankaraAvailable: TargetOption[] = [];
+    const fmiRecall: TargetOption[] = [];
     const dutiesInWeek: TargetOption[] = [];
     if (!selectedPerson || !selectedPeriod) {
-      return { otherLocations, ankaraAvailable, dutiesInWeek };
+      return { otherLocations, ankaraAvailable, fmiRecall, dutiesInWeek };
     }
 
     const { startDate, endDate, kind, locationId } = selectedPeriod;
 
     if (kind === 'GOREV') {
-      // A) Other people assigned to OTHER locations overlapping [startDate, endDate]
+      // A) Other people assigned to OTHER locations matching EXACTLY [startDate, endDate] (no partial overlaps)
       assignments
         .filter(
           a =>
             a.type === 'GOREV' &&
             a.personnelId !== selectedPerson.id &&
             a.locationId !== locationId &&
-            a.startDate <= endDate &&
-            a.endDate >= startDate
+            a.startDate === startDate &&
+            a.endDate === endDate
         )
         .forEach(a => {
           const targetPerson = sortedPersonnel.find(p => p.id === a.personnelId);
           if (!targetPerson) return;
           const loc = a.locationId ? locMap.get(a.locationId) : undefined;
-          const ovStart = a.startDate > startDate ? a.startDate : startDate;
-          const ovEnd = a.endDate < endDate ? a.endDate : endDate;
           const warnings: string[] = [];
           if (a.isFixed) warnings.push('Sabit atama (kilitli)');
           if (selectedPeriod.isFixed) warnings.push('Kaynak görev sabit atama');
-          const fmiA = assignments.some(
-            x =>
-              x.personnelId === selectedPerson.id &&
-              x.type === 'FMI' &&
-              x.startDate <= ovEnd &&
-              x.endDate >= ovStart
-          );
-          if (fmiA) warnings.push(`${selectedPerson.name} FMI günleriyle çakışıyor`);
-          const isExactMatch = a.startDate === startDate && a.endDate === endDate;
-          if (!isExactMatch) {
-            warnings.push(`Kısmi çakışma: sadece ${fmtRange(ovStart, ovEnd)} takas edilir`);
-          }
           otherLocations.push({
             key: `ol-${a.id || `${a.personnelId}-${a.startDate}`}`,
             category: 'OTHER_LOCATION',
@@ -360,10 +369,10 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
             targetKind: 'GOREV',
             targetLocationName: loc?.name || 'Görev',
             targetLocationId: a.locationId,
-            startDate: ovStart,
-            endDate: ovEnd,
-            overlapDays: diffDaysInclusive(ovStart, ovEnd),
-            isExactMatch,
+            startDate,
+            endDate,
+            overlapDays: diffDaysInclusive(startDate, endDate),
+            isExactMatch: true,
             warnings,
             isFixed: Boolean(a.isFixed),
           });
@@ -371,70 +380,106 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
 
       otherLocations.sort(
         (a, b) =>
-          Number(b.isExactMatch) - Number(a.isExactMatch) ||
           a.targetLocationName.localeCompare(b.targetLocationName, 'tr') ||
           a.targetPerson.orderNo - b.targetPerson.orderNo
       );
 
       // B) Personnel who are completely FREE (Ankara Mesai) during [startDate, endDate]
+      // C) Personnel who have NO GOREV in [startDate, endDate] but ARE on FMI (yellow-alert "FMI'den Çağır / Göreve Çek")
       sortedPersonnel.forEach(p => {
         if (p.id === selectedPerson.id) return;
         const ovs = getOverlaps(p.id, startDate, endDate);
         const hasGorev = ovs.some(o => o.type === 'GOREV');
         if (hasGorev) return;
-        const hasFmi = ovs.some(o => o.type === 'FMI');
-        const warnings: string[] = [];
-        if (selectedPeriod.isFixed) warnings.push('Kaynak görev sabit atama');
-        if (hasFmi) warnings.push(`${p.name} bu tarihlerde FMI izninde`);
-        if (!selectedPeriod.isStandby) {
-          const pairWarn = checkAnkaraPairWarning(p.id, startDate, endDate, selectedPerson.id);
-          if (pairWarn) warnings.push(pairWarn);
+        const fmiOvs = ovs.filter(o => o.type === 'FMI');
+        const hasFmi = fmiOvs.length > 0;
+
+        if (!hasFmi) {
+          const warnings: string[] = [];
+          if (selectedPeriod.isFixed) warnings.push('Kaynak görev sabit atama');
+          if (!selectedPeriod.isStandby) {
+            const pairWarn = checkAnkaraPairWarning(p.id, startDate, endDate, selectedPerson.id);
+            if (pairWarn) warnings.push(pairWarn);
+          }
+          ankaraAvailable.push({
+            key: `ank-${p.id}`,
+            category: 'ANKARA_AVAILABLE',
+            targetPerson: p,
+            targetAssignmentId: null,
+            targetKind: 'ANKARA',
+            targetLocationName: 'Ankara Mesai',
+            startDate,
+            endDate,
+            overlapDays: diffDaysInclusive(startDate, endDate),
+            isExactMatch: true,
+            warnings,
+            isFixed: false,
+          });
+        } else {
+          const fmiRanges = fmiOvs
+            .map(o => {
+              const s = o.startDate > startDate ? o.startDate : startDate;
+              const e = o.endDate < endDate ? o.endDate : endDate;
+              return fmtRange(s, e);
+            })
+            .join(', ');
+          const warnings: string[] = [
+            `FMI dinlenmesinde (${fmiRanges}) — onaylarsanız FMI günleri iptal edilip göreve çekilir`,
+          ];
+          if (selectedPeriod.isFixed) warnings.push('Kaynak görev sabit atama');
+          if (!selectedPeriod.isStandby) {
+            const pairWarn = checkAnkaraPairWarning(p.id, startDate, endDate, selectedPerson.id);
+            if (pairWarn) warnings.push(pairWarn);
+          }
+          fmiRecall.push({
+            key: `fmi-${p.id}`,
+            category: 'FMI_RECALL',
+            targetPerson: p,
+            targetAssignmentId: null,
+            targetKind: 'ANKARA',
+            targetLocationName: 'FMI Dinlenme',
+            startDate,
+            endDate,
+            overlapDays: diffDaysInclusive(startDate, endDate),
+            isExactMatch: true,
+            warnings,
+            isFixed: false,
+            isFmiRecall: true,
+            fmiRangeText: fmiRanges,
+          });
         }
-        ankaraAvailable.push({
-          key: `ank-${p.id}`,
-          category: 'ANKARA_AVAILABLE',
-          targetPerson: p,
-          targetAssignmentId: null,
-          targetKind: 'ANKARA',
-          targetLocationName: 'Ankara Mesai',
-          startDate,
-          endDate,
-          overlapDays: diffDaysInclusive(startDate, endDate),
-          isExactMatch: !hasFmi,
-          warnings,
-          isFixed: false,
-        });
       });
 
       ankaraAvailable.sort(
         (a, b) =>
           a.warnings.length - b.warnings.length ||
-          (dutyDaysByPersonId.get(a.targetPerson.id) || 0) -
-            (dutyDaysByPersonId.get(b.targetPerson.id) || 0)
+          getFieldDays(a.targetPerson.id) - getFieldDays(b.targetPerson.id)
+      );
+      fmiRecall.sort(
+        (a, b) =>
+          getFieldDays(a.targetPerson.id) - getFieldDays(b.targetPerson.id) ||
+          a.targetPerson.orderNo - b.targetPerson.orderNo
       );
     } else {
-      // Selected period is ANKARA week -> show all duties overlapping that week so personA can take one and personB moves to Ankara
+      // Selected period is ANKARA week -> show ONLY full-week matching duties (no partial overlaps)
       assignments
         .filter(
           a =>
             a.type === 'GOREV' &&
             a.personnelId !== selectedPerson.id &&
-            a.startDate <= endDate &&
-            a.endDate >= startDate
+            a.startDate === startDate &&
+            a.endDate === endDate
         )
         .forEach(a => {
           const targetPerson = sortedPersonnel.find(p => p.id === a.personnelId);
           if (!targetPerson) return;
           const loc = a.locationId ? locMap.get(a.locationId) : undefined;
-          const ovStart = a.startDate > startDate ? a.startDate : startDate;
-          const ovEnd = a.endDate < endDate ? a.endDate : endDate;
           const warnings: string[] = [];
           if (a.isFixed) warnings.push('Sabit atama (kilitli)');
           if (!loc || !isBell429StandbyRegion(loc)) {
-            const pairWarn = checkAnkaraPairWarning(selectedPerson.id, ovStart, ovEnd, targetPerson.id);
+            const pairWarn = checkAnkaraPairWarning(selectedPerson.id, startDate, endDate, targetPerson.id);
             if (pairWarn) warnings.push(pairWarn);
           }
-          const isExactMatch = ovStart === startDate && ovEnd === endDate;
           dutiesInWeek.push({
             key: `dw-${a.id || `${a.personnelId}-${a.startDate}`}`,
             category: 'DUTY_IN_WEEK',
@@ -443,10 +488,10 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
             targetKind: 'GOREV',
             targetLocationName: loc?.name || 'Görev',
             targetLocationId: a.locationId,
-            startDate: ovStart,
-            endDate: ovEnd,
-            overlapDays: diffDaysInclusive(ovStart, ovEnd),
-            isExactMatch,
+            startDate,
+            endDate,
+            overlapDays: diffDaysInclusive(startDate, endDate),
+            isExactMatch: true,
             warnings,
             isFixed: Boolean(a.isFixed),
           });
@@ -459,8 +504,8 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
       );
     }
 
-    return { otherLocations, ankaraAvailable, dutiesInWeek };
-  }, [selectedPerson, selectedPeriod, assignments, sortedPersonnel, locMap, dutyDaysByPersonId]);
+    return { otherLocations, ankaraAvailable, fmiRecall, dutiesInWeek };
+  }, [selectedPerson, selectedPeriod, assignments, sortedPersonnel, locMap, statsByPersonId]);
 
   // Optional balanced return week/period when swapping duty <-> Ankara
   const returnWeekOptions = useMemo(() => {
@@ -546,10 +591,12 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
             endDate: chosenReturn.endDate,
           }
         : undefined,
-      summaryMessage: `${selectedPerson.name} ↔ ${selectedTarget.targetPerson.name} (${fmtRange(
-        selectedTarget.startDate,
-        selectedTarget.endDate
-      )})${chosenReturn ? ` + karşılıklı denge haftası (${fmtRange(chosenReturn.startDate, chosenReturn.endDate)})` : ''} değiştirildi.`,
+      summaryMessage: selectedTarget.isFmiRecall
+        ? `${selectedTarget.targetPerson.name} FMI dinlenmesinden çağrılıp ${selectedPeriod.locationName} görevine çekildi; ${selectedPerson.name} Ankara'ya alındı (${fmtRange(selectedTarget.startDate, selectedTarget.endDate)}).`
+        : `${selectedPerson.name} ↔ ${selectedTarget.targetPerson.name} (${fmtRange(
+            selectedTarget.startDate,
+            selectedTarget.endDate
+          )})${chosenReturn ? ` + karşılıklı denge haftası (${fmtRange(chosenReturn.startDate, chosenReturn.endDate)})` : ''} değiştirildi.`,
     };
     onConfirmSwap(payload);
     resetAndClose();
@@ -566,6 +613,7 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
 
   const renderTargetCard = (opt: TargetOption) => {
     const hasWarn = opt.warnings.length > 0;
+    const isFmi = Boolean(opt.isFmiRecall);
     return (
       <button
         key={opt.key}
@@ -576,7 +624,9 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
           setStep(4);
         }}
         className={`w-full text-left p-3 rounded-xl border transition-all hover:shadow-sm ${
-          hasWarn
+          isFmi
+            ? 'bg-amber-50 border-amber-300 hover:border-amber-500 hover:bg-amber-100/60'
+            : hasWarn
             ? 'bg-amber-50/40 border-amber-200 hover:border-amber-400'
             : 'bg-white border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/20'
         }`}
@@ -585,12 +635,18 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
           <div className="flex items-center gap-2 min-w-0">
             <span
               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold shrink-0 ${
-                opt.targetKind === 'ANKARA'
+                isFmi
+                  ? 'bg-amber-200 text-amber-950 border border-amber-300'
+                  : opt.targetKind === 'ANKARA'
                   ? 'bg-emerald-100 text-emerald-800'
                   : 'bg-indigo-100 text-indigo-800'
               }`}
             >
-              {opt.targetKind === 'ANKARA' ? 'ANKARA' : opt.targetLocationName}
+              {isFmi
+                ? "FMI'DE"
+                : opt.targetKind === 'ANKARA'
+                ? 'ANKARA'
+                : opt.targetLocationName}
             </span>
             <span className="font-semibold text-slate-900 text-xs truncate">
               {opt.targetPerson.name}
@@ -605,25 +661,49 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0 text-[11px] font-mono tabular-nums text-slate-600">
-            <span>{fmtRange(opt.startDate, opt.endDate)}</span>
-            <span className="px-1.5 py-0.5 rounded bg-slate-100 font-semibold text-slate-700">
-              {opt.overlapDays}G
-            </span>
+            {isFmi ? (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500 text-white font-sans text-[10.5px] font-bold shadow-xs">
+                <AlertTriangle className="w-3 h-3" />
+                FMI&apos;den Çağır / Göreve Çek
+              </span>
+            ) : (
+              <>
+                <span>{fmtRange(opt.startDate, opt.endDate)}</span>
+                <span className="px-1.5 py-0.5 rounded bg-slate-100 font-semibold text-slate-700">
+                  {opt.overlapDays}G
+                </span>
+              </>
+            )}
           </div>
         </div>
         <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
-          <span className="text-slate-500">
-            Mevcut toplam görev:{' '}
-            <strong className="font-mono text-slate-700">
-              {dutyDaysByPersonId.get(opt.targetPerson.id) || 0} gün
-            </strong>
-          </span>
+          {(() => {
+            const st = getPersonStats(opt.targetPerson.id);
+            return (
+              <span className="inline-flex items-center gap-1.5 text-slate-500">
+                <span>
+                  Dış Görev:{' '}
+                  <strong className="font-mono text-indigo-700">
+                    {st.fieldDays}G ({st.fieldCount})
+                  </strong>
+                </span>
+                {st.standbyDays > 0 && (
+                  <span>
+                    · Bekleme:{' '}
+                    <strong className="font-mono text-amber-700">
+                      {st.standbyDays}G ({st.standbyCount})
+                    </strong>
+                  </span>
+                )}
+              </span>
+            );
+          })()}
           {opt.warnings.map((w, i) => (
             <span
               key={i}
-              className="inline-flex items-center gap-1 text-amber-800 bg-amber-100/80 px-2 py-0.5 rounded text-[10.5px] font-medium"
+              className="inline-flex items-center gap-1 text-amber-900 bg-amber-100/90 border border-amber-200 px-2 py-0.5 rounded text-[10.5px] font-medium"
             >
-              <AlertTriangle className="w-3 h-3 shrink-0" /> {w}
+              <AlertTriangle className="w-3 h-3 shrink-0 text-amber-600" /> {w}
             </span>
           ))}
           {!hasWarn && (
@@ -706,37 +786,42 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                 />
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {filteredPersonnelList.map(p => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedPersonId(p.id);
-                      setSelectedPeriod(null);
-                      setSelectedTarget(null);
-                      setStep(2);
-                    }}
-                    className="p-3 text-left rounded-xl border border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/40 transition-all flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-xs font-bold text-slate-900 truncate">
-                        <span className="font-mono text-slate-400 mr-1.5">
-                          {String(p.orderNo).padStart(2, '0')}
-                        </span>
-                        {p.name}
+                {filteredPersonnelList.map(p => {
+                  const st = getPersonStats(p.id);
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedPersonId(p.id);
+                        setSelectedPeriod(null);
+                        setSelectedTarget(null);
+                        setStep(2);
+                      }}
+                      className="p-3 text-left rounded-xl border border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/40 transition-all flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-slate-900 truncate">
+                          <span className="font-mono text-slate-400 mr-1.5">
+                            {String(p.orderNo).padStart(2, '0')}
+                          </span>
+                          {p.name}
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-0.5 truncate">{p.role}</div>
                       </div>
-                      <div className="text-[11px] text-slate-500 mt-0.5 truncate">{p.role}</div>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <div className="text-xs font-mono font-bold text-indigo-700">
-                        {dutyDaysByPersonId.get(p.id) || 0}G
+                      <div className="text-right shrink-0 space-y-0.5">
+                        <div className="text-[11px] font-mono font-bold text-indigo-700">
+                          {st.fieldDays}G · {st.fieldCount} dış görev
+                        </div>
+                        {st.standbyDays > 0 && (
+                          <div className="text-[10.5px] font-mono font-semibold text-amber-700">
+                            {st.standbyDays}G · {st.standbyCount} bekleme
+                          </div>
+                        )}
                       </div>
-                      <div className="text-[10px] text-slate-400">
-                        {dutyCountByPersonId.get(p.id) || 0} görev
-                      </div>
-                    </div>
-                  </button>
-                ))}
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -797,7 +882,9 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                       <div className="flex items-center justify-between gap-2">
                         <span
                           className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold ${
-                            per.kind === 'GOREV'
+                            per.isStandby
+                              ? 'bg-amber-100 text-amber-900 border border-amber-200'
+                              : per.kind === 'GOREV'
                               ? 'bg-indigo-100 text-indigo-800'
                               : 'bg-emerald-100 text-emerald-800'
                           }`}
@@ -864,7 +951,7 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                     </h4>
                     {targetOptions.otherLocations.length === 0 ? (
                       <div className="p-4 text-xs text-slate-400 border border-dashed border-slate-200 rounded-lg text-center">
-                        Bu tarihlerde diğer bölgelerde görevli personel yok.
+                        Bu tarihlerle birebir eşleşen diğer bölge görevi yok.
                       </div>
                     ) : (
                       <div className="space-y-2">
@@ -875,7 +962,7 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
 
                   <div className="space-y-2 pt-2 border-t border-slate-200">
                     <h4 className="text-xs font-bold text-emerald-900 flex items-center justify-between">
-                      <span>Aynı Tarihte Ankara Mesaide Olan Uygun Personel</span>
+                      <span>Aynı Tarihte Ankara Mesaide Olan Personel (Boşta)</span>
                       <span className="text-[11px] font-mono text-emerald-700">
                         {targetOptions.ankaraAvailable.length} kişi
                       </span>
@@ -890,6 +977,23 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                       </div>
                     )}
                   </div>
+
+                  {targetOptions.fmiRecall.length > 0 && (
+                    <div className="space-y-2 pt-3 border-t border-amber-200">
+                      <h4 className="text-xs font-bold text-amber-900 flex items-center justify-between bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                        <span className="flex items-center gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                          FMI Dinlenmesinde Olanlar — FMI&apos;den Çağır / Göreve Çek
+                        </span>
+                        <span className="text-[11px] font-mono text-amber-800">
+                          {targetOptions.fmiRecall.length} kişi
+                        </span>
+                      </h4>
+                      <div className="space-y-2">
+                        {targetOptions.fmiRecall.map(renderTargetCard)}
+                      </div>
+                    </div>
+                  )}
                 </>
               ) : (
                 <div className="space-y-2">
@@ -921,16 +1025,35 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                   <ShieldAlert className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
                   <div className="text-xs space-y-1.5">
                     <div className="font-bold text-amber-950 text-sm">
-                      Görev Değişikliği Onay Uyarısı
+                      {selectedTarget.isFmiRecall
+                        ? "FMI'den Çağırma ve Görev Değişikliği Uyarısı"
+                        : 'Görev Değişikliği Onay Uyarısı'}
                     </div>
-                    <p className="text-amber-900 leading-relaxed">
-                      <strong>{fmtRange(selectedTarget.startDate, selectedTarget.endDate)}</strong> tarih aralığında{' '}
-                      <strong>{selectedTarget.targetLocationName}</strong> için planlanmış olan kişi:{' '}
-                      <strong className="underline">{selectedTarget.targetPerson.name}</strong>.
-                    </p>
-                    <p className="text-amber-950 font-semibold">
-                      {selectedPerson.name} ile {selectedTarget.targetPerson.name} arasındaki bu görev değişikliğini onaylıyor musunuz?
-                    </p>
+                    {selectedTarget.isFmiRecall ? (
+                      <>
+                        <p className="text-amber-900 leading-relaxed">
+                          <strong className="underline">{selectedTarget.targetPerson.name}</strong>{' '}
+                          <strong>{selectedTarget.fmiRangeText || fmtRange(selectedTarget.startDate, selectedTarget.endDate)}</strong>{' '}
+                          tarihlerinde <strong>FMI dinlenmesinde</strong> görünüyor.
+                        </p>
+                        <p className="text-amber-950 font-semibold">
+                          Onayladığınızda çakışan FMI günleri iptal edilip{' '}
+                          {selectedTarget.targetPerson.name} FMI&apos;den çağrılarak{' '}
+                          {selectedPeriod.locationName} görevine çekilecek, {selectedPerson.name} ise Ankara&apos;ya alınacaktır. Onaylıyor musunuz?
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <p className="text-amber-900 leading-relaxed">
+                          <strong>{fmtRange(selectedTarget.startDate, selectedTarget.endDate)}</strong> tarih aralığında{' '}
+                          <strong>{selectedTarget.targetLocationName}</strong> için planlanmış olan kişi:{' '}
+                          <strong className="underline">{selectedTarget.targetPerson.name}</strong>.
+                        </p>
+                        <p className="text-amber-950 font-semibold">
+                          {selectedPerson.name} ile {selectedTarget.targetPerson.name} arasındaki bu görev değişikliğini onaylıyor musunuz?
+                        </p>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1073,10 +1196,23 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
               <button
                 type="button"
                 onClick={handleConfirm}
-                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-sm transition-colors"
+                className={`px-5 py-2 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-sm transition-colors ${
+                  selectedTarget.isFmiRecall
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : 'bg-emerald-600 hover:bg-emerald-700'
+                }`}
               >
-                <CheckCircle2 className="w-4 h-4" />
-                Evet, Değişikliği Onayla
+                {selectedTarget.isFmiRecall ? (
+                  <>
+                    <AlertTriangle className="w-4 h-4" />
+                    FMI&apos;den Çağır ve Onayla
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="w-4 h-4" />
+                    Evet, Değişikliği Onayla
+                  </>
+                )}
               </button>
             )}
           </div>

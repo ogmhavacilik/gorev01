@@ -101,8 +101,8 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
   };
 
   const { allDates } = useMemo(() => {
-    let min = new Date((conditions.startDate || '2026-05-01') + 'T00:00:00Z');
-    let max = new Date((conditions.endDate || '2026-11-15') + 'T00:00:00Z');
+    let min = new Date((conditions.startDate || '2026-05-07') + 'T00:00:00Z');
+    let max = new Date((conditions.endDate || '2026-11-11') + 'T00:00:00Z');
 
     assignments.forEach(a => {
       const s = new Date(a.startDate + 'T00:00:00Z');

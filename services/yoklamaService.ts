@@ -85,23 +85,29 @@ export const reconcilePersonnelWithYoklama = (
     seenNames.add(key);
 
     const existing = existingByName.get(key);
-    const roleDef = defs[rec.mappedRole] || Object.values(defs)[0];
+    const resolvedUnit = rec.department !== 'TÜMÜ' ? rec.department : existing?.fleetUnit;
+    const recDefs = getRoleDefinitions(personnelType, resolvedUnit || department);
+    const roleDef = recDefs[rec.mappedRole] || defs[rec.mappedRole] || Object.values(defs)[0];
     const resolvedOrderNo =
       department === 'TÜMÜ' ? idx + 1 : rec.orderNo || idx + 1;
-
-    const resolvedUnit = rec.department !== 'TÜMÜ' ? rec.department : existing?.fleetUnit;
 
     if (existing) {
       matchedCount += 1;
       const keepExistingRole = Boolean(defs[existing.role]);
       const finalRole = keepExistingRole ? existing.role : rec.mappedRole;
+      const finalDef = recDefs[finalRole] || roleDef;
       return normalizeBell429Pilot(
         {
           ...existing,
           orderNo: resolvedOrderNo,
           name: rec.name,
           role: finalRole,
-          experience: personnelType === 'Pilot' ? 'N/F' : existing.experience,
+          experience:
+            personnelType === 'Pilot'
+              ? finalRole === 'Daire Başkan Yardımcısı'
+                ? existing.experience
+                : finalDef.exp
+              : existing.experience,
           fleetUnit: resolvedUnit,
         },
         personnelType,
@@ -116,7 +122,7 @@ export const reconcilePersonnelWithYoklama = (
         orderNo: resolvedOrderNo,
         name: rec.name,
         role: rec.mappedRole,
-        experience: personnelType === 'Pilot' ? 'N/F' : roleDef.exp,
+        experience: roleDef.exp,
         workloadFactor: roleDef.duty,
         ankaraFactor: roleDef.ankara,
         previousDutyDays: 0,

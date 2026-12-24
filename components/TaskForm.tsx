@@ -33,6 +33,7 @@ import {
   getRoleDefinitions,
   isBell429StandbyRegion,
   normalizeBell429Pilot,
+  resolvePersonnelUnit,
 } from '../constants/planningConfig';
 import StudentPilotInfoModal from './StudentPilotInfoModal';
 
@@ -102,8 +103,8 @@ const TaskForm: React.FC<ConfigurationFormProps> = ({
   // Fixed Assignment & Ankara Pair Form State
   const [fixedPersonId, setFixedPersonId] = useState<string>('');
   const [fixedLocationId, setFixedLocationId] = useState<string>('');
-  const [fixedStartDate, setFixedStartDate] = useState<string>(conditions.startDate || '2026-05-01');
-  const [fixedEndDate, setFixedEndDate] = useState<string>(conditions.startDate || '2026-05-01');
+  const [fixedStartDate, setFixedStartDate] = useState<string>(conditions.startDate || '2026-05-07');
+  const [fixedEndDate, setFixedEndDate] = useState<string>(conditions.startDate || '2026-05-07');
   const [fixedIncludeFmi, setFixedIncludeFmi] = useState<boolean>(true);
   const [fixedNote, setFixedNote] = useState<string>('');
   const [pairPersonAId, setPairPersonAId] = useState<string>('');
@@ -152,7 +153,10 @@ const TaskForm: React.FC<ConfigurationFormProps> = ({
     }
   }, [seasonMonths, queryMonthKey]);
 
-  const roleDefinitions = useMemo(() => getRoleDefinitions(personnelType), [personnelType]);
+  const roleDefinitions = useMemo(
+    () => getRoleDefinitions(personnelType, department),
+    [personnelType, department]
+  );
 
   // Local editing state
   const [localPersonnel, setLocalPersonnel] = useState<Personnel[]>(personnel);
@@ -214,7 +218,11 @@ const TaskForm: React.FC<ConfigurationFormProps> = ({
         const updated: Personnel = { ...p, [field]: value };
 
         if (field === 'role' && roleDefinitions[value as string]) {
-          const def = roleDefinitions[value as string];
+          const personUnit = resolvePersonnelUnit(p);
+          const effectiveDept = personUnit === 'Bell-429' ? 'Bell-429' : department;
+          const def =
+            getRoleDefinitions(personnelType, effectiveDept)[value as string] ||
+            roleDefinitions[value as string];
           updated.workloadFactor = def.duty;
           updated.experience = def.exp;
           updated.ankaraFactor = def.ankara;

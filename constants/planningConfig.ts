@@ -72,8 +72,8 @@ export const PILOT_ROLE_DEFINITIONS: Record<string, RoleDefinition> = {
   'Harekat ve Kalite': { duty: 0.6, ankara: 1.4, exp: 'N/F' },
   'Başpilot': { duty: 0.5, ankara: 1.5, exp: 'N/F' },
   'Öğrenci Pilot': { duty: 1.0, ankara: 1.0, exp: 'N/F' },
-  'Kaptan Pilot (T)': { duty: 1.0, ankara: 1.0, exp: 'N/F' },
-  'Pilot (Y)': { duty: 1.0, ankara: 1.0, exp: 'N/F' },
+  'Kaptan Pilot (T)': { duty: 1.0, ankara: 1.0, exp: 'Tecrübeli' },
+  'Pilot (Y)': { duty: 1.0, ankara: 1.0, exp: 'Yeni' },
 };
 
 export const TECHNICIAN_ROLE_DEFINITIONS: Record<string, RoleDefinition> = {
@@ -99,15 +99,31 @@ export const TECH_MAINTENANCE_ROLES = new Set<string>([
   'Takımhane / Özel Alet',
 ]);
 
-export const getRoleDefinitions = (personnelType: PersonnelType): Record<string, RoleDefinition> => {
-  return personnelType === 'Pilot' ? PILOT_ROLE_DEFINITIONS : TECHNICIAN_ROLE_DEFINITIONS;
+export const getRoleDefinitions = (
+  personnelType: PersonnelType,
+  department?: DepartmentType
+): Record<string, RoleDefinition> => {
+  if (personnelType === 'Pilot') {
+    if (department === 'Bell-429') {
+      return {
+        ...PILOT_ROLE_DEFINITIONS,
+        'Harekat ve Kalite': {
+          ...PILOT_ROLE_DEFINITIONS['Harekat ve Kalite'],
+          duty: 0.8,
+          ankara: 1.2,
+        },
+      };
+    }
+    return PILOT_ROLE_DEFINITIONS;
+  }
+  return TECHNICIAN_ROLE_DEFINITIONS;
 };
 
-export const getDefaultRoleForType = (personnelType: PersonnelType, index: number, total: number): string => {
+export const getDefaultRoleForType = (personnelType: PersonnelType, _index?: number, _total?: number): string => {
   if (personnelType === 'Pilot') {
-    return index < Math.ceil(total / 2) ? 'Kaptan Pilot (T)' : 'Pilot (Y)';
+    return 'Kaptan Pilot (T)';
   }
-  return index < Math.ceil(total / 2) ? 'Uçuş Teknisyeni (T)' : 'Uçuş Teknisyeni (Y)';
+  return 'Uçuş Teknisyeni (T)';
 };
 
 export const ROLE_COLORS: Record<string, string> = {
@@ -158,6 +174,17 @@ export const BELL429_STANDBY_REGIONS: Location[] = [
     rotationDays: 7,
   },
 ];
+
+export const getBell429StandbyRegions = (personnelType?: PersonnelType): Location[] => {
+  const dailyCount = personnelType === 'Pilot' ? 2 : 1;
+  return BELL429_STANDBY_REGIONS.map(r => ({
+    ...r,
+    requiredExperienced: 0,
+    requiredNew: 0,
+    requiredMixed: dailyCount,
+    rotationDays: 7,
+  }));
+};
 
 export const isBell429StandbyRegion = (loc: { id: string; name?: string }): boolean => {
   if (loc.id === 'reg-ankara-1-bekleme' || loc.id === 'reg-ankara-2-bekleme') return true;
@@ -212,7 +239,7 @@ export const getRegionsForDepartment = (
         { id: 'reg-canakkale', name: 'Çanakkale', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
         { id: 'reg-izmir', name: 'İzmir', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
         { id: 'reg-mugla-ula', name: 'Muğla - Ula', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
-        ...BELL429_STANDBY_REGIONS.map(r => ({ ...r })),
+        ...getBell429StandbyRegions('Pilot'),
       ];
     }
     return [
@@ -220,7 +247,7 @@ export const getRegionsForDepartment = (
       { id: 'reg-canakkale', name: 'Çanakkale', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0 },
       { id: 'reg-izmir', name: 'İzmir', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0 },
       { id: 'reg-mugla-ula', name: 'Muğla - Ula', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0 },
-      ...BELL429_STANDBY_REGIONS.map(r => ({ ...r })),
+      ...getBell429StandbyRegions('Uçuş Teknisyeni'),
     ];
   }
   if (dept === 'TÜMÜ') {
@@ -234,7 +261,7 @@ export const getRegionsForDepartment = (
         { id: 'reg-mugla-yatagan', name: 'Muğla - Yanıklar', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
         { id: 'reg-mugla-ula', name: 'Muğla - Ula', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
         { id: 'reg-canakkale', name: 'Çanakkale', requiredExperienced: 0, requiredNew: 0, requiredMixed: 3 },
-        ...BELL429_STANDBY_REGIONS.map(r => ({ ...r })),
+        ...getBell429StandbyRegions('Pilot'),
       ];
     }
     return [
@@ -246,7 +273,7 @@ export const getRegionsForDepartment = (
       { id: 'reg-mugla-yatagan', name: 'Muğla - Yanıklar', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0 },
       { id: 'reg-mugla-ula', name: 'Muğla - Ula', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0 },
       { id: 'reg-canakkale', name: 'Çanakkale', requiredExperienced: 1, requiredNew: 1, requiredMixed: 0 },
-      ...BELL429_STANDBY_REGIONS.map(r => ({ ...r })),
+      ...getBell429StandbyRegions('Uçuş Teknisyeni'),
     ];
   }
   return STANDARD_REGIONS.map(r => ({ ...r }));
@@ -263,8 +290,8 @@ export const WEEKDAY_OPTIONS: Array<{ value: number; label: string }> = [
 ];
 
 export const DEFAULT_CONDITIONS: PlanningConditions = {
-  startDate: '2026-05-01',
-  endDate: '2026-11-15',
+  startDate: '2026-05-07',
+  endDate: '2026-11-11',
   dutyStartDayOfWeek: 4, // Perşembe
   rotationDays: 14,
   fmiDays: 5,
@@ -395,7 +422,7 @@ export const buildSamplePersonnel = (
     );
   }
 
-  const defs = getRoleDefinitions(personnelType);
+  const defs = getRoleDefinitions(personnelType, department);
   const names = SYSTEM_PERSONNEL_NAMES[personnelType][department] || [];
 
   return names.map((name, idx) => {
@@ -540,7 +567,7 @@ export const parsePersonnelFile = async (
     rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
   }
 
-  const defs = getRoleDefinitions(personnelType);
+  const defs = getRoleDefinitions(personnelType, department);
   const validEntries: Array<{ orderNo: number; name: string; role?: string; prevDays?: number }> = [];
 
   rawRows.forEach((row, index) => {
@@ -643,16 +670,7 @@ export const mapExternalTitleToRole = (
     if (lower.includes('öğrenci') || lower.includes('ogrenci') || lower.includes('stajyer')) {
       return 'Öğrenci Pilot';
     }
-    if (lower.includes('kaptan') || lower.includes('(t)') || lower.includes('tecrübe') || lower.includes('tecrube')) {
-      return 'Kaptan Pilot (T)';
-    }
-    if (department === 'Bell-429') {
-      return 'Kaptan Pilot (T)';
-    }
-    if (lower.includes('(y)') || lower.includes('yeni') || lower.includes('ikinci')) {
-      return 'Pilot (Y)';
-    }
-    return getDefaultRoleForType('Pilot', idx, total);
+    return 'Kaptan Pilot (T)';
   }
 
   if (lower.includes('tip şef') || lower.includes('tip sef') || lower.includes('şef') || lower.includes('sef')) {
@@ -664,12 +682,6 @@ export const mapExternalTitleToRole = (
   if (lower.includes('takım') || lower.includes('takim') || lower.includes('alet')) {
     return 'Takımhane / Özel Alet';
   }
-  if (lower.includes('(t)') || lower.includes('tecrübe') || lower.includes('tecrube')) {
-    return 'Uçuş Teknisyeni (T)';
-  }
-  if (lower.includes('(y)') || lower.includes('yeni')) {
-    return 'Uçuş Teknisyeni (Y)';
-  }
-  return getDefaultRoleForType('Uçuş Teknisyeni', idx, total);
+  return 'Uçuş Teknisyeni (T)';
 };
 

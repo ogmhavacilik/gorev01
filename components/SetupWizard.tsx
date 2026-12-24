@@ -46,12 +46,14 @@ import {
   buildSamplePersonnel,
   calculateTargetStats,
   downloadPersonnelTemplate,
+  getBell429StandbyRegions,
   getDefaultRoleForType,
   getRegionsForDepartment,
   getRoleDefinitions,
   isBell429StandbyRegion,
   normalizeBell429Pilot,
   parsePersonnelFile,
+  resolvePersonnelUnit,
 } from '../constants/planningConfig';
 import StudentPilotInfoModal from './StudentPilotInfoModal';
 
@@ -121,8 +123,8 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
   const [studentPilotModalPerson, setStudentPilotModalPerson] = useState<string | null>(null);
   const [fixedPersonId, setFixedPersonId] = useState<string>('');
   const [fixedLocationId, setFixedLocationId] = useState<string>('');
-  const [fixedStartDate, setFixedStartDate] = useState<string>(conditions.startDate || '2026-05-01');
-  const [fixedEndDate, setFixedEndDate] = useState<string>(conditions.startDate || '2026-05-01');
+  const [fixedStartDate, setFixedStartDate] = useState<string>(conditions.startDate || '2026-05-07');
+  const [fixedEndDate, setFixedEndDate] = useState<string>(conditions.startDate || '2026-05-07');
   const [fixedIncludeFmi, setFixedIncludeFmi] = useState<boolean>(true);
   const [fixedNote, setFixedNote] = useState<string>('');
   const [fixedRuleError, setFixedRuleError] = useState<string | null>(null);
@@ -134,7 +136,10 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
 
   const activeDept = department || 'AT-802';
   const activeType = personnelType || 'Pilot';
-  const roleDefinitions = useMemo(() => getRoleDefinitions(activeType), [activeType]);
+  const roleDefinitions = useMemo(
+    () => getRoleDefinitions(activeType, activeDept),
+    [activeType, activeDept]
+  );
   const isPilot = activeType === 'Pilot';
   const showTechNewColumn = !isPilot && (activeDept === 'AT-802' || activeDept === 'TÜMÜ');
   const studentPilotCount = useMemo(
@@ -156,14 +161,23 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
         }
         const pilotDefault = targetDefaults.find(s => s.id === l.id);
         const mixed =
-          pilotDefault?.requiredMixed && pilotDefault.requiredMixed > 0
+          isBell429StandbyRegion(l)
+            ? 2
+            : pilotDefault?.requiredMixed && pilotDefault.requiredMixed > 0
             ? pilotDefault.requiredMixed
-            : isBell429StandbyRegion(l)
-            ? 1
             : 2;
         return { ...l, requiredExperienced: 0, requiredNew: 0, requiredMixed: mixed };
       }
       // Uçuş Teknisyeni: if coming from Pilot (only requiredMixed set), restore technician split
+      if (isBell429StandbyRegion(l)) {
+        return {
+          ...l,
+          requiredExperienced: 0,
+          requiredNew: 0,
+          requiredMixed: 1,
+          rotationDays: l.rotationDays || 7,
+        };
+      }
       if ((l.requiredExperienced || 0) === 0 && (l.requiredNew || 0) === 0 && (l.requiredMixed || 0) > 0) {
         const deptDefaults = targetDefaults.find(s => s.id === l.id);
         if (deptDefaults) return { ...deptDefaults };
@@ -220,16 +234,15 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
     return normalizeLocationsForType(Array.from(map.values()), activeType, activeDept);
   });
 
-  // Sync Bell-429 standby regions when switching department
+  // Sync Bell-429 standby regions when switching department or personnel type
   useEffect(() => {
     if (activeDept === 'Bell-429' || activeDept === 'TÜMÜ') {
-      const normalizedStandby = normalizeLocationsForType(
-        BELL429_STANDBY_REGIONS.map(r => ({ ...r })),
-        activeType,
-        activeDept
-      );
+      const normalizedStandby = getBell429StandbyRegions(activeType);
       setRegionPool(prev => {
-        const next = [...prev];
+        const next = prev.map(item => {
+          const match = normalizedStandby.find(sb => sb.id === item.id);
+          return match ? { ...item, ...match } : item;
+        });
         normalizedStandby.forEach(sb => {
           if (!next.some(item => item.id === sb.id)) {
             next.push(sb);
@@ -241,7 +254,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
       setRegionPool(prev => prev.filter(l => !isBell429StandbyRegion(l)));
       setLocations(prev => prev.filter(l => !isBell429StandbyRegion(l)));
     }
-  }, [activeDept]);
+  }, [activeDept, activeType]);
 
   const handleSelectDepartment = (dept: DepartmentType) => {
     setDepartment(dept);
@@ -331,7 +344,11 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
         const updated: Personnel = { ...p, [field]: value };
 
         if (field === 'role' && roleDefinitions[value as string]) {
-          const def = roleDefinitions[value as string];
+          const personUnit = resolvePersonnelUnit(p);
+          const effectiveDept = personUnit === 'Bell-429' ? 'Bell-429' : activeDept;
+          const def =
+            getRoleDefinitions(activeType, effectiveDept)[value as string] ||
+            roleDefinitions[value as string];
           updated.workloadFactor = def.duty;
           updated.ankaraFactor = def.ankara;
           updated.experience = def.exp;
@@ -1638,7 +1655,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                       Bell-429 Özel Koşul: Ankara 1 &amp; Ankara 2 Bekleme Ekibi ({activeType})
                     </h3>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Ankara mesaide olan seçili Bell-429 personeli 7 günlük Ankara 1 / Ankara 2 Bekleme görevine atanır. Seçim boş bırakılırsa uygun tüm kadro dahil edilir.
+                      Dış görev ve FMI planı tamamlandıktan sonra Ankara&apos;da müsait olan personelden (öncelikle ikincil görevli / Ankara mesaisi fazla ve FMI&apos;den yeni dönenlerden) 7 günlük Ankara 1 / Ankara 2 Bekleme atanır (Pilot: günlük 2 kişi, Teknisyen: günlük 1 kişi).
                     </p>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
