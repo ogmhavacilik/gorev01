@@ -36,6 +36,41 @@ export interface WeeklyPlanAvailableEntry {
   text: string;
 }
 
+export interface WeeklyPlanLeaveEntry {
+  fullName: string;
+  secondaryRole: string | null;
+  rangeText: string;
+  daysCount: number;
+  text: string;
+}
+
+export interface WeeklyPlanDutySummaryEntry {
+  fullName: string;
+  locationName: string;
+  rangeText: string;
+  daysCount: number;
+  isStandby: boolean;
+  isSupportDuty: boolean;
+  isFixed: boolean;
+  text: string;
+}
+
+export interface WeeklyPlanSecondaryRoleAnkaraMember {
+  fullName: string;
+  isFullWeek: boolean;
+  rangeText: string;
+  hasStandby: boolean;
+  text: string;
+}
+
+export interface WeeklyPlanSecondaryRoleAnkaraGroup {
+  role: string;
+  totalInRole: number;
+  presentCount: number;
+  missingDaysCount: number;
+  members: WeeklyPlanSecondaryRoleAnkaraMember[];
+}
+
 export interface WeeklyPlanRowData {
   weekKey: string;
   title: string;
@@ -47,8 +82,14 @@ export interface WeeklyPlanRowData {
   isOpening: boolean;
   byLocation: Record<string, WeeklyPlanFieldEntry[]>;
   standbyEntries: WeeklyPlanStandbyEntry[];
+  onDutyEntries: WeeklyPlanDutySummaryEntry[];
+  onLeaveEntries: WeeklyPlanLeaveEntry[];
   fullWeekAvailable: WeeklyPlanAvailableEntry[];
   partialWeekAvailable: WeeklyPlanAvailableEntry[];
+  secondaryRoleAnkaraGroups: WeeklyPlanSecondaryRoleAnkaraGroup[];
+  onDutyCount: number;
+  onLeaveCount: number;
+  atOfficeCount: number;
 }
 
 const addDaysUtc = (dateStr: string, offset: number): string => {
@@ -156,6 +197,17 @@ export const buildWeeklyPlanRows = ({
   const locMap = new Map<string, Location>();
   locations.forEach(l => locMap.set(l.id, l));
 
+  // Discover all special secondary roles present in this personnel list (preserving stable order)
+  const secondaryRolesMap = new Map<string, WeeklyPlanPersonInput[]>();
+  orderedPersonnel.forEach(p => {
+    const roleTrim = p.role.trim();
+    if (!roleTrim || STANDARD_PLAIN_ROLES.has(roleTrim)) return;
+    const list = secondaryRolesMap.get(roleTrim) || [];
+    list.push(p);
+    secondaryRolesMap.set(roleTrim, list);
+  });
+  const secondaryRoleEntries = Array.from(secondaryRolesMap.entries());
+
   return weekSpans.map(wk => {
     const weekDates: string[] = [];
     let dc = wk.startDate;
@@ -232,26 +284,81 @@ export const buildWeeklyPlanRows = ({
       (a, b) => a.labelOrder - b.labelOrder || a.ovStart.localeCompare(b.ovStart)
     );
 
+    const onDutyEntries: WeeklyPlanDutySummaryEntry[] = [];
+    const onDutyPersonIds = new Set<string>();
+    const onLeaveEntries: WeeklyPlanLeaveEntry[] = [];
+    const onLeavePersonIds = new Set<string>();
+    const atOfficePersonIds = new Set<string>();
+
     const fullWeekAvailable: WeeklyPlanAvailableEntry[] = [];
     const partialWeekAvailable: WeeklyPlanAvailableEntry[] = [];
 
     orderedPersonnel.forEach(p => {
+      const secondaryRole =
+        !STANDARD_PLAIN_ROLES.has(p.role) && p.role.trim() !== '' ? p.role : null;
+      const nameWithRole = secondaryRole ? `${p.fullName} (${secondaryRole})` : p.fullName;
+
+      // On-duty summary for the week (field + standby)
+      p.assignments.forEach(a => {
+        if (a.type !== 'GOREV' || !a.locationId) return;
+        if (a.endDate < wk.startDate || a.startDate > wk.endDate) return;
+        const loc = locMap.get(a.locationId);
+        const locationName = loc?.name || a.locationId;
+        const isStandby = loc ? isBell429StandbyRegion(loc) : false;
+        const ovStart = a.startDate > wk.startDate ? a.startDate : wk.startDate;
+        const ovEnd = a.endDate < wk.endDate ? a.endDate : wk.endDate;
+        const daysCount = diffDaysInclusive(ovStart, ovEnd);
+        const isFullWeek = ovStart === wk.startDate && ovEnd === wk.endDate;
+        const rangeText =
+          ovStart === ovEnd
+            ? fmtShortDayMon(ovStart)
+            : `${fmtShortDayMon(ovStart)}–${fmtShortDayMon(ovEnd)}`;
+        const flags: string[] = [];
+        if (!isFullWeek) flags.push(rangeText);
+        if (a.isSupportDuty) flags.push('Destek');
+        if (a.isFixed) flags.push('Sabit');
+        const extra = flags.length > 0 ? ` (${flags.join(' · ')})` : '';
+        onDutyPersonIds.add(p.id);
+        onDutyEntries.push({
+          fullName: p.fullName,
+          locationName,
+          rangeText,
+          daysCount,
+          isStandby,
+          isSupportDuty: Boolean(a.isSupportDuty),
+          isFixed: Boolean(a.isFixed),
+          text: `${p.fullName} · ${locationName}${extra}`,
+        });
+      });
+
       const freeDays: string[] = [];
-      let hasFmiInWeek = false;
+      const fmiDaysInWeek: string[] = [];
       weekDates.forEach(dStr => {
         const occ = p.assignments.find(a => a.startDate <= dStr && a.endDate >= dStr);
         if (!occ) {
           freeDays.push(dStr);
         } else if (occ.type === 'FMI') {
-          hasFmiInWeek = true;
+          fmiDaysInWeek.push(dStr);
         }
       });
 
-      const secondaryRole =
-        !STANDARD_PLAIN_ROLES.has(p.role) && p.role.trim() !== '' ? p.role : null;
-      const nameWithRole = secondaryRole ? `${p.fullName} (${secondaryRole})` : p.fullName;
+      if (fmiDaysInWeek.length > 0) {
+        onLeavePersonIds.add(p.id);
+        const leaveRangeText = compressDateRanges(fmiDaysInWeek);
+        const isFullLeave = fmiDaysInWeek.length === weekDates.length;
+        onLeaveEntries.push({
+          fullName: p.fullName,
+          secondaryRole,
+          rangeText: leaveRangeText,
+          daysCount: fmiDaysInWeek.length,
+          text: isFullLeave
+            ? `${nameWithRole} (Tam Hafta · ${fmiDaysInWeek.length}G)`
+            : `${nameWithRole} [${leaveRangeText} · ${fmiDaysInWeek.length}G]`,
+        });
+      }
 
       if (freeDays.length === weekDates.length) {
+        atOfficePersonIds.add(p.id);
         fullWeekAvailable.push({
           fullName: p.fullName,
           secondaryRole,
@@ -260,18 +367,75 @@ export const buildWeeklyPlanRows = ({
           text: nameWithRole,
         });
       } else if (freeDays.length > 0) {
+        atOfficePersonIds.add(p.id);
         const rangeText = compressDateRanges(freeDays);
-        const reasonTag = hasFmiInWeek ? ' · FMI dışı' : '';
+        const reasonTag = fmiDaysInWeek.length > 0 ? ' · FMI dışı' : '';
         partialWeekAvailable.push({
           fullName: p.fullName,
           secondaryRole,
           isFullWeek: false,
           rangeText,
-          hasFmiInWeek,
+          hasFmiInWeek: fmiDaysInWeek.length > 0,
           text: `• ${nameWithRole} [${rangeText}${reasonTag}]`,
         });
       }
     });
+
+    onDutyEntries.sort(
+      (a, b) =>
+        Number(a.isStandby) - Number(b.isStandby) ||
+        a.locationName.localeCompare(b.locationName, 'tr') ||
+        a.fullName.localeCompare(b.fullName, 'tr')
+    );
+
+    const secondaryRoleAnkaraGroups: WeeklyPlanSecondaryRoleAnkaraGroup[] =
+      secondaryRoleEntries.map(([roleName, rolePeople]) => {
+        const members: WeeklyPlanSecondaryRoleAnkaraMember[] = [];
+        const coveredDays = new Set<string>();
+
+        rolePeople.forEach(p => {
+          const ankDays: string[] = [];
+          let hasStandby = false;
+          weekDates.forEach(dStr => {
+            const occ = p.assignments.find(a => a.startDate <= dStr && a.endDate >= dStr);
+            if (!occ) {
+              ankDays.push(dStr);
+              coveredDays.add(dStr);
+            } else if (occ.type === 'GOREV' && occ.locationId) {
+              const loc = locMap.get(occ.locationId);
+              if (loc && isBell429StandbyRegion(loc)) {
+                ankDays.push(dStr);
+                coveredDays.add(dStr);
+                hasStandby = true;
+              }
+            }
+          });
+
+          if (ankDays.length > 0) {
+            const isFullWeek = ankDays.length === weekDates.length;
+            const rangeText = compressDateRanges(ankDays);
+            const sbTag = hasStandby ? ' · Bekleme' : '';
+            members.push({
+              fullName: p.fullName,
+              isFullWeek,
+              rangeText,
+              hasStandby,
+              text: isFullWeek
+                ? `${p.fullName}${hasStandby ? ' (Bekleme)' : ''}`
+                : `${p.fullName} [${rangeText}${sbTag}]`,
+            });
+          }
+        });
+
+        const missingDaysCount = Math.max(0, weekDates.length - coveredDays.size);
+        return {
+          role: roleName,
+          totalInRole: rolePeople.length,
+          presentCount: members.length,
+          missingDaysCount,
+          members,
+        };
+      });
 
     return {
       weekKey: `${wk.startDate}_${wk.endDate}`,
@@ -284,8 +448,14 @@ export const buildWeeklyPlanRows = ({
       isOpening: wk.isOpening,
       byLocation,
       standbyEntries,
+      onDutyEntries,
+      onLeaveEntries,
       fullWeekAvailable,
       partialWeekAvailable,
+      secondaryRoleAnkaraGroups,
+      onDutyCount: onDutyPersonIds.size,
+      onLeaveCount: onLeavePersonIds.size,
+      atOfficeCount: atOfficePersonIds.size,
     };
   });
 };

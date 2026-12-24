@@ -48,7 +48,8 @@ const mapExternalRole = (
   rawText: string,
   personnelType: PersonnelType,
   idx: number,
-  total: number
+  total: number,
+  department?: DepartmentType
 ): string => {
   const lower = rawText.toLocaleLowerCase('tr');
 
@@ -79,6 +80,9 @@ const mapExternalRole = (
       lower.includes('tecrübe') ||
       lower.includes('tecrube')
     ) {
+      return 'Kaptan Pilot (T)';
+    }
+    if (department === 'Bell-429') {
       return 'Kaptan Pilot (T)';
     }
     if (lower.includes('(y)') || lower.includes('yeni') || lower.includes('ikinci')) {
@@ -320,7 +324,7 @@ const parseRawRowsToRecords = (
     department: item.department,
     personnelType,
     rawFleetRole: item.rawFleetRole,
-    mappedRole: mapExternalRole(item.titleSource, personnelType, idx, total),
+    mappedRole: mapExternalRole(item.titleSource, personnelType, idx, total, item.department),
   }));
 };
 

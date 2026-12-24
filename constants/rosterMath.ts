@@ -84,19 +84,34 @@ export const calculateTargetStats = (
     Math.min(antalyaSlots, studentPilots.length) * studentExpectedDutyDays;
 
   const nonStudentPersonnel = personnel.filter(p => p.role !== 'Öğrenci Pilot');
-  const totalFactorSum = nonStudentPersonnel.reduce(
-    (sum, p) => sum + (Number(p.workloadFactor) || 0),
+
+  const isManualTarget = (p: Personnel): boolean =>
+    typeof p.targetDutyDays === 'number' && !isNaN(p.targetDutyDays) && p.targetDutyDays >= 0;
+
+  const manualPersonnel = nonStudentPersonnel.filter(isManualTarget);
+  const autoPersonnel = nonStudentPersonnel.filter(p => !isManualTarget(p));
+
+  const previousTotal = conditions?.includePreviousDutyBalance
+    ? autoPersonnel.reduce((sum, p) => sum + (Number(p.previousDutyDays) || 0), 0)
+    : 0;
+
+  const manualTotalDays = manualPersonnel.reduce((sum, p) => {
+    const manual = Math.min(effectiveDutyDays, Math.max(0, Number(p.targetDutyDays) || 0));
+    const prev = conditions?.includePreviousDutyBalance ? Number(p.previousDutyDays) || 0 : 0;
+    return sum + Math.max(0, manual - prev);
+  }, 0);
+
+  const totalFactorSum = autoPersonnel.reduce(
+    (sum, p) => sum + Math.max(0, Number(p.workloadFactor) || 0),
     0
   );
 
-  const previousTotal = conditions?.includePreviousDutyBalance
-    ? nonStudentPersonnel.reduce((sum, p) => sum + (Number(p.previousDutyDays) || 0), 0)
-    : 0;
-
-  const combinedManDays = Math.max(0, totalManDaysNeeded - coveredAntalyaManDays) + previousTotal;
+  const remainingManDays = Math.max(
+    0,
+    totalManDaysNeeded - coveredAntalyaManDays - manualTotalDays
+  );
+  const combinedManDays = remainingManDays + previousTotal;
   const baseDutyDays = totalFactorSum > 0 ? combinedManDays / totalFactorSum : 0;
-
-  const minThreeDuties = Math.min(effectiveDutyDays, 3 * rotationDays);
 
   const targetsByPersonId: Record<string, number> = {};
   personnel.forEach(p => {
@@ -104,14 +119,22 @@ export const calculateTargetStats = (
       targetsByPersonId[p.id] = studentExpectedDutyDays;
       return;
     }
-    const idealTotal = Math.max(
-      dailyTotalSlots > 0 ? minThreeDuties : 0,
-      baseDutyDays * (Number(p.workloadFactor) || 0)
-    );
     const prev = conditions?.includePreviousDutyBalance
       ? Number(p.previousDutyDays) || 0
       : 0;
-    targetsByPersonId[p.id] = Math.max(0, Math.round(idealTotal - prev));
+    if (isManualTarget(p)) {
+      targetsByPersonId[p.id] = Math.max(
+        0,
+        Math.min(effectiveDutyDays, Math.round(Number(p.targetDutyDays) || 0))
+      );
+      return;
+    }
+    const factor = Math.max(0, Number(p.workloadFactor) || 0);
+    const idealTotal = dailyTotalSlots > 0 ? baseDutyDays * factor : 0;
+    targetsByPersonId[p.id] = Math.max(
+      0,
+      Math.min(effectiveDutyDays, Math.round(idealTotal - prev))
+    );
   });
 
   return {

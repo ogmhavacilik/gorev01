@@ -19,11 +19,15 @@ import {
   Link2,
   ChevronDown,
   ChevronUp,
+  Pin,
+  ShieldCheck,
 } from 'lucide-react';
 import {
+  AnkaraPairRule,
   Bell429PilotConditionMode,
   DepartmentType,
   ExperienceLevel,
+  FixedAssignmentRule,
   GenerationProgress,
   Location,
   Personnel,
@@ -46,6 +50,7 @@ import {
   getRegionsForDepartment,
   getRoleDefinitions,
   isBell429StandbyRegion,
+  normalizeBell429Pilot,
   parsePersonnelFile,
 } from '../constants/planningConfig';
 import StudentPilotInfoModal from './StudentPilotInfoModal';
@@ -114,6 +119,17 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
   const [customRegionName, setCustomRegionName] = useState<string>('');
   const [showYoklamaInfo, setShowYoklamaInfo] = useState<boolean>(false);
   const [studentPilotModalPerson, setStudentPilotModalPerson] = useState<string | null>(null);
+  const [fixedPersonId, setFixedPersonId] = useState<string>('');
+  const [fixedLocationId, setFixedLocationId] = useState<string>('');
+  const [fixedStartDate, setFixedStartDate] = useState<string>(conditions.startDate || '2026-05-01');
+  const [fixedEndDate, setFixedEndDate] = useState<string>(conditions.startDate || '2026-05-01');
+  const [fixedIncludeFmi, setFixedIncludeFmi] = useState<boolean>(true);
+  const [fixedNote, setFixedNote] = useState<string>('');
+  const [fixedRuleError, setFixedRuleError] = useState<string | null>(null);
+  const [pairPersonAId, setPairPersonAId] = useState<string>('');
+  const [pairPersonBId, setPairPersonBId] = useState<string>('');
+  const [pairLabel, setPairLabel] = useState<string>('');
+  const [pairRuleError, setPairRuleError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeDept = department || 'AT-802';
@@ -246,7 +262,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
     setUploadError(null);
 
     try {
-      const parsed = await parsePersonnelFile(file, activeType);
+      const parsed = await parsePersonnelFile(file, activeType, activeDept);
       if (parsed.length === 0) {
         setUploadError('Dosyada geçerli personel satırı bulunamadı. Lütfen "Sıra No" ve "Personel Adı" sütunlarını kontrol edin.');
         return;
@@ -276,16 +292,21 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
 
     setPersonnel(prev => [
       ...prev,
-      {
-        id: `p-man-${Date.now()}`,
-        orderNo: nextOrder,
-        name: trimmed,
-        role: defaultRole,
-        experience: def.exp,
-        workloadFactor: def.duty,
-        ankaraFactor: def.ankara,
-        previousDutyDays: 0,
-      },
+      normalizeBell429Pilot(
+        {
+          id: `p-man-${Date.now()}`,
+          orderNo: nextOrder,
+          name: trimmed,
+          role: defaultRole,
+          experience: def.exp,
+          workloadFactor: def.duty,
+          ankaraFactor: def.ankara,
+          previousDutyDays: 0,
+          fleetUnit: activeDept !== 'TÜMÜ' ? activeDept : undefined,
+        },
+        activeType,
+        activeDept
+      ),
     ]);
     setNewPersonName('');
   };
@@ -294,7 +315,11 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
     setPersonnel(prev => prev.filter(p => p.id !== id));
   };
 
-  const handleUpdatePerson = (id: string, field: keyof Personnel, value: string | number) => {
+  const handleUpdatePerson = (
+    id: string,
+    field: keyof Personnel,
+    value: string | number | undefined
+  ) => {
     const targetPerson = personnel.find(p => p.id === id);
     if (field === 'role' && value === 'Öğrenci Pilot' && activeType === 'Pilot' && targetPerson) {
       setStudentPilotModalPerson(targetPerson.name);
@@ -310,22 +335,115 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
           updated.workloadFactor = def.duty;
           updated.ankaraFactor = def.ankara;
           updated.experience = def.exp;
+          return normalizeBell429Pilot(updated, activeType, activeDept);
         } else if (field === 'workloadFactor') {
           const num = Number(value);
           if (!isNaN(num)) {
-            updated.workloadFactor = num;
-            updated.ankaraFactor = Number(Math.max(0.1, 2.0 - num).toFixed(1));
+            const safeNum = Math.max(0, Math.min(2, num));
+            updated.workloadFactor = safeNum;
+            updated.ankaraFactor = Number(Math.max(0, Math.min(2, 2.0 - safeNum)).toFixed(1));
           }
         } else if (field === 'ankaraFactor') {
           const num = Number(value);
           if (!isNaN(num)) {
-            updated.ankaraFactor = num;
+            updated.ankaraFactor = Math.max(0, Math.min(2, num));
+          }
+        } else if (field === 'targetDutyDays') {
+          if (value === undefined || value === '') {
+            delete updated.targetDutyDays;
+          } else {
+            const num = parseInt(String(value), 10);
+            if (!isNaN(num) && num >= 0) {
+              updated.targetDutyDays = num;
+            }
           }
         }
 
         return updated;
       })
     );
+  };
+
+  const handleAddFixedAssignment = () => {
+    setFixedRuleError(null);
+    if (!fixedPersonId || !fixedLocationId || !fixedStartDate || !fixedEndDate) {
+      setFixedRuleError('Personel, görev yeri ve tarih aralığı seçin.');
+      return;
+    }
+    if (fixedEndDate < fixedStartDate) {
+      setFixedRuleError('Bitiş tarihi başlangıç tarihinden önce olamaz.');
+      return;
+    }
+    const existingOverlap = (conditions.fixedAssignments || []).some(
+      r =>
+        r.personnelId === fixedPersonId &&
+        r.startDate <= fixedEndDate &&
+        r.endDate >= fixedStartDate
+    );
+    if (existingOverlap) {
+      setFixedRuleError('Bu personel için seçilen tarih aralığında zaten sabit atama var.');
+      return;
+    }
+    const nextRule: FixedAssignmentRule = {
+      id: `fix-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      personnelId: fixedPersonId,
+      locationId: fixedLocationId,
+      startDate: fixedStartDate,
+      endDate: fixedEndDate,
+      includeFmiAfter: fixedIncludeFmi,
+      note: fixedNote.trim() || undefined,
+    };
+    setConditions(prev => ({
+      ...prev,
+      fixedAssignments: [...(prev.fixedAssignments || []), nextRule],
+    }));
+    setFixedNote('');
+  };
+
+  const handleRemoveFixedAssignment = (id: string) => {
+    setConditions(prev => ({
+      ...prev,
+      fixedAssignments: (prev.fixedAssignments || []).filter(r => r.id !== id),
+    }));
+  };
+
+  const handleAddAnkaraPair = () => {
+    setPairRuleError(null);
+    if (!pairPersonAId || !pairPersonBId) {
+      setPairRuleError('İki personel seçin.');
+      return;
+    }
+    if (pairPersonAId === pairPersonBId) {
+      setPairRuleError('Farklı iki personel seçin.');
+      return;
+    }
+    const duplicate = (conditions.ankaraPairRules || []).some(
+      r =>
+        (r.personAId === pairPersonAId && r.personBId === pairPersonBId) ||
+        (r.personAId === pairPersonBId && r.personBId === pairPersonAId)
+    );
+    if (duplicate) {
+      setPairRuleError('Bu personel çifti zaten eklenmiş.');
+      return;
+    }
+    const nextPair: AnkaraPairRule = {
+      id: `pair-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      personAId: pairPersonAId,
+      personBId: pairPersonBId,
+      label: pairLabel.trim() || undefined,
+    };
+    setConditions(prev => ({
+      ...prev,
+      ankaraPairRules: [...(prev.ankaraPairRules || []), nextPair],
+    }));
+    setPairLabel('');
+  };
+
+  const handleRemoveAnkaraPair = (id: string) => {
+    setConditions(prev => ({
+      ...prev,
+      ankaraPairRules: (prev.ankaraPairRules || []).filter(r => r.id !== id),
+    }));
   };
 
   // Region count & toggle logic
@@ -386,7 +504,9 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
   };
 
   const handleSetAllPersonnelNF = () => {
-    setPersonnel(prev => prev.map(p => ({ ...p, experience: 'N/F' })));
+    setPersonnel(prev =>
+      prev.map(p => normalizeBell429Pilot({ ...p, experience: 'N/F' }, activeType, activeDept))
+    );
   };
 
   const handleAddCustomRegion = () => {
@@ -1604,6 +1724,244 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
               </div>
             )}
 
+            {/* Sabit Görev Atamaları (Tarih ve Yer Belirleme) */}
+            <div className="p-4 bg-white border border-sky-200 rounded-xl space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                    <Pin className="w-3.5 h-3.5 text-sky-600" />
+                    Sabit Görev Atamaları (Tarih ve Yer Belirleme)
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Seçtiğiniz personeli belirttiğiniz tarih ve bölgede sabitler; otomatik dağıtım bu günleri değiştirmez ve aynı kontenjana ekstra kişi atamaz.
+                  </p>
+                </div>
+                <span className="text-[11px] font-mono tabular-nums font-semibold text-sky-700 bg-sky-50 px-2 py-0.5 rounded border border-sky-200">
+                  {(conditions.fixedAssignments || []).length} kayıt
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+                <select
+                  value={fixedPersonId}
+                  onChange={e => setFixedPersonId(e.target.value)}
+                  className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs bg-white outline-none focus:border-sky-500"
+                >
+                  <option value="">Personel seç...</option>
+                  {[...personnel]
+                    .sort((a, b) => a.orderNo - b.orderNo)
+                    .map(p => (
+                      <option key={p.id} value={p.id}>
+                        #{p.orderNo} {p.name}
+                      </option>
+                    ))}
+                </select>
+                <select
+                  value={fixedLocationId}
+                  onChange={e => setFixedLocationId(e.target.value)}
+                  className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs bg-white outline-none focus:border-sky-500"
+                >
+                  <option value="">Görev yeri seç...</option>
+                  {locations.map(l => (
+                    <option key={l.id} value={l.id}>
+                      {l.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="date"
+                  value={fixedStartDate}
+                  min={conditions.startDate}
+                  max={conditions.endDate}
+                  onChange={e => {
+                    setFixedStartDate(e.target.value);
+                    if (fixedEndDate < e.target.value) setFixedEndDate(e.target.value);
+                  }}
+                  className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-mono outline-none focus:border-sky-500"
+                />
+                <input
+                  type="date"
+                  value={fixedEndDate}
+                  min={fixedStartDate || conditions.startDate}
+                  max={conditions.endDate}
+                  onChange={e => setFixedEndDate(e.target.value)}
+                  className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-mono outline-none focus:border-sky-500"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddFixedAssignment}
+                  className="px-3 py-1.5 bg-sky-600 hover:bg-sky-700 text-white rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Sabitle
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <label className="flex items-center gap-2 text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={fixedIncludeFmi}
+                    onChange={e => setFixedIncludeFmi(e.target.checked)}
+                    className="w-3.5 h-3.5 text-sky-600 rounded border-slate-300"
+                  />
+                  <span>Görev bitiminde FMI dinlenme ekle</span>
+                </label>
+                <input
+                  type="text"
+                  placeholder="İsteğe bağlı not..."
+                  value={fixedNote}
+                  onChange={e => setFixedNote(e.target.value)}
+                  className="px-2.5 py-1 border border-slate-200 rounded-lg text-xs bg-slate-50 focus:bg-white outline-none focus:border-sky-500 w-full sm:w-56"
+                />
+              </div>
+
+              {fixedRuleError && (
+                <p className="text-xs text-red-600 flex items-center gap-1">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" /> {fixedRuleError}
+                </p>
+              )}
+
+              {(conditions.fixedAssignments || []).length > 0 && (
+                <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
+                  {(conditions.fixedAssignments || []).map(rule => {
+                    const person = personnel.find(p => p.id === rule.personnelId);
+                    const loc = locations.find(l => l.id === rule.locationId);
+                    return (
+                      <div
+                        key={rule.id}
+                        className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 bg-sky-50/40 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-slate-900">
+                            {person?.name || 'Bilinmeyen Personel'}
+                          </span>
+                          <span className="px-2 py-0.5 bg-white border border-sky-200 rounded text-sky-800 font-medium">
+                            {loc?.name || rule.locationId}
+                          </span>
+                          <span className="font-mono tabular-nums text-slate-600">
+                            {rule.startDate} → {rule.endDate}
+                          </span>
+                          <span className="text-[11px] text-slate-500">
+                            {rule.includeFmiAfter !== false ? 'FMI dahil' : 'FMI yok'}
+                          </span>
+                          {rule.note && (
+                            <span className="text-[11px] italic text-slate-500">({rule.note})</span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveFixedAssignment(rule.id)}
+                          className="p-1 text-slate-400 hover:text-red-600 transition-colors"
+                          title="Sabit atamayı sil"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* İki Kişiden Biri Ankara'da Olsun (Çift Takibi) */}
+            <div className="p-4 bg-white border border-emerald-200 rounded-xl space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                    İki Kişiden Biri Ankara&apos;da Olsun (Çift Takibi)
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Eklediğiniz her ikili için her gün en az bir kişinin Ankara mesaide kalması zorunlu tutulur ve çizelge altında günlük takip edilir.
+                  </p>
+                </div>
+                <span className="text-[11px] font-mono tabular-nums font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
+                  {(conditions.ankaraPairRules || []).length} çift
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                <select
+                  value={pairPersonAId}
+                  onChange={e => setPairPersonAId(e.target.value)}
+                  className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs bg-white outline-none focus:border-emerald-500"
+                >
+                  <option value="">1. Personel...</option>
+                  {[...personnel]
+                    .sort((a, b) => a.orderNo - b.orderNo)
+                    .map(p => (
+                      <option key={p.id} value={p.id}>
+                        #{p.orderNo} {p.name}
+                      </option>
+                    ))}
+                </select>
+                <select
+                  value={pairPersonBId}
+                  onChange={e => setPairPersonBId(e.target.value)}
+                  className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs bg-white outline-none focus:border-emerald-500"
+                >
+                  <option value="">2. Personel...</option>
+                  {[...personnel]
+                    .sort((a, b) => a.orderNo - b.orderNo)
+                    .map(p => (
+                      <option key={p.id} value={p.id}>
+                        #{p.orderNo} {p.name}
+                      </option>
+                    ))}
+                </select>
+                <input
+                  type="text"
+                  placeholder="Grup etiketi (opsiyonel)"
+                  value={pairLabel}
+                  onChange={e => setPairLabel(e.target.value)}
+                  className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs bg-white outline-none focus:border-emerald-500"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddAnkaraPair}
+                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Çift Ekle
+                </button>
+              </div>
+
+              {pairRuleError && (
+                <p className="text-xs text-red-600 flex items-center gap-1">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" /> {pairRuleError}
+                </p>
+              )}
+
+              {(conditions.ankaraPairRules || []).length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {(conditions.ankaraPairRules || []).map(rule => {
+                    const pA = personnel.find(p => p.id === rule.personAId);
+                    const pB = personnel.find(p => p.id === rule.personBId);
+                    return (
+                      <div
+                        key={rule.id}
+                        className="inline-flex items-center gap-2 px-3 py-1.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900"
+                      >
+                        <span className="font-semibold">
+                          {pA?.name || '?'} / {pB?.name || '?'}
+                        </span>
+                        {rule.label && (
+                          <span className="text-[11px] text-emerald-700">({rule.label})</span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveAnkaraPair(rule.id)}
+                          className="text-emerald-600 hover:text-red-600 transition-colors"
+                          title="Çifti kaldır"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             {/* Personnel Coefficients Table */}
             <div className="border border-slate-200 rounded-xl overflow-hidden">
               {!isPilot && (
@@ -1694,7 +2052,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                           <td className="py-2 px-3 text-center">
                             <input
                               type="number"
-                              min={0.1}
+                              min={0}
                               max={2.0}
                               step={0.1}
                               value={p.workloadFactor}
@@ -1702,7 +2060,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                                 handleUpdatePerson(
                                   p.id,
                                   'workloadFactor',
-                                  parseFloat(e.target.value)
+                                  e.target.value === '' ? 0 : parseFloat(e.target.value)
                                 )
                               }
                               className="w-16 text-center px-2 py-1 border border-slate-300 rounded-md font-mono tabular-nums text-xs bg-white focus:border-indigo-500 outline-none"
@@ -1711,12 +2069,16 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                           <td className="py-2 px-3 text-center">
                             <input
                               type="number"
-                              min={0.1}
+                              min={0}
                               max={2.0}
                               step={0.1}
                               value={p.ankaraFactor}
                               onChange={e =>
-                                handleUpdatePerson(p.id, 'ankaraFactor', parseFloat(e.target.value))
+                                handleUpdatePerson(
+                                  p.id,
+                                  'ankaraFactor',
+                                  e.target.value === '' ? 0 : parseFloat(e.target.value)
+                                )
                               }
                               className="w-16 text-center px-2 py-1 border border-slate-300 rounded-md font-mono tabular-nums text-xs bg-white focus:border-indigo-500 outline-none"
                             />
@@ -1738,8 +2100,44 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                               />
                             </td>
                           )}
-                          <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-indigo-700">
-                            ~{targetStats.targetsByPersonId[p.id] ?? 0} gün
+                          <td className="py-2 px-3 text-right">
+                            <div className="flex items-center justify-end gap-1">
+                              <input
+                                type="number"
+                                min={0}
+                                step={1}
+                                value={
+                                  typeof p.targetDutyDays === 'number' ? p.targetDutyDays : ''
+                                }
+                                placeholder={`~${targetStats.targetsByPersonId[p.id] ?? 0}`}
+                                title="Boş bırakılırsa katsayıya göre otomatik hesaplanır. Manuel gün yazarak hedefi kilitleyebilirsiniz."
+                                onChange={e =>
+                                  handleUpdatePerson(
+                                    p.id,
+                                    'targetDutyDays',
+                                    e.target.value === '' ? undefined : e.target.value
+                                  )
+                                }
+                                className={`w-16 text-right px-2 py-1 border rounded-md font-mono tabular-nums text-xs font-semibold outline-none ${
+                                  typeof p.targetDutyDays === 'number'
+                                    ? 'bg-indigo-50 border-indigo-400 text-indigo-800'
+                                    : 'bg-white border-slate-200 text-indigo-700 placeholder:text-indigo-600/70'
+                                }`}
+                              />
+                              <span className="text-[11px] text-slate-500">gün</span>
+                              {typeof p.targetDutyDays === 'number' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleUpdatePerson(p.id, 'targetDutyDays', undefined)
+                                  }
+                                  className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-600"
+                                  title="Otomatik katsayı hesabına dön"
+                                >
+                                  Oto
+                                </button>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       ))}

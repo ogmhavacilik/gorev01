@@ -5,7 +5,7 @@ import {
   YoklamaSourceRecord,
   YoklamaSyncResponse,
 } from '../types';
-import { getRoleDefinitions } from '../constants/planningConfig';
+import { getRoleDefinitions, normalizeBell429Pilot } from '../constants/planningConfig';
 
 export const fetchYoklamaSync = async (options?: {
   pilotUrl?: string;
@@ -95,28 +95,36 @@ export const reconcilePersonnelWithYoklama = (
       matchedCount += 1;
       const keepExistingRole = Boolean(defs[existing.role]);
       const finalRole = keepExistingRole ? existing.role : rec.mappedRole;
-      return {
-        ...existing,
-        orderNo: resolvedOrderNo,
-        name: rec.name,
-        role: finalRole,
-        experience: personnelType === 'Pilot' ? 'N/F' : existing.experience,
-        fleetUnit: resolvedUnit,
-      };
+      return normalizeBell429Pilot(
+        {
+          ...existing,
+          orderNo: resolvedOrderNo,
+          name: rec.name,
+          role: finalRole,
+          experience: personnelType === 'Pilot' ? 'N/F' : existing.experience,
+          fleetUnit: resolvedUnit,
+        },
+        personnelType,
+        resolvedUnit || department
+      );
     }
 
     addedCount += 1;
-    return {
-      id: `p-live-${department === 'TÜMÜ' ? rec.department : department}-${Date.now()}-${idx}`,
-      orderNo: resolvedOrderNo,
-      name: rec.name,
-      role: rec.mappedRole,
-      experience: personnelType === 'Pilot' ? 'N/F' : roleDef.exp,
-      workloadFactor: roleDef.duty,
-      ankaraFactor: roleDef.ankara,
-      previousDutyDays: 0,
-      fleetUnit: resolvedUnit,
-    };
+    return normalizeBell429Pilot(
+      {
+        id: `p-live-${department === 'TÜMÜ' ? rec.department : department}-${Date.now()}-${idx}`,
+        orderNo: resolvedOrderNo,
+        name: rec.name,
+        role: rec.mappedRole,
+        experience: personnelType === 'Pilot' ? 'N/F' : roleDef.exp,
+        workloadFactor: roleDef.duty,
+        ankaraFactor: roleDef.ankara,
+        previousDutyDays: 0,
+        fleetUnit: resolvedUnit,
+      },
+      personnelType,
+      resolvedUnit || department
+    );
   });
 
   const removedCount = existingPersonnel.filter(

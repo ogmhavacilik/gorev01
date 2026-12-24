@@ -495,6 +495,8 @@ export const downloadStatisticsReportHtml = ({
               dutyStartDayOfWeek,
             });
             if (sliceWeeklyRows.length === 0) return '';
+            const sliceSecondaryRoles =
+              sliceWeeklyRows[0].secondaryRoleAnkaraGroups.map(g => g.role);
 
             const sliceWeeklyRowsHtml = sliceWeeklyRows
               .map((wk, wIdx) => {
@@ -521,7 +523,21 @@ export const downloadStatisticsReportHtml = ({
                     }</td>`
                   : '';
 
-                const availParts: string[] = [];
+                const leaveCell = `<td style="vertical-align:top;background:#faf5ff;line-height:1.45">${
+                  wk.onLeaveEntries.length === 0
+                    ? '<div class="center muted">—</div>'
+                    : `<div style="font-size:10px;font-weight:700;color:#6b21a8;margin-bottom:3px">${wk.onLeaveCount} kişi izinde</div>` +
+                      wk.onLeaveEntries
+                        .map(
+                          lv =>
+                            `<div><strong>${escapeHtml(lv.fullName)}</strong>${lv.secondaryRole ? ` <span style="color:#7e22ce;font-size:10px">(${escapeHtml(lv.secondaryRole)})</span>` : ''} <span style="color:#6b21a8;font-size:10px">[${escapeHtml(lv.rangeText)} · ${lv.daysCount}G]</span></div>`
+                        )
+                        .join('')
+                }</td>`;
+
+                const availParts: string[] = [
+                  `<div style="font-size:10px;font-weight:700;color:#047857;margin-bottom:3px">${wk.atOfficeCount} kişi mesaide</div>`,
+                ];
                 if (wk.fullWeekAvailable.length > 0) {
                   availParts.push(
                     wk.fullWeekAvailable
@@ -548,25 +564,83 @@ export const downloadStatisticsReportHtml = ({
                   );
                 }
                 const availCell = `<td style="vertical-align:top;background:#ecfdf5;line-height:1.45">${
-                  availParts.length > 0 ? availParts.join('') : '<span class="muted">Müsait personel yok</span>'
+                  wk.fullWeekAvailable.length > 0 || wk.partialWeekAvailable.length > 0
+                    ? availParts.join('')
+                    : '<span class="muted">Müsait personel yok</span>'
                 }</td>`;
+
+                const roleCells = sliceSecondaryRoles
+                  .map(roleName => {
+                    const grp = wk.secondaryRoleAnkaraGroups.find(g => g.role === roleName);
+                    if (!grp || grp.members.length === 0) {
+                      return `<td class="center" style="vertical-align:top;background:#fef2f2;color:#b91c1c;font-weight:700;font-size:11px">Ankara'da Yok!</td>`;
+                    }
+                    const bg = grp.missingDaysCount > 0 ? '#fffbeb' : '#f0fdfa';
+                    const hdrColor = grp.missingDaysCount > 0 ? '#92400e' : '#0f766e';
+                    return `<td style="vertical-align:top;background:${bg};line-height:1.45">
+                      <div style="font-size:10px;font-weight:700;color:${hdrColor};margin-bottom:3px">${grp.presentCount}/${grp.totalInRole} kişi${grp.missingDaysCount > 0 ? ` · <span style="color:#dc2626">${grp.missingDaysCount}G eksik</span>` : ''}</div>
+                      ${grp.members
+                        .map(
+                          m =>
+                            `<div><strong>${escapeHtml(m.fullName)}</strong>${!m.isFullWeek ? ` <span style="color:#475569;font-size:10px">[${escapeHtml(m.rangeText)}]</span>` : ''}${m.hasStandby ? ` <span style="color:#b45309;font-size:10px">(AB)</span>` : ''}</div>`
+                        )
+                        .join('')}
+                    </td>`;
+                  })
+                  .join('');
 
                 return `<tr class="${wk.isOpening || wIdx % 2 === 1 ? 'zebra' : ''}">
                   <td class="center sticky-col1" style="background:${wk.isOpening ? '#e2e8f0' : '#f1f5f9'};font-weight:700;min-width:175px">
                     <div>${escapeHtml(wk.title)}</div>
                     <div class="mono" style="font-size:11px;font-weight:500;color:#334155">${escapeHtml(wk.dotRangeText)}</div>
                     <div style="font-size:10px;font-weight:400;color:#64748b">${escapeHtml(wk.weekdaySpanText)}</div>
+                    <div class="mono" style="font-size:10px;margin-top:3px"><span style="color:#3730a3">G:${wk.onDutyCount}</span> · <span style="color:#6b21a8">İ:${wk.onLeaveCount}</span> · <span style="color:#047857">M:${wk.atOfficeCount}</span></div>
                   </td>
                   ${regionCells}
                   ${standbyCell}
+                  ${leaveCell}
                   ${availCell}
+                  ${roleCells}
                 </tr>`;
               })
               .join('');
 
             const weeklyCardTitle = isAllUnits
               ? `Sayfa 5 · ${escapeHtml(slice.unitLabel)} · Yangın Sezonu Haftalık Planlar (Perşembe Başlangıçlı · ${slice.rows.length} Personel)`
-              : 'Sayfa 5 · Yangın Sezonu Haftalık Planlar (Perşembe Başlangıçlı Haftalık Kadro & İkame Planı)';
+              : 'Sayfa 5 · Yangın Sezonu Haftalık Planlar (Görevdekiler · İzindekiler · Mesaidekiler)';
+
+            const roleTotalsFooter = sliceSecondaryRoles
+              .map(roleName => {
+                const missingTotal = sliceWeeklyRows.reduce((sum, wk) => {
+                  const g = wk.secondaryRoleAnkaraGroups.find(item => item.role === roleName);
+                  return sum + (g ? g.missingDaysCount : wk.daysCount);
+                }, 0);
+                return `<td class="center" style="background:${missingTotal === 0 ? '#f0fdfa' : '#fef2f2'};color:${missingTotal === 0 ? '#115e59' : '#b91c1c'};font-weight:700">${missingTotal === 0 ? 'Tamamı Uygun' : `${missingTotal}G Eksik`}</td>`;
+              })
+              .join('');
+
+            const weeklyFooterHtml = `<tfoot>
+          <tr>
+            <td class="center sticky-col1" style="background:#e2e8f0;font-weight:700">Σ ${sliceWeeklyRows.length} Hafta</td>
+            ${slice.sliceFieldLocations
+              .map(l => {
+                const covered = sliceWeeklyRows.filter(wk => (wk.byLocation[l.id] || []).length > 0).length;
+                return `<td class="center" style="background:#f1f5f9;font-weight:700;color:#334155">${covered}/${sliceWeeklyRows.length} hafta dolu</td>`;
+              })
+              .join('')}
+            ${
+              slice.sliceHasStandby
+                ? `<td class="center" style="background:#fffbeb;font-weight:700;color:#92400e">${sliceWeeklyRows.filter(wk => wk.standbyEntries.length > 0).length}/${sliceWeeklyRows.length} hafta dolu</td>`
+                : ''
+            }
+            <td class="center" style="background:#faf5ff;font-weight:700;color:#6b21a8">${sliceWeeklyRows.filter(wk => wk.onLeaveEntries.length > 0).length} haftada FMI</td>
+            <td class="center" style="background:#ecfdf5;font-weight:700;color:#065f46">Ort. ${(
+              sliceWeeklyRows.reduce((s, wk) => s + wk.atOfficeCount, 0) /
+              Math.max(1, sliceWeeklyRows.length)
+            ).toFixed(1)} kişi/hafta</td>
+            ${roleTotalsFooter}
+          </tr>
+        </tfoot>`;
 
             return `
   <div class="card">
@@ -578,10 +652,13 @@ export const downloadStatisticsReportHtml = ({
             <th class="sticky-col1">Yangın Sezonu Haftaları</th>
             ${slice.sliceFieldLocations.map((l, i) => `<th class="gloc-${i % 6}">${escapeHtml(l.name)}</th>`).join('')}
             ${slice.sliceHasStandby ? `<th class="grp-amber">Ankara Bekleme (AB1 / AB2)</th>` : ''}
+            <th style="background:#f3e8ff;color:#581c87">İzindekiler (FMI)</th>
             <th class="grp-emerald">Ankara'da Mesaide Müsait Olanlar</th>
+            ${sliceSecondaryRoles.map(r => `<th style="background:#ccfbf1;color:#115e59">${escapeHtml(r)}<br/><span style="font-size:10px;font-weight:600">(Ankara'da Olanlar)</span></th>`).join('')}
           </tr>
         </thead>
         <tbody>${sliceWeeklyRowsHtml}</tbody>
+        ${weeklyFooterHtml}
       </table>
     </div>
   </div>`;

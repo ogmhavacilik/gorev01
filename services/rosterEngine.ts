@@ -10,6 +10,7 @@ import {
   STANDARD_PLAIN_ROLES,
   TECH_MAINTENANCE_ROLES,
   isBell429StandbyRegion,
+  normalizeBell429Pilot,
 } from '../constants/planningConfig';
 import { calculateTargetStats } from '../constants/rosterMath';
 
@@ -156,11 +157,12 @@ const yieldToUI = (ms = 35): Promise<void> =>
 export const generateClosedLoopRoster = async (
   department: DepartmentType,
   personnelType: PersonnelType,
-  personnel: Personnel[],
+  rawPersonnel: Personnel[],
   locations: Location[],
   conditions: PlanningConditions,
   onProgress?: (progress: RosterGenerationProgress) => void
 ): Promise<RosterAssignment[]> => {
+  const personnel = rawPersonnel.map(p => normalizeBell429Pilot(p, personnelType, department));
   if (personnel.length === 0) {
     throw new Error('Planlama oluşturmak için en az 1 personel bulunmalıdır.');
   }
@@ -252,6 +254,26 @@ export const generateClosedLoopRoster = async (
   const validStandbyIdSet = new Set(
     rawStandbyIds.filter(id => personById.has(id))
   );
+
+  // Valid custom Ankara pair rules ("İki kişiden biri Ankara'da olsun")
+  const validAnkaraPairRules = (conditions.ankaraPairRules || []).filter(
+    r =>
+      r.personAId &&
+      r.personBId &&
+      r.personAId !== r.personBId &&
+      personById.has(r.personAId) &&
+      personById.has(r.personBId)
+  );
+  const ankaraPartnersByPersonId = new Map<string, string[]>();
+  for (const rule of validAnkaraPairRules) {
+    const listA = ankaraPartnersByPersonId.get(rule.personAId) || [];
+    if (!listA.includes(rule.personBId)) listA.push(rule.personBId);
+    ankaraPartnersByPersonId.set(rule.personAId, listA);
+
+    const listB = ankaraPartnersByPersonId.get(rule.personBId) || [];
+    if (!listB.includes(rule.personAId)) listB.push(rule.personAId);
+    ankaraPartnersByPersonId.set(rule.personBId, listB);
+  }
 
   // Koşul 2 Regional Base Personnel (Bell-429)
   const kosul2PilotsByLocId = new Map<string, Personnel[]>();
@@ -361,8 +383,176 @@ export const generateClosedLoopRoster = async (
     }
   };
 
+  // 1B. Apply Manual Fixed Assignments (user-locked date & location) before generating remaining shift blocks
+  const locById = new Map<string, Location>();
+  locations.forEach(l => locById.set(l.id, l));
+  const fixedCoverageByLocByDay = new Map<string, Map<string, number>>();
+  const addFixedCoverage = (locId: string, start: string, end: string) => {
+    let dayMap = fixedCoverageByLocByDay.get(locId);
+    if (!dayMap) {
+      dayMap = new Map<string, number>();
+      fixedCoverageByLocByDay.set(locId, dayMap);
+    }
+    for (const d of dateRange(start, end)) {
+      dayMap.set(d, (dayMap.get(d) || 0) + 1);
+    }
+  };
+  const getFixedCoverage = (locId: string, day: string): number =>
+    fixedCoverageByLocByDay.get(locId)?.get(day) || 0;
+
+  const manualFixedRules = [...(conditions.fixedAssignments || [])]
+    .filter(r => r && r.personnelId && r.locationId && r.startDate && r.endDate)
+    .sort((a, b) => a.startDate.localeCompare(b.startDate));
+
+  for (const rule of manualFixedRules) {
+    const person = personById.get(rule.personnelId);
+    const loc = locById.get(rule.locationId);
+    if (!person || !loc) continue;
+    const clampedStart = maxDateStr(rule.startDate, seasonStart);
+    const clampedEnd = minDateStr(rule.endDate, seasonEnd);
+    if (clampedEnd < clampedStart) continue;
+
+    const pMap = occupancy.get(person.id);
+    if (!pMap) continue;
+    const isStandby = isBell429StandbyRegion(loc);
+    const kind: OccupancyKind = isStandby ? 'STANDBY_ANKARA' : 'GOREV';
+
+    // Only fill days not already occupied by another fixed rule for the same person
+    let segStart: string | null = null;
+    let segEnd = '';
+    const flushFixedSeg = () => {
+      if (!segStart) return;
+      markRange(person.id, segStart, segEnd, kind);
+      const labelNote = rule.note?.trim()
+        ? `${loc.name} · ${rule.note.trim()} (Sabit Atama)`
+        : `${loc.name} (Sabit Atama)`;
+      assignments.push({
+        id: crypto.randomUUID(),
+        personnelId: person.id,
+        locationId: loc.id,
+        startDate: segStart,
+        endDate: segEnd,
+        type: 'GOREV',
+        note: labelNote,
+        isFixed: true,
+      });
+      const days = diffDaysInclusive(segStart, segEnd);
+      if (isStandby) {
+        assignedStandbyDays.set(person.id, (assignedStandbyDays.get(person.id) || 0) + days);
+        lastStandbyEndByPerson.set(person.id, segEnd);
+      } else {
+        assignedFieldDays.set(person.id, (assignedFieldDays.get(person.id) || 0) + days);
+        assignedFieldPeriods.set(person.id, (assignedFieldPeriods.get(person.id) || 0) + 1);
+        lastDutyEndByPerson.set(person.id, segEnd);
+      }
+      const visits = locationVisits.get(person.id);
+      if (visits) visits.set(loc.id, (visits.get(loc.id) || 0) + 1);
+      addFixedCoverage(loc.id, segStart, segEnd);
+
+      if (!isStandby && rule.includeFmiAfter !== false) {
+        placeFmiAfterDuty(person.id, segEnd, fmiDays);
+        markAnkaraReserveAfterDuty(person.id, segEnd, fmiDays, false);
+      }
+      segStart = null;
+    };
+
+    for (const day of dateRange(clampedStart, clampedEnd)) {
+      if (!pMap.has(day)) {
+        if (!segStart) segStart = day;
+        segEnd = day;
+      } else {
+        flushFixedSeg();
+      }
+    }
+    flushFixedSeg();
+  }
+
   // 2. Build Persistent Slot Lines & Chronological Shift Blocks
   const blockQueue: PendingShiftBlock[] = [];
+
+  const pushLocWavesWithCoverage = (
+    loc: Location,
+    locIdx: number,
+    category: SlotCategory,
+    startCursor: string,
+    initialDuration: number,
+    locRotDays: number,
+    startWaveNumber: number,
+    allowedPool: AllowedPool,
+    seatIndex: number,
+    extraCoverageFn?: (day: string) => number
+  ) => {
+    const isStandby = isBell429StandbyRegion(loc);
+    const hasCoverage =
+      fixedCoverageByLocByDay.has(loc.id) || Boolean(extraCoverageFn);
+    if (!hasCoverage) {
+      pushLocWavesToQueue(
+        loc,
+        locIdx,
+        category,
+        startCursor,
+        initialDuration,
+        locRotDays,
+        startWaveNumber,
+        allowedPool
+      );
+      return;
+    }
+
+    const days = dateRange(startCursor, seasonEnd);
+    let gapStart: string | null = null;
+    let gapEnd = '';
+    const flushUncovered = () => {
+      if (!gapStart) return;
+      if (gapStart === startCursor && gapEnd === seasonEnd) {
+        pushLocWavesToQueue(
+          loc,
+          locIdx,
+          category,
+          startCursor,
+          initialDuration,
+          locRotDays,
+          startWaveNumber,
+          allowedPool
+        );
+      } else {
+        let cursor = gapStart;
+        let wave = startWaveNumber;
+        while (cursor <= gapEnd) {
+          const len =
+            wave === startWaveNumber && cursor === startCursor
+              ? initialDuration
+              : locRotDays;
+          const segEnd = minDateStr(addDays(cursor, len - 1), gapEnd);
+          blockQueue.push({
+            locationId: loc.id,
+            locationName: loc.name,
+            locationOrder: locIdx,
+            category,
+            blockStart: cursor,
+            blockEnd: segEnd,
+            isFirstWave: wave === 0 && cursor === firstDutyStart,
+            isAnkaraStandby: isStandby,
+            allowedPool,
+          });
+          cursor = addDays(segEnd, 1);
+          wave += 1;
+        }
+      }
+      gapStart = null;
+    };
+
+    for (const d of days) {
+      const covered = getFixedCoverage(loc.id, d) + (extraCoverageFn ? extraCoverageFn(d) : 0);
+      if (covered > seatIndex) {
+        flushUncovered();
+      } else {
+        if (!gapStart) gapStart = d;
+        gapEnd = d;
+      }
+    }
+    flushUncovered();
+  };
 
   const pushLocWavesToQueue = (
     loc: Location,
@@ -621,7 +811,7 @@ export const generateClosedLoopRoster = async (
 
         // 2'den fazla günlük ihtiyaç tanımlanmışsa kalan hatlar Ankara pilotlarından tamamlanır
         for (let extraSeat = 2; extraSeat < count; extraSeat++) {
-          pushLocWavesToQueue(
+          pushLocWavesWithCoverage(
             loc,
             locIdx,
             'MIXED',
@@ -629,7 +819,8 @@ export const generateClosedLoopRoster = async (
             locRotDays,
             locRotDays,
             0,
-            'ANKARA_ONLY'
+            'ANKARA_ONLY',
+            extraSeat
           );
         }
       } else if (isBell429Kosul2 && localPilots.length === 1 && count >= 1) {
@@ -639,10 +830,20 @@ export const generateClosedLoopRoster = async (
 
         const afterOpening = addDays(openingEnd, 1);
         if (afterOpening <= seasonEnd) {
-          pushLocWavesToQueue(loc, locIdx, 'MIXED', afterOpening, locRotDays, locRotDays, 1, 'ANKARA_ONLY');
+          pushLocWavesWithCoverage(
+            loc,
+            locIdx,
+            'MIXED',
+            afterOpening,
+            locRotDays,
+            locRotDays,
+            1,
+            'ANKARA_ONLY',
+            0
+          );
         }
         for (let extraSeat = 1; extraSeat < count; extraSeat++) {
-          pushLocWavesToQueue(
+          pushLocWavesWithCoverage(
             loc,
             locIdx,
             'MIXED',
@@ -650,12 +851,12 @@ export const generateClosedLoopRoster = async (
             locRotDays,
             locRotDays,
             0,
-            'ANKARA_ONLY'
+            'ANKARA_ONLY',
+            extraSeat
           );
         }
       } else if (studentPilots.length > 0 && antalyaLoc && loc.id === antalyaLoc.id) {
         const poolMode: AllowedPool = isBell429Kosul2 ? 'ANKARA_ONLY' : 'ALL';
-        const allSeasonDays = dateRange(firstDutyStart, seasonEnd);
         for (let i = 0; i < count; i++) {
           const initialDuration =
             !isStandby && conditions.staggeredStart
@@ -663,43 +864,18 @@ export const generateClosedLoopRoster = async (
                 ? locRotDays
                 : Math.min(locRotDays, halfRotationDays)
               : locRotDays;
-          let gapStart: string | null = null;
-          let gapEnd = '';
-          const flushUncovered = () => {
-            if (!gapStart) return;
-            if (gapStart === firstDutyStart && gapEnd === seasonEnd) {
-              pushLocWavesToQueue(loc, locIdx, 'MIXED', firstDutyStart, initialDuration, locRotDays, 0, poolMode);
-            } else {
-              let cursor = gapStart;
-              let wave = 0;
-              while (cursor <= gapEnd) {
-                const segEnd = minDateStr(addDays(cursor, locRotDays - 1), gapEnd);
-                blockQueue.push({
-                  locationId: loc.id,
-                  locationName: loc.name,
-                  locationOrder: locIdx,
-                  category: 'MIXED',
-                  blockStart: cursor,
-                  blockEnd: segEnd,
-                  isFirstWave: wave === 0 && cursor === firstDutyStart,
-                  isAnkaraStandby: isStandby,
-                  allowedPool: poolMode,
-                });
-                cursor = addDays(segEnd, 1);
-                wave += 1;
-              }
-            }
-            gapStart = null;
-          };
-          for (const d of allSeasonDays) {
-            if ((studentAntalyaCoverageByDay.get(d) || 0) > i) {
-              flushUncovered();
-            } else {
-              if (!gapStart) gapStart = d;
-              gapEnd = d;
-            }
-          }
-          flushUncovered();
+          pushLocWavesWithCoverage(
+            loc,
+            locIdx,
+            'MIXED',
+            firstDutyStart,
+            initialDuration,
+            locRotDays,
+            0,
+            poolMode,
+            i,
+            d => studentAntalyaCoverageByDay.get(d) || 0
+          );
           if (!isStandby) globalIdx += 1;
         }
       } else {
@@ -711,7 +887,17 @@ export const generateClosedLoopRoster = async (
                 ? locRotDays
                 : Math.min(locRotDays, halfRotationDays)
               : locRotDays;
-          pushLocWavesToQueue(loc, locIdx, 'MIXED', firstDutyStart, initialDuration, locRotDays, 0, poolMode);
+          pushLocWavesWithCoverage(
+            loc,
+            locIdx,
+            'MIXED',
+            firstDutyStart,
+            initialDuration,
+            locRotDays,
+            0,
+            poolMode,
+            i
+          );
           if (!isStandby) globalIdx += 1;
         }
       }
@@ -785,13 +971,15 @@ export const generateClosedLoopRoster = async (
         const remExpCat: SlotCategory =
           department === 'TÜMÜ' && remNew === 0 ? 'MIXED' : 'EXP';
 
+        let techSeatIdx = 1;
         for (let i = 0; i < remExp; i++) {
           const initialDuration = conditions.staggeredStart
             ? expIdx % 2 === 0
               ? locRotDays
               : Math.min(locRotDays, halfRotationDays)
             : locRotDays;
-          pushLocWavesToQueue(loc, locIdx, remExpCat, firstDutyStart, initialDuration, locRotDays, 0, 'ANKARA_ONLY');
+          pushLocWavesWithCoverage(loc, locIdx, remExpCat, firstDutyStart, initialDuration, locRotDays, 0, 'ANKARA_ONLY', techSeatIdx);
+          techSeatIdx += 1;
           expIdx += 1;
         }
         for (let i = 0; i < remNew; i++) {
@@ -800,7 +988,8 @@ export const generateClosedLoopRoster = async (
               ? Math.min(locRotDays, halfRotationDays)
               : locRotDays
             : locRotDays;
-          pushLocWavesToQueue(loc, locIdx, 'NEW', firstDutyStart, initialDuration, locRotDays, 0, 'ANKARA_ONLY');
+          pushLocWavesWithCoverage(loc, locIdx, 'NEW', firstDutyStart, initialDuration, locRotDays, 0, 'ANKARA_ONLY', techSeatIdx);
+          techSeatIdx += 1;
           newIdx += 1;
         }
         for (let i = 0; i < remMixed; i++) {
@@ -809,13 +998,15 @@ export const generateClosedLoopRoster = async (
               ? locRotDays
               : Math.min(locRotDays, halfRotationDays)
             : locRotDays;
-          pushLocWavesToQueue(loc, locIdx, 'MIXED', firstDutyStart, initialDuration, locRotDays, 0, 'ANKARA_ONLY');
+          pushLocWavesWithCoverage(loc, locIdx, 'MIXED', firstDutyStart, initialDuration, locRotDays, 0, 'ANKARA_ONLY', techSeatIdx);
+          techSeatIdx += 1;
           mixedIdx += 1;
         }
       } else {
         const poolMode: AllowedPool = isBell429Kosul2 ? 'ANKARA_ONLY' : 'ALL';
         const expSlotCat: SlotCategory =
           department === 'TÜMÜ' && newCount === 0 ? 'MIXED' : 'EXP';
+        let techSeatIdx = 0;
         for (let i = 0; i < expCount; i++) {
           const initialDuration =
             !isStandby && conditions.staggeredStart
@@ -823,7 +1014,8 @@ export const generateClosedLoopRoster = async (
                 ? locRotDays
                 : Math.min(locRotDays, halfRotationDays)
               : locRotDays;
-          pushLocWavesToQueue(loc, locIdx, expSlotCat, firstDutyStart, initialDuration, locRotDays, 0, poolMode);
+          pushLocWavesWithCoverage(loc, locIdx, expSlotCat, firstDutyStart, initialDuration, locRotDays, 0, poolMode, techSeatIdx);
+          techSeatIdx += 1;
           if (!isStandby) expIdx += 1;
         }
 
@@ -834,7 +1026,8 @@ export const generateClosedLoopRoster = async (
                 ? Math.min(locRotDays, halfRotationDays)
                 : locRotDays
               : locRotDays;
-          pushLocWavesToQueue(loc, locIdx, 'NEW', firstDutyStart, initialDuration, locRotDays, 0, poolMode);
+          pushLocWavesWithCoverage(loc, locIdx, 'NEW', firstDutyStart, initialDuration, locRotDays, 0, poolMode, techSeatIdx);
+          techSeatIdx += 1;
           if (!isStandby) newIdx += 1;
         }
 
@@ -845,7 +1038,8 @@ export const generateClosedLoopRoster = async (
                 ? locRotDays
                 : Math.min(locRotDays, halfRotationDays)
               : locRotDays;
-          pushLocWavesToQueue(loc, locIdx, 'MIXED', firstDutyStart, initialDuration, locRotDays, 0, poolMode);
+          pushLocWavesWithCoverage(loc, locIdx, 'MIXED', firstDutyStart, initialDuration, locRotDays, 0, poolMode, techSeatIdx);
+          techSeatIdx += 1;
           if (!isStandby) mixedIdx += 1;
         }
       }
@@ -957,6 +1151,15 @@ export const generateClosedLoopRoster = async (
       }
     }
 
+    const customPartners = ankaraPartnersByPersonId.get(personId);
+    if (customPartners && customPartners.length > 0) {
+      for (const partnerId of customPartners) {
+        for (const day of days) {
+          if (!isPhysicallyInAnkaraMesai(partnerId, day)) return false;
+        }
+      }
+    }
+
     return true;
   };
 
@@ -1012,12 +1215,28 @@ export const generateClosedLoopRoster = async (
     }
 
     const prev = conditions.includePreviousDutyBalance ? Number(p.previousDutyDays) || 0 : 0;
-    const minRequiredDutyDays = 3 * rotationDays;
-    const idealTotal = Math.max(minRequiredDutyDays, stats.baseDutyDays * (Number(p.workloadFactor) || 0.1));
+    const hasManualTarget =
+      typeof p.targetDutyDays === 'number' &&
+      !isNaN(p.targetDutyDays) &&
+      p.targetDutyDays >= 0;
+    const safeFactor = Math.max(0, Number(p.workloadFactor) ?? 1.0);
+    const idealTotal = hasManualTarget
+      ? Math.max(0, p.targetDutyDays!)
+      : stats.baseDutyDays * safeFactor;
     const currentAssigned = assignedFieldDays.get(p.id) || 0;
-    const completionRatio = (currentAssigned + prev) / idealTotal;
+    const orderScore = (p.orderNo || 999) * 0.00001;
 
-    const factorBonus = -(Number(p.workloadFactor) || 1.0) * 0.01;
+    // 0 katsayı veya 0 hedef gün tanımlanan personel yalnızca zorunlu yedek olarak seçilir
+    if (idealTotal <= 0) {
+      return 10000 + currentAssigned * 100 + orderScore;
+    }
+
+    const completionRatio = (currentAssigned + prev) / idealTotal;
+    const blockLen = diffDaysInclusive(block.blockStart, block.blockEnd);
+    const projectedRatio = (currentAssigned + prev + blockLen) / idealTotal;
+    const overshootPenalty = projectedRatio > 1.15 ? (projectedRatio - 1.15) * 0.75 : 0;
+
+    const factorBonus = -safeFactor * 0.01;
 
     const lastEnd = lastDutyEndByPerson.get(p.id);
     const idleDays = lastEnd ? diffDaysInclusive(lastEnd, block.blockStart) : 500;
@@ -1029,9 +1248,7 @@ export const generateClosedLoopRoster = async (
     const visits = locationVisits.get(p.id)?.get(block.locationId) || 0;
     const locationVarietyScore = visits * 0.015;
 
-    const orderScore = (p.orderNo || 999) * 0.00001;
-
-    return completionRatio + factorBonus + restScore + locationVarietyScore + orderScore;
+    return completionRatio + overshootPenalty + factorBonus + restScore + locationVarietyScore + orderScore;
   };
 
   interface FilterTier {
@@ -1599,6 +1816,19 @@ export const generateClosedLoopRoster = async (
         }
       }
 
+      if (!isStandbyDuty) {
+        const customPartners = ankaraPartnersByPersonId.get(personId);
+        if (customPartners && customPartners.length > 0) {
+          const checkEnd =
+            incomingFmi > 0 ? minDateStr(addDays(dutyEnd, incomingFmi), seasonEnd) : dutyEnd;
+          for (const partnerId of customPartners) {
+            for (const day of dateRange(dutyStart, checkEnd)) {
+              if (!isPhysicallyInAnkaraMesai(partnerId, day)) return false;
+            }
+          }
+        }
+      }
+
       return true;
     };
 
@@ -1675,7 +1905,9 @@ export const generateClosedLoopRoster = async (
         isStandardOneToOnePerson(p) &&
         STANDARD_PLAIN_ROLES.has(p.role) &&
         !kosul2RegionalPilotIds.has(p.id) &&
-        !studentPilotIdSet.has(p.id)
+        !studentPilotIdSet.has(p.id) &&
+        !(typeof p.targetDutyDays === 'number' && !isNaN(p.targetDutyDays)) &&
+        !ankaraPartnersByPersonId.has(p.id)
     );
 
     if (allStandard.length >= 2) sharedPools.push(allStandard);
@@ -1727,6 +1959,7 @@ export const generateClosedLoopRoster = async (
                   a =>
                     a.personnelId === donor.person.id &&
                     a.type === 'GOREV' &&
+                    !a.isFixed &&
                     getAssignmentCategory(a) === dutyCategory
                 )
                 .sort(
@@ -1739,6 +1972,7 @@ export const generateClosedLoopRoster = async (
                   a =>
                     a.personnelId === recipient.person.id &&
                     a.type === 'GOREV' &&
+                    !a.isFixed &&
                     getAssignmentCategory(a) === dutyCategory
                 )
                 .sort(
@@ -1921,6 +2155,8 @@ export const generateClosedLoopRoster = async (
       !isStandby &&
       !isSupport &&
       !prev.isSupportDuty &&
+      !item.isFixed &&
+      !prev.isFixed &&
       prev.personnelId === item.personnelId &&
       prev.type === item.type &&
       prev.locationId === item.locationId &&

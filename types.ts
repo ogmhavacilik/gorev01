@@ -11,10 +11,28 @@ export interface Personnel {
   name: string; // Personel Adı
   role: string; // Görevi
   experience: ExperienceLevel;
-  workloadFactor: number; // Görev Katsayısı (0.1 - 2.0)
-  ankaraFactor: number; // Ankara Katsayısı (0.1 - 2.0)
+  workloadFactor: number; // Görev Katsayısı (0.0 - 2.0)
+  ankaraFactor: number; // Ankara Katsayısı (0.0 - 2.0)
   previousDutyDays?: number; // Geçmiş program / önceki dönem görev günü
+  targetDutyDays?: number; // Manuel belirlenen hedef görev günü (opsiyonel; boşsa katsayıdan hesaplanır)
   fleetUnit?: FleetDepartment; // Tüm Birimler görünümünde personelin bağlı olduğu hava aracı birimi
+}
+
+export interface FixedAssignmentRule {
+  id: string;
+  personnelId: string;
+  locationId: string;
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD
+  includeFmiAfter?: boolean; // Görev bitiminde FMI dinlenme eklensin mi (varsayılan true)
+  note?: string;
+}
+
+export interface AnkaraPairRule {
+  id: string;
+  personAId: string;
+  personBId: string;
+  label?: string;
 }
 
 export interface Location {
@@ -45,6 +63,8 @@ export interface PlanningConditions {
   bell429PilotConditionMode?: Bell429PilotConditionMode; // Bell-429 Pilot/Teknisyen Koşul 1 vs Koşul 2
   bell429StandbyPersonnelIds?: string[]; // Bell-429 Ankara 1 & 2 Bekleme için seçilen ekip ID'leri
   bell429TechSupport4DayFmi?: boolean; // Bell-429 İzmir/Antalya 5 gün destekleme sonrası 4 gün FMI ve Pazartesi mesaiye katılım
+  fixedAssignments?: FixedAssignmentRule[]; // Manuel sabitlenmiş görev tarihleri ve yerleri
+  ankaraPairRules?: AnkaraPairRule[]; // İki kişiden en az biri her gün Ankara'da olacak kuralları
 }
 
 export type AssignmentType = 'GOREV' | 'FMI' | 'ANKARA';
@@ -57,6 +77,7 @@ export interface RosterAssignment {
   personnelId: string;
   type?: AssignmentType;
   isSupportDuty?: boolean; // Bell-429 Dış Görev Destekleme (İzmir / Antalya 5 günlük destekleme)
+  isFixed?: boolean; // Kullanıcı tarafından sabitlenen görev ataması
   note?: string;
 }
 

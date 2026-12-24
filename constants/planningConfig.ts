@@ -279,6 +279,8 @@ export const DEFAULT_CONDITIONS: PlanningConditions = {
   bell429PilotConditionMode: 'KOSUL_1',
   bell429StandbyPersonnelIds: [],
   bell429TechSupport4DayFmi: true,
+  fixedAssignments: [],
+  ankaraPairRules: [],
 };
 
 export const SYSTEM_PERSONNEL_NAMES: Record<PersonnelType, Record<FleetDepartment, string[]>> = {
@@ -402,7 +404,7 @@ export const buildSamplePersonnel = (
       role = 'Daire Başkan Yardımcısı';
     }
     const def = defs[role] || Object.values(defs)[0];
-    return {
+    const person: Personnel = {
       id: `p-${department}-${personnelType === 'Pilot' ? 'pil' : 'tek'}-${idx + 1}`,
       orderNo: idx + 1,
       name,
@@ -413,6 +415,7 @@ export const buildSamplePersonnel = (
       previousDutyDays: 0,
       fleetUnit: department,
     };
+    return normalizeBell429Pilot(person, personnelType, department);
   });
 };
 
@@ -441,6 +444,27 @@ export const resolvePersonnelUnit = (person: {
     }
   }
   return 'Diğer';
+};
+
+export const normalizeBell429Pilot = (
+  person: Personnel,
+  personnelType: PersonnelType,
+  deptContext?: DepartmentType
+): Personnel => {
+  if (personnelType !== 'Pilot') return person;
+  const isBell429 = deptContext === 'Bell-429' || resolvePersonnelUnit(person) === 'Bell-429';
+  if (!isBell429) return person;
+  if (person.role === 'Daire Başkan Yardımcısı') return person;
+
+  const nextRole = person.role === 'Pilot (Y)' ? 'Kaptan Pilot (T)' : person.role;
+  if (nextRole === person.role && person.experience === 'Tecrübeli') {
+    return person;
+  }
+  return {
+    ...person,
+    role: nextRole,
+    experience: 'Tecrübeli',
+  };
 };
 
 export { calculateTargetStats, type TargetCalculationResult } from './rosterMath';
@@ -486,7 +510,8 @@ export const downloadPersonnelTemplate = (
 
 export const parsePersonnelFile = async (
   file: File,
-  personnelType: PersonnelType
+  personnelType: PersonnelType,
+  department?: DepartmentType
 ): Promise<Personnel[]> => {
   const ext = file.name.split('.').pop()?.toLowerCase();
   let rawRows: Array<Record<string, unknown>> = [];
@@ -562,7 +587,7 @@ export const parsePersonnelFile = async (
   return validEntries.map((entry, idx) => {
     const assignedRole = entry.role || getDefaultRoleForType(personnelType, idx, validEntries.length);
     const def = defs[assignedRole];
-    return {
+    const person: Personnel = {
       id: `p-imp-${Date.now()}-${idx}`,
       orderNo: entry.orderNo,
       name: entry.name,
@@ -572,6 +597,7 @@ export const parsePersonnelFile = async (
       ankaraFactor: def.ankara,
       previousDutyDays: entry.prevDays || 0,
     };
+    return normalizeBell429Pilot(person, personnelType, department);
   });
 };
 
@@ -593,7 +619,8 @@ export const mapExternalTitleToRole = (
   rawText: string,
   personnelType: PersonnelType,
   idx: number,
-  total: number
+  total: number,
+  department?: DepartmentType
 ): string => {
   const lower = rawText.toLocaleLowerCase('tr');
 
@@ -617,6 +644,9 @@ export const mapExternalTitleToRole = (
       return 'Öğrenci Pilot';
     }
     if (lower.includes('kaptan') || lower.includes('(t)') || lower.includes('tecrübe') || lower.includes('tecrube')) {
+      return 'Kaptan Pilot (T)';
+    }
+    if (department === 'Bell-429') {
       return 'Kaptan Pilot (T)';
     }
     if (lower.includes('(y)') || lower.includes('yeni') || lower.includes('ikinci')) {

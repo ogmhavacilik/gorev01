@@ -8,6 +8,7 @@ import {
   RosterAssignment,
 } from '../types';
 import {
+  WEEKDAY_OPTIONS,
   getRegionsForDepartment,
   getShortLocationCode,
   isBell429StandbyRegion,
@@ -2104,8 +2105,12 @@ export const buildStatisticsWorkbookBuffer = async ({
       dutyStartDayOfWeek,
     });
 
-    // Columns: 1) Yangın Sezonu Haftaları, 2..N) Görev Yerleri, (optional) Ankara Bekleme, Last) Ankara'da Mesaide Müsait Olanlar
-    const ws5ColCount = 1 + unitFieldLocs.length + (unitHasStandby ? 1 : 0) + 1;
+    const secondaryRoles =
+      weeklyRows.length > 0 ? weeklyRows[0].secondaryRoleAnkaraGroups.map(g => g.role) : [];
+
+    // Columns: 1) Yangın Sezonu Haftaları, 2..N) Görev Yerleri, (optional) Ankara Bekleme, İzindekiler (FMI), Ankara'da Mesaide Müsait Olanlar, Özel Sorumluluk (Ankara'da Olanlar)
+    const ws5ColCount =
+      1 + unitFieldLocs.length + (unitHasStandby ? 1 : 0) + 1 + 1 + secondaryRoles.length;
     const lastColLetter5 = colIndexToLetter(ws5ColCount - 1);
 
     ws5.mergeCells(`A1:${lastColLetter5}1`);
@@ -2118,7 +2123,9 @@ export const buildStatisticsWorkbookBuffer = async ({
 
     ws5.mergeCells(`A2:${lastColLetter5}2`);
     const ws5Sub = ws5.getCell('A2');
-    ws5Sub.value = `Sezon: ${seasonRangeLabel} (${totalSeasonDays} Gün)  |  Perşembe Başlangıçlı Haftalık Görev Dağılımı & İkame Planı (Parantez içindekiler ikincil sorumluluklardır)`;
+    const wkStartLabel =
+      WEEKDAY_OPTIONS.find(w => w.value === dutyStartDayOfWeek)?.label || 'Perşembe';
+    ws5Sub.value = `Sezon: ${seasonRangeLabel} (${totalSeasonDays} Gün)  |  ${wkStartLabel} Başlangıçlı Haftalık Görev Dağılımı · Görevdekiler · İzindekiler (FMI) · Mesaidekiler (Ankara)${secondaryRoles.length > 0 ? ' · Özel Sorumluluk (Ankara)' : ''}`;
     ws5Sub.font = { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF312E81' } };
     ws5Sub.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEEF2FF' } };
     ws5Sub.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
@@ -2127,16 +2134,17 @@ export const buildStatisticsWorkbookBuffer = async ({
     ws5.getRow(3).height = 8;
 
     const ws5HeaderRow = ws5.getRow(4);
-    ws5HeaderRow.height = 26;
+    ws5HeaderRow.height = 30;
 
     interface Ws5ColumnSpec {
       title: string;
       width: number;
       bg: string;
       fg: string;
-      kind: 'WEEK' | 'FIELD' | 'STANDBY' | 'AVAILABLE';
+      kind: 'WEEK' | 'FIELD' | 'STANDBY' | 'LEAVE' | 'AVAILABLE' | 'SEC_ROLE';
       location?: Location;
       locIdx?: number;
+      roleName?: string;
     }
 
     const ws5Cols: Ws5ColumnSpec[] = [
@@ -2171,12 +2179,27 @@ export const buildStatisticsWorkbookBuffer = async ({
           ]
         : []),
       {
+        title: 'İzindekiler (FMI)',
+        width: 34,
+        bg: 'FFF3E8FF',
+        fg: 'FF581C87',
+        kind: 'LEAVE',
+      },
+      {
         title: "Ankara'da Mesaide Müsait Olanlar",
         width: 42,
         bg: 'FFD1FAE5',
         fg: 'FF065F46',
         kind: 'AVAILABLE',
       },
+      ...secondaryRoles.map(roleName => ({
+        title: `${roleName}\n(Ankara'da Olanlar)`,
+        width: 30,
+        bg: 'FFCCFBF1',
+        fg: 'FF115E59',
+        kind: 'SEC_ROLE' as const,
+        roleName,
+      })),
     ];
 
     ws5Cols.forEach((col, cIdx) => {
@@ -2197,7 +2220,7 @@ export const buildStatisticsWorkbookBuffer = async ({
 
       const cellTexts: string[] = ws5Cols.map(col => {
         if (col.kind === 'WEEK') {
-          return `${wk.title}\n${wk.dotRangeText}\n(${wk.weekdaySpanText})`;
+          return `${wk.title}\n${wk.dotRangeText}\n(${wk.weekdaySpanText})\nG:${wk.onDutyCount} · İ:${wk.onLeaveCount} · M:${wk.atOfficeCount}`;
         }
         if (col.kind === 'FIELD' && col.location) {
           const entries = wk.byLocation[col.location.id] || [];
@@ -2208,14 +2231,29 @@ export const buildStatisticsWorkbookBuffer = async ({
             ? wk.standbyEntries.map(e => e.text).join('\n')
             : '—';
         }
-        const availLines: string[] = wk.fullWeekAvailable.map(e => e.text);
+        if (col.kind === 'LEAVE') {
+          if (wk.onLeaveEntries.length === 0) return '—';
+          return [`${wk.onLeaveCount} kişi izinde`, ...wk.onLeaveEntries.map(e => e.text)].join('\n');
+        }
+        if (col.kind === 'SEC_ROLE' && col.roleName) {
+          const grp = wk.secondaryRoleAnkaraGroups.find(g => g.role === col.roleName);
+          if (!grp || grp.members.length === 0) return "Ankara'da Yok!";
+          const header =
+            grp.missingDaysCount > 0
+              ? `${grp.presentCount}/${grp.totalInRole} kişi (${grp.missingDaysCount}G eksik)`
+              : `${grp.presentCount}/${grp.totalInRole} kişi`;
+          return [header, ...grp.members.map(m => m.text)].join('\n');
+        }
+        const availLines: string[] = [`${wk.atOfficeCount} kişi mesaide`, ...wk.fullWeekAvailable.map(e => e.text)];
         if (wk.partialWeekAvailable.length > 0) {
-          if (availLines.length > 0) {
+          if (wk.fullWeekAvailable.length > 0) {
             availLines.push('— Kısmi Gün Müsait —');
           }
           availLines.push(...wk.partialWeekAvailable.map(e => e.text));
         }
-        return availLines.length > 0 ? availLines.join('\n') : 'Müsait personel yok';
+        return wk.fullWeekAvailable.length > 0 || wk.partialWeekAvailable.length > 0
+          ? availLines.join('\n')
+          : 'Müsait personel yok';
       });
 
       const maxLineCount = cellTexts.reduce((max, txt) => {
@@ -2238,6 +2276,34 @@ export const buildStatisticsWorkbookBuffer = async ({
             fgColor: { argb: wk.isOpening ? 'FFE2E8F0' : 'FFF1F5F9' },
           };
           cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+        } else if (col.kind === 'LEAVE') {
+          cell.font = {
+            name: 'Calibri',
+            size: 9.5,
+            bold: false,
+            color: { argb: txt === '—' ? 'FF94A3B8' : 'FF581C87' },
+          };
+          cell.fill = {
+            type: 'pattern',
+            pattern: 'solid',
+            fgColor: { argb: txt === '—' ? zebra : 'FFFAF5FF' },
+          };
+          cell.alignment = { vertical: 'top', horizontal: txt === '—' ? 'center' : 'left', wrapText: true };
+        } else if (col.kind === 'SEC_ROLE') {
+          const isMissing = txt === "Ankara'da Yok!";
+          const hasGap = txt.includes('eksik');
+          cell.font = {
+            name: 'Calibri',
+            size: 9.5,
+            bold: isMissing,
+            color: { argb: isMissing ? 'FFB91C1C' : hasGap ? 'FF92400E' : 'FF115E59' },
+          };
+          cell.fill = {
+            type: 'pattern',
+            pattern: 'solid',
+            fgColor: { argb: isMissing ? 'FFFEF2F2' : hasGap ? 'FFFFFBEB' : 'FFF0FDFA' },
+          };
+          cell.alignment = { vertical: 'top', horizontal: isMissing ? 'center' : 'left', wrapText: true };
         } else if (col.kind === 'AVAILABLE') {
           cell.font = {
             name: 'Calibri',
@@ -2279,6 +2345,60 @@ export const buildStatisticsWorkbookBuffer = async ({
           cell.alignment = { vertical: 'top', horizontal: txt === '—' ? 'center' : 'left', wrapText: true };
         }
       });
+    });
+
+    // Summary footer row matching Dashboard Sayfa 5
+    const footRowNum = s5FirstDataRow + weeklyRows.length;
+    const footRow = ws5.getRow(footRowNum);
+    footRow.height = 24;
+    ws5Cols.forEach((col, cIdx) => {
+      const cell = footRow.getCell(cIdx + 1);
+      cell.border = headerBorder;
+      cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+      if (col.kind === 'WEEK') {
+        cell.value = `Σ ${weeklyRows.length} Hafta`;
+        cell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: 'FF0F172A' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
+      } else if (col.kind === 'FIELD' && col.location) {
+        const covered = weeklyRows.filter(wk => (wk.byLocation[col.location!.id] || []).length > 0).length;
+        cell.value = `${covered}/${weeklyRows.length} hafta dolu`;
+        cell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: 'FF334155' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+      } else if (col.kind === 'STANDBY') {
+        const covered = weeklyRows.filter(wk => wk.standbyEntries.length > 0).length;
+        cell.value = `${covered}/${weeklyRows.length} hafta dolu`;
+        cell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: 'FF92400E' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFBEB' } };
+      } else if (col.kind === 'LEAVE') {
+        const fmiWks = weeklyRows.filter(wk => wk.onLeaveEntries.length > 0).length;
+        cell.value = `${fmiWks} haftada FMI`;
+        cell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: 'FF6B21A8' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFAF5FF' } };
+      } else if (col.kind === 'AVAILABLE') {
+        const avg = (
+          weeklyRows.reduce((s, wk) => s + wk.atOfficeCount, 0) / Math.max(1, weeklyRows.length)
+        ).toFixed(1);
+        cell.value = `Ort. ${avg} kişi/hafta`;
+        cell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: 'FF065F46' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFECFDF5' } };
+      } else if (col.kind === 'SEC_ROLE' && col.roleName) {
+        const missingTotal = weeklyRows.reduce((sum, wk) => {
+          const g = wk.secondaryRoleAnkaraGroups.find(item => item.role === col.roleName);
+          return sum + (g ? g.missingDaysCount : wk.daysCount);
+        }, 0);
+        cell.value = missingTotal === 0 ? 'Tamamı Uygun' : `${missingTotal}G Eksik`;
+        cell.font = {
+          name: 'Calibri',
+          size: 9.5,
+          bold: true,
+          color: { argb: missingTotal === 0 ? 'FF115E59' : 'FFB91C1C' },
+        };
+        cell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: missingTotal === 0 ? 'FFF0FDFA' : 'FFFEF2F2' },
+        };
+      }
     });
   };
 

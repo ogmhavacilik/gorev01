@@ -34,6 +34,8 @@ import {
   Grid3X3,
 } from 'lucide-react';
 import {
+  STANDARD_PLAIN_ROLES,
+  TECH_MAINTENANCE_ROLES,
   WEEKDAY_OPTIONS,
   getRegionsForDepartment,
   getShortLocationCode,
@@ -1996,6 +1998,105 @@ const Dashboard: React.FC<DashboardProps> = ({
                         </td>
                       ))}
                     </tr>
+                    {(() => {
+                      const trackDefs: Array<{ id: string; label: string; memberRows: ExcelPersonStat[] }> = [];
+                      const unitById = new Map<string, ExcelPersonStat>();
+                      unitPersonnel.forEach(p => unitById.set(p.id, p));
+
+                      (conditions.ankaraPairRules || []).forEach(rule => {
+                        const pA = unitById.get(rule.personAId);
+                        const pB = unitById.get(rule.personBId);
+                        if (!pA || !pB || pA.id === pB.id) return;
+                        trackDefs.push({
+                          id: `pair-${rule.id}`,
+                          label: rule.label?.trim() || `${pA.fullName} / ${pB.fullName}`,
+                          memberRows: [pA, pB],
+                        });
+                      });
+
+                      if (conditions.requireSecondaryRoleAnkaraPresence !== false) {
+                        const secRows = unitPersonnel.filter(
+                          p => p.role.trim() !== '' && !STANDARD_PLAIN_ROLES.has(p.role)
+                        );
+                        if (secRows.length >= 2) {
+                          trackDefs.push({
+                            id: 'sec-group',
+                            label: 'İkincil Sorumluluk Grubu (En az 1 Ankara)',
+                            memberRows: secRows,
+                          });
+                        }
+                      }
+
+                      if (
+                        personnelType === 'Uçuş Teknisyeni' &&
+                        conditions.requireTechMaintenanceAnkaraRotation !== false
+                      ) {
+                        const maintRows = unitPersonnel.filter(p => TECH_MAINTENANCE_ROLES.has(p.role));
+                        if (maintRows.length >= 2) {
+                          trackDefs.push({
+                            id: 'maint-group',
+                            label: 'Bakım / Hat Bakım Grubu (En az 1 Ankara)',
+                            memberRows: maintRows,
+                          });
+                        }
+                      }
+
+                      return trackDefs.map(def => {
+                        let okDays = 0;
+                        const dayStates = allDates.map(dt => {
+                          const inAnkara: string[] = [];
+                          def.memberRows.forEach(m => {
+                            const occ = m.assignments.find(a => a.startDate <= dt && a.endDate >= dt);
+                            if (!occ) {
+                              inAnkara.push(m.fullName);
+                            } else if (occ.type === 'GOREV' && occ.locationId) {
+                              const loc = locations.find(l => l.id === occ.locationId);
+                              if (loc && isBell429StandbyRegion(loc)) inAnkara.push(m.fullName);
+                            }
+                          });
+                          const ok = inAnkara.length > 0;
+                          if (ok) okDays += 1;
+                          return { ok, inAnkara };
+                        });
+
+                        return (
+                          <tr key={`${keyPrefix}-trk-${def.id}`} className="text-[10px]">
+                            <td className="py-1.5 px-2 border border-slate-300 text-center sticky left-0 z-10 bg-emerald-50 font-bold text-emerald-800">
+                              AK
+                            </td>
+                            <td className="py-1.5 px-3 border border-slate-300 sticky left-[40px] z-10 bg-emerald-50 font-semibold text-slate-800 truncate max-w-[220px]">
+                              {def.label}
+                            </td>
+                            <td
+                              className={`py-1.5 px-2.5 border border-slate-300 font-mono font-bold whitespace-nowrap ${
+                                okDays === allDates.length
+                                  ? 'bg-emerald-50 text-emerald-800'
+                                  : 'bg-red-50 text-red-700'
+                              }`}
+                            >
+                              {okDays}/{allDates.length}G
+                            </td>
+                            {dayStates.map((st, idx) => (
+                              <td
+                                key={`${keyPrefix}-trk-${def.id}-${allDates[idx]}`}
+                                title={
+                                  st.ok
+                                    ? `${allDates[idx]} · Ankara'da: ${st.inAnkara.join(', ')}`
+                                    : `${allDates[idx]} · EKSİK! Kimse Ankara'da değil`
+                                }
+                                className={`py-1 px-0.5 border border-slate-300 text-center font-bold ${
+                                  st.ok
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-red-100 text-red-700'
+                                }`}
+                              >
+                                {st.ok ? '✓' : '✗'}
+                              </td>
+                            ))}
+                          </tr>
+                        );
+                      });
+                    })()}
                   </tfoot>
                 </table>
               </div>
@@ -2034,8 +2135,19 @@ const Dashboard: React.FC<DashboardProps> = ({
           'bg-rose-100 text-rose-900',
           'bg-teal-100 text-teal-900',
           'bg-violet-100 text-violet-900',
-          'bg-sky-100 text-sky-900',
+          'bg-blue-100 text-blue-900',
         ];
+        const wkStartLabel =
+          WEEKDAY_OPTIONS.find(w => w.value === (conditions.dutyStartDayOfWeek ?? 4))?.label ||
+          'Perşembe';
+        const fmtDot = (ds: string) => {
+          const [y, m, d] = ds.split('-');
+          return `${d}.${m}.${y}`;
+        };
+        const seasonRangeLabel =
+          allDates.length > 0
+            ? `${fmtDot(allDates[0])} – ${fmtDot(allDates[allDates.length - 1])}`
+            : '';
 
         const renderWeeklyPlanCard = (
           cardTitle: string,
@@ -2046,19 +2158,44 @@ const Dashboard: React.FC<DashboardProps> = ({
           headerClass = 'bg-indigo-950 text-white border-indigo-900'
         ) => {
           if (unitWeeklyRows.length === 0) return null;
+          const secondaryRoles = unitWeeklyRows[0].secondaryRoleAnkaraGroups.map(g => g.role);
+          const totalGapByRole = new Map<string, number>();
+          secondaryRoles.forEach(rName => {
+            const totalMissing = unitWeeklyRows.reduce((sum, wk) => {
+              const g = wk.secondaryRoleAnkaraGroups.find(item => item.role === rName);
+              return sum + (g ? g.missingDaysCount : wk.daysCount);
+            }, 0);
+            totalGapByRole.set(rName, totalMissing);
+          });
           return (
             <div key={keyPrefix} className="bg-white rounded-xl border border-slate-300 overflow-hidden shadow-sm">
-              <div className={`px-5 py-3.5 border-b flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${headerClass}`}>
+              {/* Row 1 Banner (matches Excel A1:lastCol) */}
+              <div className={`px-5 py-3 border-b flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${headerClass}`}>
                 <div className="flex items-center gap-2">
-                  <Calendar className="w-4 h-4 opacity-80" />
+                  <Calendar className="w-4 h-4 opacity-85 shrink-0" />
                   <h3 className="text-sm font-bold">{cardTitle}</h3>
                 </div>
-                <span className="text-[11px] opacity-85">
-                  Perşembe Başlangıçlı Haftalık Görev Dağılımı &amp; İkame Planı (Parantez içindekiler ikincil sorumluluklardır)
+                <button
+                  type="button"
+                  onClick={handleDownloadStatisticsExcel}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 bg-white/15 hover:bg-white/25 text-white border border-white/25 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  Excel&apos;e İndir
+                </button>
+              </div>
+              {/* Row 2 Subtitle Strip (matches Excel A2:lastCol) */}
+              <div className="px-5 py-2 bg-indigo-50 border-b border-indigo-200 flex flex-wrap items-center justify-between gap-2 text-[11px] italic text-indigo-950">
+                <span>
+                  Sezon: {seasonRangeLabel} ({allDates.length} Gün) &nbsp;|&nbsp; {wkStartLabel} Başlangıçlı Haftalık Görev Dağılımı · Görevdekiler · İzindekiler (FMI) · Mesaidekiler (Ankara)
+                  {secondaryRoles.length > 0 ? ' · Özel Sorumluluk (Ankara)' : ''}
+                </span>
+                <span className="not-italic font-mono font-semibold text-indigo-800">
+                  {unitWeeklyRows.length} Hafta
                 </span>
               </div>
 
-              <div className="overflow-x-auto max-h-[600px]">
+              <div className="overflow-x-auto max-h-[75vh]">
                 <table className="w-full text-xs border-collapse font-sans">
                   <thead className="sticky top-0 z-20">
                     <tr>
@@ -2080,9 +2217,21 @@ const Dashboard: React.FC<DashboardProps> = ({
                           Ankara Bekleme (AB1 / AB2)
                         </th>
                       )}
-                      <th className="py-2.5 px-3 border border-slate-300 bg-emerald-100 text-emerald-900 text-center font-bold min-w-[280px]">
+                      <th className="py-2.5 px-3 border border-slate-300 bg-purple-100 text-purple-950 text-center font-bold min-w-[210px]">
+                        İzindekiler (FMI)
+                      </th>
+                      <th className="py-2.5 px-3 border border-slate-300 bg-emerald-100 text-emerald-900 text-center font-bold min-w-[260px]">
                         Ankara&apos;da Mesaide Müsait Olanlar
                       </th>
+                      {secondaryRoles.map(roleName => (
+                        <th
+                          key={`${keyPrefix}-w5-role-h-${roleName}`}
+                          className="py-2.5 px-3 border border-slate-300 bg-teal-100 text-teal-950 text-center font-bold min-w-[190px]"
+                        >
+                          <div>{roleName}</div>
+                          <div className="text-[10px] font-semibold opacity-85">(Ankara&apos;da Olanlar)</div>
+                        </th>
+                      ))}
                     </tr>
                   </thead>
                   <tbody>
@@ -2100,7 +2249,14 @@ const Dashboard: React.FC<DashboardProps> = ({
                               {wk.dotRangeText}
                             </div>
                             <div className="text-[10px] text-slate-500 mt-0.5">
-                              {wk.weekdaySpanText}
+                              ({wk.weekdaySpanText})
+                            </div>
+                            <div className="text-[10px] font-mono font-semibold text-slate-600 mt-1 flex items-center justify-center gap-1.5">
+                              <span className="text-indigo-700">G:{wk.onDutyCount}</span>
+                              <span>·</span>
+                              <span className="text-purple-700">İ:{wk.onLeaveCount}</span>
+                              <span>·</span>
+                              <span className="text-emerald-700">M:{wk.atOfficeCount}</span>
                             </div>
                           </td>
 
@@ -2165,11 +2321,42 @@ const Dashboard: React.FC<DashboardProps> = ({
                             </td>
                           )}
 
+                          <td className="py-2 px-3 border border-slate-200 align-top bg-purple-50/40">
+                            {wk.onLeaveEntries.length === 0 ? (
+                              <div className="text-center text-slate-400 py-1">—</div>
+                            ) : (
+                              <div className="space-y-1">
+                                <div className="text-[10px] font-bold uppercase tracking-wide text-purple-700">
+                                  {wk.onLeaveCount} kişi izinde
+                                </div>
+                                {wk.onLeaveEntries.map((lv, lIdx) => (
+                                  <div
+                                    key={`${keyPrefix}-${wk.weekKey}-lv-${lIdx}`}
+                                    className="text-purple-950 font-medium leading-snug"
+                                  >
+                                    <span>{lv.fullName}</span>
+                                    {lv.secondaryRole && (
+                                      <span className="ml-1 text-[10px] text-purple-700">
+                                        ({lv.secondaryRole})
+                                      </span>
+                                    )}
+                                    <span className="ml-1 text-[10px] font-mono text-purple-700/90">
+                                      [{lv.rangeText} · {lv.daysCount}G]
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+
                           <td className="py-2 px-3 border border-slate-200 align-top bg-emerald-50/50">
                             {wk.fullWeekAvailable.length === 0 && wk.partialWeekAvailable.length === 0 ? (
                               <div className="text-slate-400 italic py-1">Müsait personel yok</div>
                             ) : (
                               <div className="space-y-1">
+                                <div className="text-[10px] font-bold uppercase tracking-wide text-emerald-700">
+                                  {wk.atOfficeCount} kişi mesaide
+                                </div>
                                 {wk.fullWeekAvailable.map((av, aIdx) => (
                                   <div
                                     key={`${keyPrefix}-${wk.weekKey}-av-${aIdx}`}
@@ -2187,7 +2374,7 @@ const Dashboard: React.FC<DashboardProps> = ({
                                   <div className={wk.fullWeekAvailable.length > 0 ? 'pt-1.5 mt-1.5 border-t border-emerald-200/80 space-y-1' : 'space-y-1'}>
                                     {wk.fullWeekAvailable.length > 0 && (
                                       <div className="text-[10px] font-semibold uppercase tracking-wide text-emerald-700/80">
-                                        Kısmi Gün Müsait
+                                        — Kısmi Gün Müsait —
                                       </div>
                                     )}
                                     {wk.partialWeekAvailable.map((av, pIdx) => (
@@ -2213,10 +2400,115 @@ const Dashboard: React.FC<DashboardProps> = ({
                               </div>
                             )}
                           </td>
+
+                          {secondaryRoles.map(roleName => {
+                            const grp = wk.secondaryRoleAnkaraGroups.find(g => g.role === roleName);
+                            const hasGap = !grp || grp.missingDaysCount > 0;
+                            return (
+                              <td
+                                key={`${keyPrefix}-${wk.weekKey}-role-${roleName}`}
+                                className={`py-2 px-3 border border-slate-200 align-top ${
+                                  !grp || grp.members.length === 0
+                                    ? 'bg-red-50/70'
+                                    : hasGap
+                                    ? 'bg-amber-50/60'
+                                    : 'bg-teal-50/40'
+                                }`}
+                              >
+                                {!grp || grp.members.length === 0 ? (
+                                  <div className="text-center text-red-700 font-semibold text-[11px] py-1">
+                                    Ankara&apos;da Yok!
+                                  </div>
+                                ) : (
+                                  <div className="space-y-1">
+                                    <div className="flex items-center justify-between text-[10px] font-bold">
+                                      <span className={hasGap ? 'text-amber-800' : 'text-teal-700'}>
+                                        {grp.presentCount}/{grp.totalInRole} kişi
+                                      </span>
+                                      {hasGap && (
+                                        <span className="text-red-600 font-mono">
+                                          {grp.missingDaysCount}G eksik
+                                        </span>
+                                      )}
+                                    </div>
+                                    {grp.members.map((m, mIdx) => (
+                                      <div
+                                        key={`${keyPrefix}-${wk.weekKey}-role-${roleName}-${mIdx}`}
+                                        className="text-teal-950 font-medium leading-snug"
+                                      >
+                                        <span>{m.fullName}</span>
+                                        {!m.isFullWeek && (
+                                          <span className="ml-1 text-[10px] font-mono text-slate-600">
+                                            [{m.rangeText}]
+                                          </span>
+                                        )}
+                                        {m.hasStandby && (
+                                          <span className="ml-1 text-[10px] font-semibold text-amber-700">
+                                            (AB)
+                                          </span>
+                                        )}
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </td>
+                            );
+                          })}
                         </tr>
                       );
                     })}
                   </tbody>
+                  <tfoot>
+                    <tr className="bg-slate-100 font-bold text-slate-800 border-t-2 border-slate-300 text-[11px]">
+                      <td className="py-2 px-3 border border-slate-300 text-center sticky left-0 z-10 bg-slate-200">
+                        Σ {unitWeeklyRows.length} Hafta
+                      </td>
+                      {unitFieldLocs.map(loc => {
+                        const coveredWks = unitWeeklyRows.filter(
+                          wk => (wk.byLocation[loc.id] || []).length > 0
+                        ).length;
+                        return (
+                          <td
+                            key={`${keyPrefix}-foot-${loc.id}`}
+                            className="py-2 px-3 border border-slate-300 text-center font-mono text-slate-700"
+                          >
+                            {coveredWks}/{unitWeeklyRows.length} hafta dolu
+                          </td>
+                        );
+                      })}
+                      {unitHasStandby && (
+                        <td className="py-2 px-3 border border-slate-300 text-center font-mono text-amber-800 bg-amber-50/70">
+                          {unitWeeklyRows.filter(wk => wk.standbyEntries.length > 0).length}/{unitWeeklyRows.length} hafta dolu
+                        </td>
+                      )}
+                      <td className="py-2 px-3 border border-slate-300 text-center font-mono text-purple-800 bg-purple-50/70">
+                        {unitWeeklyRows.filter(wk => wk.onLeaveEntries.length > 0).length} haftada FMI
+                      </td>
+                      <td className="py-2 px-3 border border-slate-300 text-center font-mono text-emerald-800 bg-emerald-50/70">
+                        Ort.{' '}
+                        {(
+                          unitWeeklyRows.reduce((s, wk) => s + wk.atOfficeCount, 0) /
+                          Math.max(1, unitWeeklyRows.length)
+                        ).toFixed(1)}{' '}
+                        kişi/hafta
+                      </td>
+                      {secondaryRoles.map(roleName => {
+                        const missingTotal = totalGapByRole.get(roleName) || 0;
+                        return (
+                          <td
+                            key={`${keyPrefix}-foot-role-${roleName}`}
+                            className={`py-2 px-3 border border-slate-300 text-center font-mono ${
+                              missingTotal === 0
+                                ? 'bg-teal-50 text-teal-800'
+                                : 'bg-red-50 text-red-700'
+                            }`}
+                          >
+                            {missingTotal === 0 ? 'Tamamı Uygun' : `${missingTotal}G Eksik`}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  </tfoot>
                 </table>
               </div>
             </div>

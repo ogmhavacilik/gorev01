@@ -4,6 +4,7 @@ import ConfigurationForm from './components/TaskForm';
 import ScheduleView from './components/ScheduleView';
 import Dashboard from './components/Dashboard';
 import SetupWizard from './components/SetupWizard';
+import { applyDutySwapPlan, SwapPlanPayload } from './components/DutySwapModal';
 import {
   DepartmentType,
   FMIPostponement,
@@ -391,6 +392,13 @@ const App: React.FC = () => {
     }
   };
 
+  const handleApplySwapPlan = (payload: SwapPlanPayload) => {
+    setError(null);
+    const updated = applyDutySwapPlan(schedule, payload);
+    setSchedule(updated);
+    setSuccessMsg(payload.summaryMessage);
+  };
+
   const handleDeferFMI = (
     fmiAssignmentId: string,
     daysToDefer: number,
@@ -636,6 +644,7 @@ const App: React.FC = () => {
                   locations={locations}
                   personnel={personnel}
                   onSwapAssignments={handleSwapAssignments}
+                  onApplySwapPlan={handleApplySwapPlan}
                 />
               ) : (
                 <Dashboard
