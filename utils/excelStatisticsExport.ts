@@ -11,7 +11,9 @@ import {
   WEEKDAY_OPTIONS,
   getRegionsForDepartment,
   getShortLocationCode,
+  getBell429TasraCityRank,
   isBell429StandbyRegion,
+  isBell429TasraPerson,
   resolvePersonnelUnit,
 } from '../constants/planningConfig';
 import { buildWeeklyPlanRows } from './weeklyPlanBuilder';
@@ -545,7 +547,7 @@ const EXCEL_LOC_FILLS = [
 ];
 
 type UnitLabel = FleetDepartment | 'Diğer';
-const UNIT_DISPLAY_ORDER: UnitLabel[] = ['AT-802', 'T-70', 'Bell-429', 'Diğer'];
+const UNIT_DISPLAY_ORDER: UnitLabel[] = ['Bell-429', 'AT-802', 'T-70', 'Diğer'];
 const getUnitRank = (u: UnitLabel): number => {
   const idx = UNIT_DISPLAY_ORDER.indexOf(u);
   return idx >= 0 ? idx : 99;
@@ -579,15 +581,45 @@ export const buildStatisticsWorkbookBuffer = async ({
   formatDateRange,
 }: ExportStatisticsParams): Promise<Uint8Array> => {
   const isAllUnits = department === 'TÜMÜ';
-  const withUnit = personnelStats.map(p => ({
-    ...p,
-    resolvedUnit: (p.unit || resolvePersonnelUnit({ id: p.id, fullName: p.fullName })) as UnitLabel,
-  }));
+  const withUnit = personnelStats.map(p => {
+    const resolvedUnit = (p.unit ||
+      resolvePersonnelUnit({ id: p.id, fullName: p.fullName })) as UnitLabel;
+    const isTasra =
+      (department === 'Bell-429' || resolvedUnit === 'Bell-429') &&
+      isBell429TasraPerson({ fullName: p.fullName });
+    return {
+      ...p,
+      resolvedUnit,
+      isTasra,
+    };
+  });
+  const tasraSortKey = (p: (typeof withUnit)[number]) =>
+    p.dutyDays + p.supportDutyDays + p.ankaraStandbyDays;
   const sortedForExcel = isAllUnits
     ? [...withUnit].sort(
-        (a, b) => getUnitRank(a.resolvedUnit) - getUnitRank(b.resolvedUnit) || a.orderNo - b.orderNo
+        (a, b) =>
+          Number(b.isTasra) - Number(a.isTasra) ||
+          (a.isTasra && b.isTasra
+            ? getBell429TasraCityRank({ fullName: a.fullName }) -
+                getBell429TasraCityRank({ fullName: b.fullName }) ||
+              tasraSortKey(a) - tasraSortKey(b) ||
+              a.orderNo - b.orderNo
+            : 0) ||
+          getUnitRank(a.resolvedUnit) - getUnitRank(b.resolvedUnit) ||
+          a.orderNo - b.orderNo
       )
-    : [...withUnit].sort((a, b) => a.orderNo - b.orderNo);
+    : [...withUnit].sort(
+        (a, b) =>
+          Number(b.isTasra) - Number(a.isTasra) ||
+          (a.isTasra && b.isTasra
+            ? getBell429TasraCityRank({ fullName: a.fullName }) -
+                getBell429TasraCityRank({ fullName: b.fullName }) ||
+              tasraSortKey(a) - tasraSortKey(b)
+            : 0) ||
+          a.orderNo - b.orderNo
+      );
+  const tasraCount = sortedForExcel.filter(p => p.isTasra).length;
+  const otherCount = sortedForExcel.length - tasraCount;
 
   const unitGroups: Array<{
     unit: UnitLabel;
@@ -1218,7 +1250,11 @@ export const buildStatisticsWorkbookBuffer = async ({
           bold: colIdx === s3NameCol,
           color: { argb: 'FF0F172A' },
         };
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: zebra } };
+        cell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: d.isTasra ? 'FFFFFBEB' : zebra },
+        };
         cell.alignment = {
           vertical: 'middle',
           horizontal: colIdx === s3NameCol ? 'left' : 'right',
@@ -1265,6 +1301,83 @@ export const buildStatisticsWorkbookBuffer = async ({
       cell.alignment = { vertical: 'middle', horizontal: 'right' };
       cell.numFmt = '#,##0';
       cell.border = headerBorder;
+    }
+
+    // Taşra Ortalaması & Diğer Ortalaması satırları (TOPLAM'ın hemen altında)
+    const addAverageSummaryRow = (
+      rowNum: number,
+      unitTag: string,
+      label: string,
+      sliceStartIdx: number,
+      sliceEndIdx: number,
+      bgHex: string,
+      fgHex: string
+    ) => {
+      if (sliceEndIdx < sliceStartIdx) return;
+      const rStart = s3FirstDataRow + sliceStartIdx;
+      const rEnd = s3FirstDataRow + sliceEndIdx;
+      const subset = sortedForExcel.slice(sliceStartIdx, sliceEndIdx + 1);
+      const avgRow = ws3.getRow(rowNum);
+      avgRow.height = 21;
+
+      if (isAllUnits) {
+        const uCell = avgRow.getCell(1);
+        uCell.value = unitTag;
+        uCell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: fgHex } };
+        uCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bgHex } };
+        uCell.alignment = { vertical: 'middle', horizontal: 'center' };
+        uCell.border = thinBorder;
+      }
+
+      const lblCell = avgRow.getCell(s3NameCol + 1);
+      lblCell.value = label;
+      lblCell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: fgHex } };
+      lblCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bgHex } };
+      lblCell.alignment = { vertical: 'middle', horizontal: 'left' };
+      lblCell.border = thinBorder;
+
+      for (let c = s3NumericStartCol; c < sheet3Headers.length; c++) {
+        const colL = colIndexToLetter(c);
+        const selector = colValueSelectors[c - s3NumericStartCol];
+        const avgVal =
+          subset.length > 0
+            ? subset.reduce((acc, d) => acc + (selector ? selector(d) : 0), 0) / subset.length
+            : 0;
+        const cell = avgRow.getCell(c + 1);
+        cell.value = {
+          formula: `AVERAGE(${colL}${rStart}:${colL}${rEnd})`,
+          result: Number(avgVal.toFixed(1)),
+        };
+        cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: fgHex } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bgHex } };
+        cell.alignment = { vertical: 'middle', horizontal: 'right' };
+        cell.numFmt = '#,##0.0';
+        cell.border = thinBorder;
+      }
+    };
+
+    let nextAvgRow = s3LastDataRow + 2;
+    if (tasraCount > 0) {
+      addAverageSummaryRow(
+        nextAvgRow++,
+        'TAŞRA',
+        'Taşra Ortalaması (Muğla, İzmir, Antalya)',
+        0,
+        tasraCount - 1,
+        'FFFEF3C7',
+        'FF92400E'
+      );
+    }
+    if (otherCount > 0) {
+      addAverageSummaryRow(
+        nextAvgRow++,
+        'DİĞER',
+        'Diğer Ortalaması',
+        tasraCount,
+        sortedForExcel.length - 1,
+        'FFECFDF5',
+        'FF065F46'
+      );
     }
   }
 

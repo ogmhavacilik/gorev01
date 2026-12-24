@@ -26,8 +26,11 @@ import {
   ROLE_COLORS,
   STANDARD_PLAIN_ROLES,
   TECH_MAINTENANCE_ROLES,
+  getBell429TasraCityRank,
   getShortLocationCode,
   isBell429StandbyRegion,
+  isBell429TasraPerson,
+  resolvePersonnelUnit,
 } from '../constants/planningConfig';
 import { buildWeeklyPlanRows } from '../utils/weeklyPlanBuilder';
 import DutySwapModal, { SwapPlanPayload } from './DutySwapModal';
@@ -41,6 +44,7 @@ interface ScheduleViewProps {
   personnel: Personnel[];
   onSwapAssignments?: (sourceId: string, targetPersonId: string, targetDate: string) => void;
   onApplySwapPlan?: (payload: SwapPlanPayload) => void;
+  effectiveBell429Mode?: 'KOSUL_1' | 'KOSUL_2';
 }
 
 const LOCATION_PALETTE = [
@@ -74,6 +78,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
   personnel,
   onSwapAssignments,
   onApplySwapPlan,
+  effectiveBell429Mode,
 }) => {
   const [viewMode, setViewMode] = useState<'daily' | 'weekly'>('daily');
   const [weekOffset, setWeekOffset] = useState(0);
@@ -120,10 +125,46 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
     return { allDates: dates };
   }, [assignments, conditions.startDate, conditions.endDate]);
 
-  const sortedPersonnel = useMemo(
-    () => [...personnel].sort((a, b) => a.orderNo - b.orderNo),
-    [personnel]
-  );
+  const sortedPersonnel = useMemo(() => {
+    const unitOrder: Record<string, number> = {
+      'Bell-429': 0,
+      'AT-802': 1,
+      'T-70': 2,
+      Diğer: 3,
+    };
+    const dutyDaysById = new Map<string, number>();
+    assignments.forEach(a => {
+      if (a.type !== 'GOREV') return;
+      const d =
+        Math.floor(
+          (new Date(a.endDate + 'T00:00:00Z').getTime() -
+            new Date(a.startDate + 'T00:00:00Z').getTime()) /
+            86400000
+        ) + 1;
+      dutyDaysById.set(a.personnelId, (dutyDaysById.get(a.personnelId) || 0) + d);
+    });
+    const isTasra = (p: Personnel) =>
+      (department === 'Bell-429' || resolvePersonnelUnit(p) === 'Bell-429') &&
+      isBell429TasraPerson(p);
+
+    return [...personnel].sort((a, b) => {
+      const aT = isTasra(a);
+      const bT = isTasra(b);
+      if (aT !== bT) return Number(bT) - Number(aT);
+      if (aT && bT) {
+        const cityDiff = getBell429TasraCityRank(a) - getBell429TasraCityRank(b);
+        if (cityDiff !== 0) return cityDiff;
+        const diff = (dutyDaysById.get(a.id) || 0) - (dutyDaysById.get(b.id) || 0);
+        if (diff !== 0) return diff;
+      }
+      if (department === 'TÜMÜ') {
+        const ua = unitOrder[resolvePersonnelUnit(a)] ?? 9;
+        const ub = unitOrder[resolvePersonnelUnit(b)] ?? 9;
+        if (ua !== ub) return ua - ub;
+      }
+      return a.orderNo - b.orderNo;
+    });
+  }, [personnel, assignments, department]);
 
   const locMap = useMemo(() => {
     const map = new Map<string, Location>();
@@ -412,6 +453,13 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
             <p className="text-xs text-slate-500 mt-0.5">
               {department} · {personnelType} · {locations.length} Bölge · {weeklyRows.length} Hafta
             </p>
+            {(department === 'Bell-429' || department === 'TÜMÜ') &&
+              (effectiveBell429Mode || conditions.bell429PilotConditionMode) === 'KOSUL_2' && (
+                <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-100 border border-amber-300 text-amber-950 text-[11px] font-bold">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                  Bell-429 Koşul 2&apos;ye göre hazırlanmıştır
+                </div>
+              )}
           </div>
 
           {/* View Mode Toggle */}

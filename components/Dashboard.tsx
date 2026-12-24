@@ -37,9 +37,11 @@ import {
   STANDARD_PLAIN_ROLES,
   TECH_MAINTENANCE_ROLES,
   WEEKDAY_OPTIONS,
+  getBell429TasraCityRank,
   getRegionsForDepartment,
   getShortLocationCode,
   isBell429StandbyRegion,
+  isBell429TasraPerson,
   resolvePersonnelUnit,
 } from '../constants/planningConfig';
 import {
@@ -58,12 +60,13 @@ interface DashboardProps {
   assignments: RosterAssignment[];
   personnel: Personnel[];
   fmiPostponements?: FMIPostponement[];
+  effectiveBell429Mode?: 'KOSUL_1' | 'KOSUL_2';
 }
 
 type ReportTab = 'ALL' | 'SHEET1' | 'SHEET2' | 'SHEET3' | 'SHEET4' | 'SHEET5';
 type UnitLabel = FleetDepartment | 'Diğer';
 
-const UNIT_DISPLAY_ORDER: UnitLabel[] = ['AT-802', 'T-70', 'Bell-429', 'Diğer'];
+const UNIT_DISPLAY_ORDER: UnitLabel[] = ['Bell-429', 'AT-802', 'T-70', 'Diğer'];
 const getUnitRank = (u: UnitLabel): number => {
   const idx = UNIT_DISPLAY_ORDER.indexOf(u);
   return idx >= 0 ? idx : 99;
@@ -110,6 +113,7 @@ const Dashboard: React.FC<DashboardProps> = ({
   assignments,
   personnel,
   fmiPostponements = [],
+  effectiveBell429Mode,
 }) => {
   const [selectedPersonnelId, setSelectedPersonnelId] = useState<string | null>(null);
   const [activeReportTab, setActiveReportTab] = useState<ReportTab>('ALL');
@@ -294,19 +298,57 @@ const Dashboard: React.FC<DashboardProps> = ({
       };
     });
 
+    const isTasraRow = (p: (typeof computed)[number]) =>
+      (department === 'Bell-429' || p.unit === 'Bell-429') &&
+      isBell429TasraPerson({ fullName: p.fullName });
+    const tasraSortKey = (p: (typeof computed)[number]) =>
+      p.dutyDays + p.supportDutyDays + p.ankaraStandbyDays;
+
     const byOrder = isAllUnits
       ? [...computed].sort(
-          (a, b) => getUnitRank(a.unit) - getUnitRank(b.unit) || a.orderNo - b.orderNo
+          (a, b) =>
+            Number(isTasraRow(b)) - Number(isTasraRow(a)) ||
+            (isTasraRow(a) && isTasraRow(b)
+              ? getBell429TasraCityRank({ fullName: a.fullName }) -
+                  getBell429TasraCityRank({ fullName: b.fullName }) ||
+                tasraSortKey(a) - tasraSortKey(b) ||
+                a.orderNo - b.orderNo
+              : 0) ||
+            getUnitRank(a.unit) - getUnitRank(b.unit) ||
+            a.orderNo - b.orderNo
         )
-      : [...computed].sort((a, b) => a.orderNo - b.orderNo);
+      : [...computed].sort(
+          (a, b) =>
+            Number(isTasraRow(b)) - Number(isTasraRow(a)) ||
+            (isTasraRow(a) && isTasraRow(b)
+              ? getBell429TasraCityRank({ fullName: a.fullName }) -
+                  getBell429TasraCityRank({ fullName: b.fullName }) ||
+                tasraSortKey(a) - tasraSortKey(b)
+              : 0) ||
+            a.orderNo - b.orderNo
+        );
     const byDuty = isAllUnits
       ? [...computed].sort(
           (a, b) =>
+            Number(isTasraRow(b)) - Number(isTasraRow(a)) ||
+            (isTasraRow(a) && isTasraRow(b)
+              ? getBell429TasraCityRank({ fullName: a.fullName }) -
+                  getBell429TasraCityRank({ fullName: b.fullName }) ||
+                tasraSortKey(a) - tasraSortKey(b)
+              : 0) ||
             getUnitRank(a.unit) - getUnitRank(b.unit) ||
             b.dutyDays - a.dutyDays ||
             a.orderNo - b.orderNo
         )
-      : [...computed].sort((a, b) => b.dutyDays - a.dutyDays);
+      : [...computed].sort(
+          (a, b) =>
+            Number(isTasraRow(b)) - Number(isTasraRow(a)) ||
+            (isTasraRow(a) && isTasraRow(b)
+              ? getBell429TasraCityRank({ fullName: a.fullName }) -
+                  getBell429TasraCityRank({ fullName: b.fullName }) ||
+                tasraSortKey(a) - tasraSortKey(b)
+              : b.dutyDays - a.dutyDays)
+        );
 
     return {
       TOTAL_SEASON_DAYS: totalDays,
@@ -335,6 +377,7 @@ const Dashboard: React.FC<DashboardProps> = ({
     standbyPeriodDays,
     fieldLocations,
     isAllUnits,
+    department,
   ]);
 
   const unitGroups = useMemo(() => {
@@ -625,6 +668,12 @@ const Dashboard: React.FC<DashboardProps> = ({
               <p className="text-xs font-mono tabular-nums text-slate-500 mt-0.5">
                 {seasonStartStr} – {seasonEndStr} · {TOTAL_SEASON_DAYS} Gün
               </p>
+              {(department === 'Bell-429' || department === 'TÜMÜ') &&
+                (effectiveBell429Mode || conditions.bell429PilotConditionMode) === 'KOSUL_2' && (
+                  <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-100 border border-amber-300 text-amber-950 text-[11px] font-bold">
+                    Bell-429 Koşul 2&apos;ye göre hazırlanmıştır
+                  </div>
+                )}
             </div>
           </div>
 

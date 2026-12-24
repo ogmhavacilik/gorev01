@@ -24,6 +24,7 @@ import {
 } from '../constants/planningConfig';
 
 export interface SwapPlanPayload {
+  mode?: 'REGION' | 'DATE';
   sourcePersonId: string;
   sourceAssignmentId: string | null;
   sourceStart: string;
@@ -85,6 +86,8 @@ interface TargetOption {
   isFixed: boolean;
   isFmiRecall?: boolean;
   fmiRangeText?: string;
+  isMoveToAnkaraAuto?: boolean;
+  targetWeekLabel?: string;
 }
 
 const addDaysUtc = (dateStr: string, offset: number): string => {
@@ -138,6 +141,9 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
   const [selectedPersonId, setSelectedPersonId] = useState<string>(initialPersonId || '');
   const [periodFilter, setPeriodFilter] = useState<'ALL' | 'GOREV' | 'ANKARA'>('ALL');
   const [selectedPeriod, setSelectedPeriod] = useState<PeriodOption | null>(null);
+  const [swapMode, setSwapMode] = useState<'REGION' | 'DATE'>('REGION');
+  const [dateIntent, setDateIntent] = useState<'' | 'FIELD' | 'STANDBY' | 'ANKARA_ONLY'>('');
+  const [dateFieldLocationId, setDateFieldLocationId] = useState<string>('');
   const [selectedTarget, setSelectedTarget] = useState<TargetOption | null>(null);
   const [selectedReturnKey, setSelectedReturnKey] = useState<string>('');
 
@@ -507,9 +513,302 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
     return { otherLocations, ankaraAvailable, fmiRecall, dutiesInWeek };
   }, [selectedPerson, selectedPeriod, assignments, sortedPersonnel, locMap, statsByPersonId]);
 
+  // Automatic replacement candidates to cover selectedPeriod when moving selectedPerson into Ankara Mesai
+  const autoReplacementCandidates = useMemo<TargetOption[]>(() => {
+    if (!selectedPerson || !selectedPeriod || selectedPeriod.kind !== 'GOREV') return [];
+    const { startDate: sStart, endDate: sEnd } = selectedPeriod;
+    const list: TargetOption[] = [];
+
+    sortedPersonnel.forEach(p => {
+      if (p.id === selectedPerson.id) return;
+      const ovs = getOverlaps(p.id, sStart, sEnd);
+      const fieldOvs = ovs.filter(o => {
+        if (o.type !== 'GOREV') return false;
+        const loc = o.locationId ? locMap.get(o.locationId) : undefined;
+        return !(loc && isBell429StandbyRegion(loc));
+      });
+      if (fieldOvs.length > 0) return; // Already on external duty during source period
+
+      const standbyOvs = ovs.filter(o => {
+        if (o.type !== 'GOREV') return false;
+        const loc = o.locationId ? locMap.get(o.locationId) : undefined;
+        return Boolean(loc && isBell429StandbyRegion(loc));
+      });
+      const fmiOvs = ovs.filter(o => o.type === 'FMI');
+      const isFmi = fmiOvs.length > 0;
+      const isStandby = standbyOvs.length > 0;
+
+      const warnings: string[] = [];
+      if (selectedPeriod.isFixed) warnings.push('Kaynak görev sabit atama');
+      let fmiRangeText = '';
+      if (isFmi) {
+        fmiRangeText = fmiOvs
+          .map(o =>
+            fmtRange(o.startDate > sStart ? o.startDate : sStart, o.endDate < sEnd ? o.endDate : sEnd)
+          )
+          .join(', ');
+        warnings.push(`FMI dinlenmesinde (${fmiRangeText}) — onaylarsanız FMI iptal edilir`);
+      } else if (isStandby) {
+        warnings.push('Bu tarihte Ankara Bekleme nöbetinde');
+      }
+
+      if (!selectedPeriod.isStandby) {
+        const pairWarn = checkAnkaraPairWarning(p.id, sStart, sEnd, selectedPerson.id);
+        if (pairWarn) warnings.push(pairWarn);
+      }
+
+      list.push({
+        key: `auto-${p.id}`,
+        category: isFmi ? 'FMI_RECALL' : 'ANKARA_AVAILABLE',
+        targetPerson: p,
+        targetAssignmentId: null,
+        targetKind: 'ANKARA',
+        targetLocationName: isFmi ? 'FMI Dinlenme' : isStandby ? 'Ankara Bekleme' : 'Ankara Mesai',
+        startDate: sStart,
+        endDate: sEnd,
+        overlapDays: diffDaysInclusive(sStart, sEnd),
+        isExactMatch: true,
+        warnings,
+        isFixed: false,
+        isFmiRecall: isFmi,
+        fmiRangeText,
+        isMoveToAnkaraAuto: true,
+      });
+    });
+
+    // Priority: 1) Pure free Ankara Mesai, 2) Ankara Bekleme, 3) FMI recall; tiebreak by lowest field duty days
+    const priorityRank = (o: TargetOption) =>
+      o.isFmiRecall ? 2 : o.targetLocationName === 'Ankara Bekleme' ? 1 : 0;
+
+    return list.sort(
+      (a, b) =>
+        priorityRank(a) - priorityRank(b) ||
+        a.warnings.length - b.warnings.length ||
+        getFieldDays(a.targetPerson.id) - getFieldDays(b.targetPerson.id) ||
+        a.targetPerson.orderNo - b.targetPerson.orderNo
+    );
+  }, [selectedPerson, selectedPeriod, assignments, sortedPersonnel, locMap, statsByPersonId]);
+
+  // Step 3 (DATE mode): Guided flow -> 1) Intent (FIELD / STANDBY / ANKARA_ONLY) -> 2) Field region (if FIELD) -> 3) Compatible calendar dates
+  const hasStandbyRegions = useMemo(
+    () => locations.some(isBell429StandbyRegion),
+    [locations]
+  );
+
+  const fieldRegionsForDateSwap = useMemo(() => {
+    if (!selectedPerson || !selectedPeriod || selectedPeriod.kind !== 'GOREV') return [];
+    return locations
+      .filter(l => !isBell429StandbyRegion(l))
+      .map(loc => {
+        const count = assignments.filter(
+          a =>
+            a.type === 'GOREV' &&
+            a.locationId === loc.id &&
+            a.personnelId !== selectedPerson.id &&
+            !(
+              a.locationId === selectedPeriod.locationId &&
+              a.startDate === selectedPeriod.startDate &&
+              a.endDate === selectedPeriod.endDate
+            )
+        ).length;
+        return { location: loc, dutyCount: count };
+      });
+  }, [locations, assignments, selectedPerson, selectedPeriod]);
+
+  // Same-period (overlapping selectedPeriod) FIELD duties & STANDBY duties
+  const buildDateOptionFromAssignment = (a: RosterAssignment): (TargetOption & { canSwapCleanly: boolean; sourceWeekStatus: string }) | null => {
+    if (!selectedPerson || !selectedPeriod) return null;
+    const targetPerson = sortedPersonnel.find(p => p.id === a.personnelId);
+    if (!targetPerson) return null;
+    const { startDate: sStart, endDate: sEnd } = selectedPeriod;
+    const loc = a.locationId ? locMap.get(a.locationId) : undefined;
+    const warnings: string[] = [];
+    let hardConflict = false;
+
+    if (a.isFixed) warnings.push('Hedef görev sabit atama (kilitli)');
+    if (selectedPeriod.isFixed) warnings.push('Kaynak görev sabit atama');
+
+    const targetDur = diffDaysInclusive(a.startDate, a.endDate);
+    if (targetDur !== selectedPeriod.daysCount) {
+      warnings.push(`Süre farklı (${targetDur}G ↔ ${selectedPeriod.daysCount}G)`);
+    }
+
+    const srcOvsOnTarget = getOverlaps(selectedPerson.id, a.startDate, a.endDate).filter(
+      o => o.id !== selectedPeriod.assignmentId
+    );
+    const srcFieldOnTarget = srcOvsOnTarget.filter(o => {
+      if (o.type !== 'GOREV') return false;
+      const ol = o.locationId ? locMap.get(o.locationId) : undefined;
+      return !(ol && isBell429StandbyRegion(ol));
+    });
+    const srcSbOnTarget = srcOvsOnTarget.some(o => {
+      if (o.type !== 'GOREV') return false;
+      const ol = o.locationId ? locMap.get(o.locationId) : undefined;
+      return Boolean(ol && isBell429StandbyRegion(ol));
+    });
+    const srcFmiOnTarget = srcOvsOnTarget.some(o => o.type === 'FMI');
+
+    let sourceWeekStatus = 'Ankara Mesai (Uygun)';
+    if (srcFieldOnTarget.length > 0) {
+      hardConflict = true;
+      const olName = srcFieldOnTarget[0].locationId
+        ? locMap.get(srcFieldOnTarget[0].locationId)?.name
+        : 'Başka Görev';
+      sourceWeekStatus = `Dış Görev (${olName})`;
+      warnings.push(`${selectedPerson.name} bu tarihte dış görevde (${olName})`);
+    } else if (srcFmiOnTarget) {
+      sourceWeekStatus = 'FMI Dinlenme';
+      warnings.push(`${selectedPerson.name} bu tarihte FMI dinlenmesinde (iptal edilir)`);
+    } else if (srcSbOnTarget) {
+      sourceWeekStatus = 'Ankara Bekleme';
+    }
+
+    const tgtOvsOnSource = getOverlaps(targetPerson.id, sStart, sEnd).filter(
+      o => o.id !== a.id
+    );
+    const tgtFieldOnSource = tgtOvsOnSource.filter(o => {
+      if (o.type !== 'GOREV') return false;
+      const ol = o.locationId ? locMap.get(o.locationId) : undefined;
+      return !(ol && isBell429StandbyRegion(ol));
+    });
+    if (tgtFieldOnSource.length > 0) {
+      hardConflict = true;
+      const olName = tgtFieldOnSource[0].locationId
+        ? locMap.get(tgtFieldOnSource[0].locationId)?.name
+        : 'Başka Görev';
+      warnings.push(`${targetPerson.name} ${fmtRange(sStart, sEnd)} tarihinde dış görevde (${olName})`);
+    } else if (tgtOvsOnSource.some(o => o.type === 'FMI')) {
+      warnings.push(`${targetPerson.name} ${fmtRange(sStart, sEnd)} tarihinde FMI dinlenmesinde (iptal edilir)`);
+    }
+
+    const wkMatch = seasonWeeks.find(w => w.startDate <= a.startDate && w.endDate >= a.startDate);
+    return {
+      key: `di-${a.id || `${a.personnelId}-${a.startDate}`}`,
+      category: 'OTHER_LOCATION',
+      targetPerson,
+      targetAssignmentId: a.id || null,
+      targetKind: 'GOREV',
+      targetLocationName: loc?.name || 'Görev',
+      targetLocationId: a.locationId,
+      startDate: a.startDate,
+      endDate: a.endDate,
+      overlapDays: targetDur,
+      isExactMatch: a.startDate === sStart && a.endDate === sEnd,
+      warnings,
+      isFixed: Boolean(a.isFixed),
+      targetWeekLabel: wkMatch ? wkMatch.title : undefined,
+      canSwapCleanly: !hardConflict && warnings.length === 0,
+      sourceWeekStatus,
+    };
+  };
+
+  const samePeriodFieldOptions = useMemo(() => {
+    if (!selectedPerson || !selectedPeriod || selectedPeriod.kind !== 'GOREV') return [];
+    const { startDate: sStart, endDate: sEnd } = selectedPeriod;
+    const list: Array<TargetOption & { canSwapCleanly: boolean; sourceWeekStatus: string }> = [];
+    assignments.forEach(a => {
+      if (a.type !== 'GOREV' || a.personnelId === selectedPerson.id) return;
+      if (a.locationId === selectedPeriod.locationId) return;
+      if (!(a.startDate <= sEnd && a.endDate >= sStart)) return;
+      const loc = a.locationId ? locMap.get(a.locationId) : undefined;
+      if (loc && isBell429StandbyRegion(loc)) return;
+      const built = buildDateOptionFromAssignment(a);
+      if (built) list.push(built);
+    });
+    return list.sort(
+      (a, b) =>
+        Number(b.isExactMatch) - Number(a.isExactMatch) ||
+        a.targetLocationName.localeCompare(b.targetLocationName, 'tr') ||
+        a.startDate.localeCompare(b.startDate) ||
+        a.targetPerson.orderNo - b.targetPerson.orderNo
+    );
+  }, [selectedPerson, selectedPeriod, assignments, sortedPersonnel, locMap, seasonWeeks]);
+
+  const samePeriodStandbyOptions = useMemo(() => {
+    if (!selectedPerson || !selectedPeriod || selectedPeriod.kind !== 'GOREV') return [];
+    const { startDate: sStart, endDate: sEnd } = selectedPeriod;
+    const list: Array<TargetOption & { canSwapCleanly: boolean; sourceWeekStatus: string }> = [];
+    assignments.forEach(a => {
+      if (a.type !== 'GOREV' || a.personnelId === selectedPerson.id) return;
+      if (!(a.startDate <= sEnd && a.endDate >= sStart)) return;
+      const loc = a.locationId ? locMap.get(a.locationId) : undefined;
+      if (!(loc && isBell429StandbyRegion(loc))) return;
+      if (
+        a.locationId === selectedPeriod.locationId &&
+        a.startDate === sStart &&
+        a.endDate === sEnd
+      ) {
+        return;
+      }
+      const built = buildDateOptionFromAssignment(a);
+      if (built) list.push(built);
+    });
+    return list.sort(
+      (a, b) =>
+        a.startDate.localeCompare(b.startDate) ||
+        a.targetLocationName.localeCompare(b.targetLocationName, 'tr') ||
+        a.targetPerson.orderNo - b.targetPerson.orderNo
+    );
+  }, [selectedPerson, selectedPeriod, assignments, sortedPersonnel, locMap, seasonWeeks]);
+
+  const dateIntentCalendarOptions = useMemo<
+    Array<TargetOption & { canSwapCleanly: boolean; sourceWeekStatus: string }>
+  >(() => {
+    if (!selectedPerson || !selectedPeriod || selectedPeriod.kind !== 'GOREV') return [];
+    if (dateIntent !== 'FIELD' && dateIntent !== 'STANDBY') return [];
+    if (dateIntent === 'FIELD' && !dateFieldLocationId) return [];
+
+    const { startDate: sStart, endDate: sEnd } = selectedPeriod;
+    const list: Array<TargetOption & { canSwapCleanly: boolean; sourceWeekStatus: string }> = [];
+
+    assignments.forEach(a => {
+      if (a.type !== 'GOREV' || a.personnelId === selectedPerson.id) return;
+      if (
+        a.locationId === selectedPeriod.locationId &&
+        a.startDate === sStart &&
+        a.endDate === sEnd
+      ) {
+        return;
+      }
+      const loc = a.locationId ? locMap.get(a.locationId) : undefined;
+      const isSb = Boolean(loc && isBell429StandbyRegion(loc));
+      if (dateIntent === 'STANDBY') {
+        if (!isSb) return;
+        // Skip overlapping standby duties already shown in the top "Bu Tarihte" section
+        if (a.startDate <= sEnd && a.endDate >= sStart) return;
+      } else {
+        if (isSb || a.locationId !== dateFieldLocationId) return;
+        // Skip overlapping other-region duties already shown in the top "Bu Tarihte" section
+        if (a.locationId !== selectedPeriod.locationId && a.startDate <= sEnd && a.endDate >= sStart) {
+          return;
+        }
+      }
+      const built = buildDateOptionFromAssignment(a);
+      if (built) list.push(built);
+    });
+
+    return list.sort(
+      (a, b) =>
+        Number(b.canSwapCleanly) - Number(a.canSwapCleanly) ||
+        a.warnings.length - b.warnings.length ||
+        a.startDate.localeCompare(b.startDate) ||
+        a.targetPerson.orderNo - b.targetPerson.orderNo
+    );
+  }, [
+    selectedPerson,
+    selectedPeriod,
+    dateIntent,
+    dateFieldLocationId,
+    assignments,
+    sortedPersonnel,
+    locMap,
+    seasonWeeks,
+  ]);
+
   // Optional balanced return week/period when swapping duty <-> Ankara
   const returnWeekOptions = useMemo(() => {
     if (!selectedPerson || !selectedPeriod || !selectedTarget) return [];
+    if (swapMode === 'DATE') return [];
     // Only suggest return leg when one side is GOREV and other side is ANKARA
     if (selectedPeriod.kind === selectedTarget.targetKind) return [];
     const personGettingDuty =
@@ -563,6 +862,9 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
     setStep(1);
     setSelectedPersonId('');
     setSelectedPeriod(null);
+    setSwapMode('REGION');
+    setDateIntent('');
+    setDateFieldLocationId('');
     setSelectedTarget(null);
     setSelectedReturnKey('');
     setPersonSearch('');
@@ -571,12 +873,16 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
 
   const handleConfirm = () => {
     if (!selectedPerson || !selectedPeriod || !selectedTarget) return;
-    const chosenReturn = returnWeekOptions.find(r => r.key === selectedReturnKey);
+    const isDateSwap = swapMode === 'DATE' && selectedPeriod.kind === 'GOREV';
+    const chosenReturn = !isDateSwap
+      ? returnWeekOptions.find(r => r.key === selectedReturnKey)
+      : undefined;
     const payload: SwapPlanPayload = {
+      mode: isDateSwap ? 'DATE' : 'REGION',
       sourcePersonId: selectedPerson.id,
       sourceAssignmentId: selectedPeriod.assignmentId,
-      sourceStart: selectedTarget.startDate,
-      sourceEnd: selectedTarget.endDate,
+      sourceStart: isDateSwap ? selectedPeriod.startDate : selectedTarget.startDate,
+      sourceEnd: isDateSwap ? selectedPeriod.endDate : selectedTarget.endDate,
       targetPersonId: selectedTarget.targetPerson.id,
       targetAssignmentId: selectedTarget.targetAssignmentId,
       targetStart: selectedTarget.startDate,
@@ -591,7 +897,11 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
             endDate: chosenReturn.endDate,
           }
         : undefined,
-      summaryMessage: selectedTarget.isFmiRecall
+      summaryMessage: selectedTarget.isMoveToAnkaraAuto
+        ? `${selectedPerson.name} ${selectedPeriod.locationName} (${fmtRange(selectedPeriod.startDate, selectedPeriod.endDate)}) görevinden çıkarılıp Ankara Mesaiye alındı; yerine otomatik olarak ${selectedTarget.targetPerson.name} atandı.`
+        : isDateSwap
+        ? `Tarih takası: ${selectedPerson.name} (${fmtRange(selectedTarget.startDate, selectedTarget.endDate)} · ${selectedTarget.targetLocationName}) ↔ ${selectedTarget.targetPerson.name} (${fmtRange(selectedPeriod.startDate, selectedPeriod.endDate)} · ${selectedPeriod.locationName}) değiştirildi.`
+        : selectedTarget.isFmiRecall
         ? `${selectedTarget.targetPerson.name} FMI dinlenmesinden çağrılıp ${selectedPeriod.locationName} görevine çekildi; ${selectedPerson.name} Ankara'ya alındı (${fmtRange(selectedTarget.startDate, selectedTarget.endDate)}).`
         : `${selectedPerson.name} ↔ ${selectedTarget.targetPerson.name} (${fmtRange(
             selectedTarget.startDate,
@@ -871,6 +1181,9 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                       onClick={() => {
                         setSelectedPeriod(per);
                         setSelectedTarget(null);
+                        setDateIntent('');
+                        setDateFieldLocationId('');
+                        if (per.kind !== 'GOREV') setSwapMode('REGION');
                         setStep(3);
                       }}
                       className={`p-3 rounded-xl border text-left transition-all hover:shadow-sm ${
@@ -942,56 +1255,535 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
 
               {selectedPeriod.kind === 'GOREV' ? (
                 <>
-                  <div className="space-y-2">
-                    <h4 className="text-xs font-bold text-slate-800 flex items-center justify-between">
-                      <span>Aynı Tarihte Diğer Görev Yerleri (Bölge Takası)</span>
-                      <span className="text-[11px] font-mono text-slate-500">
-                        {targetOptions.otherLocations.length} seçenek
-                      </span>
-                    </h4>
-                    {targetOptions.otherLocations.length === 0 ? (
-                      <div className="p-4 text-xs text-slate-400 border border-dashed border-slate-200 rounded-lg text-center">
-                        Bu tarihlerle birebir eşleşen diğer bölge görevi yok.
-                      </div>
-                    ) : (
-                      <div className="space-y-2">
-                        {targetOptions.otherLocations.map(renderTargetCard)}
-                      </div>
-                    )}
+                  {/* Mode Switcher: Bölge Değiştir / Tarihten Değiştir */}
+                  <div className="grid grid-cols-2 gap-2 bg-slate-100 p-1 rounded-xl border border-slate-200">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSwapMode('REGION');
+                        setSelectedTarget(null);
+                      }}
+                      className={`py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
+                        swapMode === 'REGION'
+                          ? 'bg-white text-indigo-800 shadow-xs border border-indigo-200'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <MapPin className="w-3.5 h-3.5" />
+                      Bölge Değiştir (Aynı Tarih)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSwapMode('DATE');
+                        setSelectedTarget(null);
+                      }}
+                      className={`py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
+                        swapMode === 'DATE'
+                          ? 'bg-white text-emerald-800 shadow-xs border border-emerald-200'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <Calendar className="w-3.5 h-3.5" />
+                      Tarihten Değiştir (Farklı Hafta)
+                    </button>
                   </div>
 
-                  <div className="space-y-2 pt-2 border-t border-slate-200">
-                    <h4 className="text-xs font-bold text-emerald-900 flex items-center justify-between">
-                      <span>Aynı Tarihte Ankara Mesaide Olan Personel (Boşta)</span>
-                      <span className="text-[11px] font-mono text-emerald-700">
-                        {targetOptions.ankaraAvailable.length} kişi
-                      </span>
-                    </h4>
-                    {targetOptions.ankaraAvailable.length === 0 ? (
-                      <div className="p-4 text-xs text-slate-400 border border-dashed border-slate-200 rounded-lg text-center">
-                        Bu tarihlerde Ankara mesaide boş personel yok.
-                      </div>
-                    ) : (
+                  {swapMode === 'REGION' ? (
+                    <>
                       <div className="space-y-2">
-                        {targetOptions.ankaraAvailable.map(renderTargetCard)}
+                        <h4 className="text-xs font-bold text-slate-800 flex items-center justify-between">
+                          <span>Aynı Tarihte Diğer Görev Yerleri (Bölge Takası)</span>
+                          <span className="text-[11px] font-mono text-slate-500">
+                            {targetOptions.otherLocations.length} seçenek
+                          </span>
+                        </h4>
+                        {targetOptions.otherLocations.length === 0 ? (
+                          <div className="p-4 text-xs text-slate-400 border border-dashed border-slate-200 rounded-lg text-center">
+                            Bu tarihlerle birebir eşleşen diğer bölge görevi yok.
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            {targetOptions.otherLocations.map(renderTargetCard)}
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
 
-                  {targetOptions.fmiRecall.length > 0 && (
-                    <div className="space-y-2 pt-3 border-t border-amber-200">
-                      <h4 className="text-xs font-bold text-amber-900 flex items-center justify-between bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-                        <span className="flex items-center gap-1.5">
-                          <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-                          FMI Dinlenmesinde Olanlar — FMI&apos;den Çağır / Göreve Çek
-                        </span>
-                        <span className="text-[11px] font-mono text-amber-800">
-                          {targetOptions.fmiRecall.length} kişi
-                        </span>
-                      </h4>
-                      <div className="space-y-2">
-                        {targetOptions.fmiRecall.map(renderTargetCard)}
+                      <div className="space-y-2 pt-2 border-t border-slate-200">
+                        <h4 className="text-xs font-bold text-emerald-900 flex items-center justify-between">
+                          <span>Aynı Tarihte Ankara Mesaide Olan Personel (Boşta)</span>
+                          <span className="text-[11px] font-mono text-emerald-700">
+                            {targetOptions.ankaraAvailable.length} kişi
+                          </span>
+                        </h4>
+                        {targetOptions.ankaraAvailable.length === 0 ? (
+                          <div className="p-4 text-xs text-slate-400 border border-dashed border-slate-200 rounded-lg text-center">
+                            Bu tarihlerde Ankara mesaide boş personel yok.
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            {targetOptions.ankaraAvailable.map(renderTargetCard)}
+                          </div>
+                        )}
                       </div>
+
+                      {targetOptions.fmiRecall.length > 0 && (
+                        <div className="space-y-2 pt-3 border-t border-amber-200">
+                          <h4 className="text-xs font-bold text-amber-900 flex items-center justify-between bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                            <span className="flex items-center gap-1.5">
+                              <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                              FMI Dinlenmesinde Olanlar — FMI&apos;den Çağır / Göreve Çek
+                            </span>
+                            <span className="text-[11px] font-mono text-amber-800">
+                              {targetOptions.fmiRecall.length} kişi
+                            </span>
+                          </h4>
+                          <div className="space-y-2">
+                            {targetOptions.fmiRecall.map(renderTargetCard)}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="space-y-4">
+                      {/* 1) What do you want to change this selected week into? */}
+                      <div className="space-y-2">
+                        <h4 className="text-xs font-bold text-slate-800">
+                          1) Bu haftayı ({selectedPeriod.locationName} · {fmtRange(selectedPeriod.startDate, selectedPeriod.endDate)}) ne yapmak istiyorsunuz?
+                        </h4>
+                        <div className={`grid grid-cols-1 ${hasStandbyRegions ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-2`}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDateIntent('FIELD');
+                              setSelectedTarget(null);
+                            }}
+                            className={`p-3 rounded-xl border-2 text-left transition-all ${
+                              dateIntent === 'FIELD'
+                                ? 'border-indigo-600 bg-indigo-50 ring-2 ring-indigo-500/15'
+                                : 'border-slate-200 bg-white hover:border-indigo-300'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-900">
+                              <MapPin className="w-3.5 h-3.5 text-indigo-600" />
+                              Saha Görevi
+                            </div>
+                            <p className="text-[10.5px] text-slate-500 mt-1 leading-snug">
+                              Bu tarihte ({fmtRange(selectedPeriod.startDate, selectedPeriod.endDate)}) diğer sahalardaki kişileri gör ve değiştir
+                            </p>
+                          </button>
+
+                          {hasStandbyRegions && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDateIntent('STANDBY');
+                                setDateFieldLocationId('');
+                                setSelectedTarget(null);
+                              }}
+                              className={`p-3 rounded-xl border-2 text-left transition-all ${
+                                dateIntent === 'STANDBY'
+                                  ? 'border-amber-500 bg-amber-50 ring-2 ring-amber-400/20'
+                                  : 'border-slate-200 bg-white hover:border-amber-300'
+                              }`}
+                            >
+                              <div className="flex items-center gap-1.5 text-xs font-bold text-amber-900">
+                                <Calendar className="w-3.5 h-3.5 text-amber-600" />
+                                Ankara Bekleme
+                              </div>
+                              <p className="text-[10.5px] text-slate-500 mt-1 leading-snug">
+                                Bu tarihte ({fmtRange(selectedPeriod.startDate, selectedPeriod.endDate)}) veya başka haftadaki beklemeleri gör
+                              </p>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDateIntent('ANKARA_ONLY');
+                              setDateFieldLocationId('');
+                              setSelectedTarget(null);
+                            }}
+                            className={`p-3 rounded-xl border-2 text-left transition-all ${
+                              dateIntent === 'ANKARA_ONLY'
+                                ? 'border-emerald-600 bg-emerald-50 ring-2 ring-emerald-500/15'
+                                : 'border-slate-200 bg-white hover:border-emerald-300'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-900">
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                              Bekleme Hariç Ankara
+                            </div>
+                            <p className="text-[10.5px] text-slate-500 mt-1 leading-snug">
+                              Ankara mesai havuzundaki uygun kişileri gör; yerine göreve gidecek kişiyi seç
+                            </p>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Shared renderer for a date-intent swap option card */}
+                      {(() => {
+                        const renderDateOptionCard = (
+                          opt: TargetOption & { canSwapCleanly: boolean; sourceWeekStatus: string },
+                          isStandbyBadge: boolean
+                        ) => (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            onClick={() => {
+                              setSelectedTarget(opt);
+                              setSelectedReturnKey('');
+                              setStep(4);
+                            }}
+                            className={`w-full text-left p-3 rounded-xl border transition-all hover:shadow-sm ${
+                              opt.canSwapCleanly
+                                ? 'bg-white border-emerald-300 hover:border-emerald-500 hover:bg-emerald-50/30'
+                                : 'bg-amber-50/40 border-amber-200 hover:border-amber-400'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[10.5px] font-bold shrink-0 ${
+                                    isStandbyBadge
+                                      ? 'bg-amber-100 text-amber-900'
+                                      : 'bg-indigo-100 text-indigo-800'
+                                  }`}
+                                >
+                                  {opt.targetLocationName}
+                                </span>
+                                <span className="text-xs font-mono font-bold text-slate-900">
+                                  {fmtRange(opt.startDate, opt.endDate)}
+                                </span>
+                                <span className="text-[10.5px] font-mono text-slate-500">
+                                  ({opt.overlapDays}G)
+                                </span>
+                                {opt.isExactMatch && (
+                                  <span className="text-[10px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 rounded">
+                                    Aynı Tarih
+                                  </span>
+                                )}
+                                {opt.targetWeekLabel && !opt.isExactMatch && (
+                                  <span className="text-[10px] text-slate-500">
+                                    · {opt.targetWeekLabel}
+                                  </span>
+                                )}
+                              </div>
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-bold shrink-0 ${
+                                  opt.canSwapCleanly
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-amber-100 text-amber-900'
+                                }`}
+                              >
+                                {opt.canSwapCleanly ? (
+                                  <>
+                                    <CheckCircle2 className="w-3 h-3" />
+                                    Değişim Uygun
+                                  </>
+                                ) : (
+                                  <>
+                                    <AlertTriangle className="w-3 h-3" />
+                                    Uyarı Var ({opt.warnings.length})
+                                  </>
+                                )}
+                              </span>
+                            </div>
+                            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                              <span className="text-slate-700">
+                                Planlı Kişi: <strong className="text-slate-900">{opt.targetPerson.name}</strong>{' '}
+                                <span className="text-slate-500">({opt.targetPerson.role})</span>
+                              </span>
+                              <span className="text-[10.5px] text-slate-500">
+                                {selectedPerson.name} bu tarihte: <strong>{opt.sourceWeekStatus}</strong>
+                              </span>
+                            </div>
+                            {opt.warnings.length > 0 && (
+                              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                {opt.warnings.map((w, i) => (
+                                  <span
+                                    key={i}
+                                    className="inline-flex items-center gap-1 text-amber-900 bg-amber-100/80 border border-amber-200 px-2 py-0.5 rounded text-[10px] font-medium"
+                                  >
+                                    <AlertTriangle className="w-2.5 h-2.5 text-amber-600 shrink-0" />
+                                    {w}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </button>
+                        );
+
+                        if (dateIntent === 'FIELD') {
+                          return (
+                            <>
+                              {/* 2A) People currently on field duty during the EXACT selected period */}
+                              <div className="space-y-2 pt-3 border-t border-slate-200">
+                                <h4 className="text-xs font-bold text-indigo-900 flex items-center justify-between">
+                                  <span>
+                                    2) Bu Tarihte ({fmtRange(selectedPeriod.startDate, selectedPeriod.endDate)}) Diğer Saha Görevlerinde Olanlar
+                                  </span>
+                                  <span className="text-[11px] font-mono text-indigo-700">
+                                    {samePeriodFieldOptions.length} kişi
+                                  </span>
+                                </h4>
+                                {samePeriodFieldOptions.length === 0 ? (
+                                  <div className="p-4 text-xs text-slate-400 border border-dashed border-slate-200 rounded-lg text-center">
+                                    Bu tarihlerde diğer saha bölgelerinde planlı personel bulunamadı.
+                                  </div>
+                                ) : (
+                                  <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                                    {samePeriodFieldOptions.map(opt => renderDateOptionCard(opt, false))}
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* 2B) Optional: Pick a DIFFERENT date in any field region */}
+                              <div className="space-y-2 pt-3 border-t border-slate-200">
+                                <h4 className="text-xs font-bold text-slate-700">
+                                  Farklı Bir Tarihteki Saha Göreviyle Değiştir (Bölge Seçin)
+                                </h4>
+                                <div className="flex flex-wrap gap-2">
+                                  {fieldRegionsForDateSwap.map(({ location, dutyCount }) => {
+                                    const active = dateFieldLocationId === location.id;
+                                    return (
+                                      <button
+                                        key={location.id}
+                                        type="button"
+                                        onClick={() => {
+                                          setDateFieldLocationId(location.id);
+                                          setSelectedTarget(null);
+                                        }}
+                                        className={`px-3 py-1.5 rounded-lg border text-xs font-bold flex items-center gap-1.5 transition-all ${
+                                          active
+                                            ? 'bg-indigo-600 text-white border-indigo-700 shadow-xs'
+                                            : 'bg-white text-slate-800 border-slate-200 hover:border-indigo-400'
+                                        }`}
+                                      >
+                                        <MapPin className="w-3.5 h-3.5" />
+                                        <span>{location.name}</span>
+                                        <span
+                                          className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                                            active
+                                              ? 'bg-white/20 text-white'
+                                              : 'bg-slate-100 text-slate-600'
+                                          }`}
+                                        >
+                                          {dutyCount}
+                                        </span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                                {Boolean(dateFieldLocationId) && (
+                                  <div className="space-y-2 pt-2">
+                                    <div className="text-[11px] font-bold text-slate-600 flex items-center justify-between">
+                                      <span>Seçili Bölgedeki Diğer Tarihler</span>
+                                      <span className="font-mono text-slate-500">
+                                        {dateIntentCalendarOptions.length} tarih
+                                      </span>
+                                    </div>
+                                    {dateIntentCalendarOptions.length === 0 ? (
+                                      <div className="p-3 text-xs text-slate-400 border border-dashed border-slate-200 rounded-lg text-center">
+                                        Bu bölgede farklı tarihte değiştirilebilir görev bulunamadı.
+                                      </div>
+                                    ) : (
+                                      <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                                        {dateIntentCalendarOptions.map(opt => renderDateOptionCard(opt, false))}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            </>
+                          );
+                        }
+
+                        if (dateIntent === 'STANDBY') {
+                          return (
+                            <>
+                              {/* 2A) Standby duties overlapping the EXACT selected period */}
+                              <div className="space-y-2 pt-3 border-t border-amber-200">
+                                <h4 className="text-xs font-bold text-amber-900 flex items-center justify-between">
+                                  <span>
+                                    2) Bu Tarihte ({fmtRange(selectedPeriod.startDate, selectedPeriod.endDate)}) Ankara Bekleme Nöbetinde Olanlar
+                                  </span>
+                                  <span className="text-[11px] font-mono text-amber-800">
+                                    {samePeriodStandbyOptions.length} kayıt
+                                  </span>
+                                </h4>
+                                {samePeriodStandbyOptions.length === 0 ? (
+                                  <div className="p-4 text-xs text-slate-400 border border-dashed border-amber-200 rounded-lg text-center">
+                                    Bu tarihlerde Ankara Bekleme nöbeti bulunamadı.
+                                  </div>
+                                ) : (
+                                  <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                                    {samePeriodStandbyOptions.map(opt => renderDateOptionCard(opt, true))}
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* 2B) Other weeks' Ankara Bekleme duties */}
+                              <div className="space-y-2 pt-3 border-t border-slate-200">
+                                <h4 className="text-xs font-bold text-slate-700 flex items-center justify-between">
+                                  <span>Farklı Bir Tarihteki Ankara Bekleme Nöbetleri</span>
+                                  <span className="text-[11px] font-mono text-slate-500">
+                                    {dateIntentCalendarOptions.length} kayıt
+                                  </span>
+                                </h4>
+                                {dateIntentCalendarOptions.length === 0 ? (
+                                  <div className="p-3 text-xs text-slate-400 border border-dashed border-slate-200 rounded-lg text-center">
+                                    Diğer haftalarda değiştirilebilir bekleme nöbeti yok.
+                                  </div>
+                                ) : (
+                                  <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                                    {dateIntentCalendarOptions.map(opt => renderDateOptionCard(opt, true))}
+                                  </div>
+                                )}
+                              </div>
+                            </>
+                          );
+                        }
+
+                        if (dateIntent === 'ANKARA_ONLY') {
+                          const pureAnkaraPool = autoReplacementCandidates.filter(
+                            c => !c.isFmiRecall && c.targetLocationName === 'Ankara Mesai'
+                          );
+                          const standbyPool = autoReplacementCandidates.filter(
+                            c => !c.isFmiRecall && c.targetLocationName === 'Ankara Bekleme'
+                          );
+                          const fmiPool = autoReplacementCandidates.filter(c => c.isFmiRecall);
+                          const renderPoolCard = (cand: TargetOption, isRecommended: boolean) => {
+                            const st = getPersonStats(cand.targetPerson.id);
+                            return (
+                              <button
+                                key={cand.key}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedTarget(cand);
+                                  setSelectedReturnKey('');
+                                  setStep(4);
+                                }}
+                                className={`w-full text-left p-3 rounded-xl border transition-all hover:shadow-sm ${
+                                  cand.isFmiRecall
+                                    ? 'bg-amber-50 border-amber-300 hover:border-amber-500'
+                                    : isRecommended
+                                    ? 'bg-emerald-50/70 border-2 border-emerald-400 hover:border-emerald-600'
+                                    : cand.targetLocationName === 'Ankara Bekleme'
+                                    ? 'bg-amber-50/40 border-amber-200 hover:border-amber-400'
+                                    : 'bg-white border-slate-200 hover:border-emerald-400 hover:bg-emerald-50/20'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span
+                                      className={`px-2 py-0.5 rounded text-[10.5px] font-bold shrink-0 ${
+                                        cand.isFmiRecall
+                                          ? 'bg-amber-200 text-amber-950'
+                                          : isRecommended
+                                          ? 'bg-emerald-600 text-white'
+                                          : cand.targetLocationName === 'Ankara Bekleme'
+                                          ? 'bg-amber-100 text-amber-900'
+                                          : 'bg-emerald-100 text-emerald-800'
+                                      }`}
+                                    >
+                                      {cand.isFmiRecall
+                                        ? "FMI'DE"
+                                        : isRecommended
+                                        ? 'ÖNERİLEN'
+                                        : cand.targetLocationName.toUpperCase()}
+                                    </span>
+                                    <span className="text-xs font-bold text-slate-900 truncate">
+                                      {cand.targetPerson.name}
+                                    </span>
+                                    <span className="text-[11px] text-slate-500 shrink-0">
+                                      ({cand.targetPerson.role})
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] font-mono text-slate-600 shrink-0">
+                                    Dış Görev: <strong className="text-indigo-700">{st.fieldDays}G ({st.fieldCount})</strong>
+                                    {st.standbyDays > 0 && (
+                                      <span>
+                                        {' '}· Bekleme: <strong className="text-amber-700">{st.standbyDays}G ({st.standbyCount})</strong>
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                {cand.warnings.length > 0 && (
+                                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                    {cand.warnings.map((w, i) => (
+                                      <span
+                                        key={i}
+                                        className="inline-flex items-center gap-1 text-amber-900 bg-amber-100/90 border border-amber-200 px-2 py-0.5 rounded text-[10px] font-medium"
+                                      >
+                                        <AlertTriangle className="w-2.5 h-2.5 text-amber-600 shrink-0" />
+                                        {w}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </button>
+                            );
+                          };
+
+                          return (
+                            <div className="space-y-3 pt-3 border-t border-slate-200">
+                              <div className="space-y-2">
+                                <h4 className="text-xs font-bold text-emerald-900 flex items-center justify-between">
+                                  <span>
+                                    2) Bekleme Hariç Ankara Mesaide Olanlar ({fmtRange(selectedPeriod.startDate, selectedPeriod.endDate)}) — Yerine Göreve Gidecek Kişiyi Seçin
+                                  </span>
+                                  <span className="text-[11px] font-mono text-emerald-700">
+                                    {pureAnkaraPool.length} kişi
+                                  </span>
+                                </h4>
+                                {pureAnkaraPool.length === 0 ? (
+                                  <div className="p-4 text-xs text-slate-400 border border-dashed border-emerald-200 rounded-lg text-center">
+                                    Bu tarih aralığında bekleme hariç tamamen boş Ankara mesai personeli yok.
+                                  </div>
+                                ) : (
+                                  <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                                    {pureAnkaraPool.map((cand, idx) => renderPoolCard(cand, idx === 0))}
+                                  </div>
+                                )}
+                              </div>
+
+                              {standbyPool.length > 0 && (
+                                <div className="space-y-2 pt-2 border-t border-amber-200">
+                                  <h4 className="text-xs font-bold text-amber-900 flex items-center justify-between">
+                                    <span>Bu Tarihte Ankara Bekleme Nöbetinde Olanlar</span>
+                                    <span className="text-[11px] font-mono text-amber-800">
+                                      {standbyPool.length} kişi
+                                    </span>
+                                  </h4>
+                                  <div className="space-y-2">
+                                    {standbyPool.map(cand => renderPoolCard(cand, false))}
+                                  </div>
+                                </div>
+                              )}
+
+                              {fmiPool.length > 0 && (
+                                <div className="space-y-2 pt-2 border-t border-amber-200">
+                                  <h4 className="text-xs font-bold text-amber-900 flex items-center justify-between bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5">
+                                    <span className="flex items-center gap-1.5">
+                                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                                      FMI Dinlenmesinde Olanlar — FMI&apos;den Çağır
+                                    </span>
+                                    <span className="text-[11px] font-mono text-amber-800">
+                                      {fmiPool.length} kişi
+                                    </span>
+                                  </h4>
+                                  <div className="space-y-2">
+                                    {fmiPool.map(cand => renderPoolCard(cand, false))}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }
+
+                        return null;
+                      })()}
                     </div>
                   )}
                 </>
@@ -1025,11 +1817,58 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                   <ShieldAlert className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
                   <div className="text-xs space-y-1.5">
                     <div className="font-bold text-amber-950 text-sm">
-                      {selectedTarget.isFmiRecall
+                      {selectedTarget.isMoveToAnkaraAuto
+                        ? 'Otomatik Yedek Atama ve Ankara Mesai Uyarısı'
+                        : selectedTarget.isFmiRecall
                         ? "FMI'den Çağırma ve Görev Değişikliği Uyarısı"
+                        : swapMode === 'DATE' && selectedPeriod.kind === 'GOREV'
+                        ? 'Tarihten Değiştirme Onay Uyarısı'
                         : 'Görev Değişikliği Onay Uyarısı'}
                     </div>
-                    {selectedTarget.isFmiRecall ? (
+                    {selectedTarget.isMoveToAnkaraAuto ? (
+                      <>
+                        <p className="text-amber-900 leading-relaxed">
+                          <strong>{selectedPerson.name}</strong>,{' '}
+                          <strong>{fmtRange(selectedPeriod.startDate, selectedPeriod.endDate)}</strong>{' '}
+                          tarihlerindeki <strong>{selectedPeriod.locationName}</strong> görevinden çıkarılarak{' '}
+                          <strong>Ankara Mesai</strong>ye alınacaktır.
+                        </p>
+                        <p className="text-amber-950 font-semibold">
+                          Boşalan <strong>{selectedPeriod.locationName}</strong> görevine otomatik olarak{' '}
+                          <strong className="underline">{selectedTarget.targetPerson.name}</strong>{' '}
+                          ({selectedTarget.targetLocationName}) yazılacaktır. Bu değişikliği onaylıyor musunuz?
+                        </p>
+                        {autoReplacementCandidates.length > 1 && (
+                          <div className="pt-2 flex flex-wrap items-center gap-2">
+                            <label className="text-[11px] font-semibold text-amber-950">
+                              Yerine atanacak kişi:
+                            </label>
+                            <select
+                              value={selectedTarget.targetPerson.id}
+                              onChange={e => {
+                                const nextOpt = autoReplacementCandidates.find(
+                                  c => c.targetPerson.id === e.target.value
+                                );
+                                if (nextOpt) {
+                                  setSelectedTarget({
+                                    ...nextOpt,
+                                    targetWeekLabel: selectedTarget.targetWeekLabel,
+                                  });
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-md border border-amber-300 bg-white text-slate-900 text-xs font-medium outline-none focus:border-indigo-500"
+                            >
+                              {autoReplacementCandidates.map(cand => (
+                                <option key={cand.key} value={cand.targetPerson.id}>
+                                  {cand.targetPerson.name} ({cand.targetPerson.role} ·{' '}
+                                  {cand.targetLocationName} · {getFieldDays(cand.targetPerson.id)}G)
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+                      </>
+                    ) : selectedTarget.isFmiRecall ? (
                       <>
                         <p className="text-amber-900 leading-relaxed">
                           <strong className="underline">{selectedTarget.targetPerson.name}</strong>{' '}
@@ -1040,6 +1879,17 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                           Onayladığınızda çakışan FMI günleri iptal edilip{' '}
                           {selectedTarget.targetPerson.name} FMI&apos;den çağrılarak{' '}
                           {selectedPeriod.locationName} görevine çekilecek, {selectedPerson.name} ise Ankara&apos;ya alınacaktır. Onaylıyor musunuz?
+                        </p>
+                      </>
+                    ) : swapMode === 'DATE' && selectedPeriod.kind === 'GOREV' ? (
+                      <>
+                        <p className="text-amber-900 leading-relaxed">
+                          Seçilen hedef tarihte (<strong>{fmtRange(selectedTarget.startDate, selectedTarget.endDate)}</strong>){' '}
+                          <strong>{selectedTarget.targetLocationName}</strong> görevinde planlanmış olan kişi:{' '}
+                          <strong className="underline">{selectedTarget.targetPerson.name}</strong>.
+                        </p>
+                        <p className="text-amber-950 font-semibold">
+                          <strong>{selectedPerson.name}</strong> ile <strong>{selectedTarget.targetPerson.name}</strong> kişilerinin görev tarihlerini ve yerlerini karşılıklı olarak değiştirmeyi onaylıyor musunuz?
                         </p>
                       </>
                     ) : (
@@ -1071,7 +1921,14 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                         {selectedPeriod.locationName}
                       </span>{' '}
                       <span className="font-mono text-slate-500">
-                        ({fmtRange(selectedTarget.startDate, selectedTarget.endDate)})
+                        ({fmtRange(
+                          swapMode === 'DATE' && selectedPeriod.kind === 'GOREV'
+                            ? selectedPeriod.startDate
+                            : selectedTarget.startDate,
+                          swapMode === 'DATE' && selectedPeriod.kind === 'GOREV'
+                            ? selectedPeriod.endDate
+                            : selectedTarget.endDate
+                        )})
                       </span>
                     </div>
                     <div>
@@ -1096,7 +1953,9 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                     <div>
                       <span className="font-bold text-slate-900">{selectedPerson.name}:</span>{' '}
                       <span className="text-emerald-700 font-semibold">
-                        {selectedTarget.targetLocationName}
+                        {selectedTarget.isMoveToAnkaraAuto
+                          ? 'Ankara Mesai'
+                          : selectedTarget.targetLocationName}
                       </span>{' '}
                       <span className="font-mono text-slate-600">
                         ({fmtRange(selectedTarget.startDate, selectedTarget.endDate)})
@@ -1110,7 +1969,14 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                         {selectedPeriod.locationName}
                       </span>{' '}
                       <span className="font-mono text-slate-600">
-                        ({fmtRange(selectedTarget.startDate, selectedTarget.endDate)})
+                        ({fmtRange(
+                          swapMode === 'DATE' && selectedPeriod.kind === 'GOREV'
+                            ? selectedPeriod.startDate
+                            : selectedTarget.startDate,
+                          swapMode === 'DATE' && selectedPeriod.kind === 'GOREV'
+                            ? selectedPeriod.endDate
+                            : selectedTarget.endDate
+                        )})
                       </span>
                     </div>
                   </div>
@@ -1324,14 +2190,37 @@ export function applyDutySwapPlan(
     }
   };
 
-  performSwapLeg(
-    payload.sourceAssignmentId,
-    payload.sourcePersonId,
-    payload.targetAssignmentId,
-    payload.targetPersonId,
-    payload.sourceStart,
-    payload.sourceEnd
-  );
+  if (payload.mode === 'DATE') {
+    if (payload.sourceAssignmentId) {
+      next = clearCollidingFmi(next, payload.targetPersonId, payload.sourceStart, payload.sourceEnd);
+      next = splitOutRange(
+        next,
+        payload.sourceAssignmentId,
+        payload.sourceStart,
+        payload.sourceEnd,
+        payload.targetPersonId
+      );
+    }
+    if (payload.targetAssignmentId) {
+      next = clearCollidingFmi(next, payload.sourcePersonId, payload.targetStart, payload.targetEnd);
+      next = splitOutRange(
+        next,
+        payload.targetAssignmentId,
+        payload.targetStart,
+        payload.targetEnd,
+        payload.sourcePersonId
+      );
+    }
+  } else {
+    performSwapLeg(
+      payload.sourceAssignmentId,
+      payload.sourcePersonId,
+      payload.targetAssignmentId,
+      payload.targetPersonId,
+      payload.sourceStart,
+      payload.sourceEnd
+    );
+  }
 
   if (payload.returnLeg) {
     performSwapLeg(

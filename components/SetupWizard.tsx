@@ -83,6 +83,7 @@ interface SetupWizardProps {
   yoklamaData?: YoklamaSyncResponse | null;
   isSyncingYoklama?: boolean;
   onSyncYoklama?: (silent?: boolean) => Promise<void> | void;
+  completedPlans?: Record<string, { completedAt: string; bell429Mode?: 'KOSUL_1' | 'KOSUL_2' }>;
 }
 
 const STEPS = [
@@ -113,7 +114,20 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
   yoklamaData,
   isSyncingYoklama = false,
   onSyncYoklama,
+  completedPlans = {},
 }) => {
+  const REQUIRED_FLEETS: Array<'AT-802' | 'T-70' | 'Bell-429'> = ['AT-802', 'T-70', 'Bell-429'];
+  const isPlanDone = (d: DepartmentType, t: PersonnelType) =>
+    Boolean(completedPlans[`${d}::${t}`]);
+  const missingFleetsFor = (t: PersonnelType) =>
+    REQUIRED_FLEETS.filter(f => !isPlanDone(f, t));
+  const isAllUnitsPilotReady = missingFleetsFor('Pilot').length === 0;
+  const isAllUnitsTechReady = missingFleetsFor('Uçuş Teknisyeni').length === 0;
+  const isAllUnitsAnyReady = isAllUnitsPilotReady || isAllUnitsTechReady;
+  const bell429PilotMode = completedPlans['Bell-429::Pilot']?.bell429Mode;
+  const bell429TechMode = completedPlans['Bell-429::Uçuş Teknisyeni']?.bell429Mode;
+  const showBell429Kosul2Notice =
+    bell429PilotMode === 'KOSUL_2' || bell429TechMode === 'KOSUL_2';
   const [step, setStep] = useState<number>(initialStep);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
@@ -550,8 +564,16 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
   };
 
   const canProceedFromStep = (currentStep: number): boolean => {
-    if (currentStep === 1) return Boolean(department);
-    if (currentStep === 2) return Boolean(personnelType);
+    if (currentStep === 1) {
+      if (!department) return false;
+      if (department === 'TÜMÜ' && !isAllUnitsAnyReady) return false;
+      return true;
+    }
+    if (currentStep === 2) {
+      if (!personnelType) return false;
+      if (department === 'TÜMÜ' && missingFleetsFor(personnelType).length > 0) return false;
+      return true;
+    }
     if (currentStep === 3) return personnel.length > 0;
     if (currentStep === 4) return locations.length > 0;
     if (currentStep === 5) {
@@ -657,12 +679,135 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
               {DEPARTMENTS.map(dept => {
                 const selected = department === dept.id;
+                const isAll = dept.id === 'TÜMÜ';
+                const disabledAll = isAll && !isAllUnitsAnyReady;
+                const fleetPilotDone = !isAll && isPlanDone(dept.id, 'Pilot');
+                const fleetTechDone = !isAll && isPlanDone(dept.id, 'Uçuş Teknisyeni');
+                const fleetBellMode =
+                  dept.id === 'Bell-429'
+                    ? completedPlans['Bell-429::Pilot']?.bell429Mode ||
+                      completedPlans['Bell-429::Uçuş Teknisyeni']?.bell429Mode
+                    : undefined;
+
+                if (isAll) {
+                  return (
+                    <div
+                      key={dept.id}
+                      onClick={() => {
+                        if (isAllUnitsAnyReady) {
+                          handleSelectDepartment('TÜMÜ');
+                          if (isAllUnitsPilotReady && !isAllUnitsTechReady) {
+                            handleSelectPersonnelType('Pilot');
+                          } else if (isAllUnitsTechReady && !isAllUnitsPilotReady) {
+                            handleSelectPersonnelType('Uçuş Teknisyeni');
+                          }
+                        }
+                      }}
+                      className={`text-left p-5 rounded-xl border transition-all flex flex-col justify-between gap-3 ${
+                        disabledAll
+                          ? 'border-slate-200 bg-slate-50/70 opacity-65 cursor-not-allowed'
+                          : selected
+                          ? 'border-indigo-600 bg-indigo-50/50 ring-2 ring-indigo-600/20 cursor-pointer'
+                          : 'border-emerald-300 bg-emerald-50/20 hover:border-indigo-400 hover:bg-indigo-50/30 cursor-pointer'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between">
+                        <div
+                          className={`p-2.5 rounded-lg ${
+                            disabledAll
+                              ? 'bg-slate-200 text-slate-400'
+                              : selected
+                              ? 'bg-indigo-600 text-white'
+                              : 'bg-emerald-600 text-white'
+                          }`}
+                        >
+                          <Plane className="w-5 h-5" />
+                        </div>
+                        {selected && isAllUnitsAnyReady ? (
+                          <span className="text-xs font-semibold text-indigo-700 flex items-center gap-1">
+                            <Check className="w-4 h-4" /> Seçildi
+                          </span>
+                        ) : disabledAll ? (
+                          <span className="text-[11px] font-semibold text-slate-500">
+                            Kilitli
+                          </span>
+                        ) : (
+                          <span className="text-[11px] font-semibold text-emerald-700">
+                            Aktif
+                          </span>
+                        )}
+                      </div>
+                      <div>
+                        <h3 className="text-lg font-bold text-slate-900">{dept.title}</h3>
+                        <p className="text-xs font-medium text-slate-600 mt-0.5">{dept.subtitle}</p>
+                        <p className="text-[11px] text-slate-500 mt-1.5 leading-relaxed">
+                          AT-802, T-70 ve Bell-429 tamamlandığında ilgili kadro için aktif olur.
+                        </p>
+                      </div>
+                      <div className="space-y-1.5 pt-2 border-t border-slate-200/80">
+                        <button
+                          type="button"
+                          disabled={!isAllUnitsPilotReady}
+                          onClick={e => {
+                            e.stopPropagation();
+                            if (!isAllUnitsPilotReady) return;
+                            handleSelectDepartment('TÜMÜ');
+                            handleSelectPersonnelType('Pilot');
+                            setStep(3);
+                          }}
+                          className={`w-full px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center justify-between border transition-colors ${
+                            isAllUnitsPilotReady
+                              ? 'bg-emerald-600 text-white border-emerald-700 hover:bg-emerald-700 cursor-pointer'
+                              : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                          }`}
+                        >
+                          <span>Tüm Birimler · Pilot</span>
+                          <span className="font-mono">
+                            {isAllUnitsPilotReady
+                              ? 'Hazır ✓'
+                              : `${3 - missingFleetsFor('Pilot').length}/3`}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!isAllUnitsTechReady}
+                          onClick={e => {
+                            e.stopPropagation();
+                            if (!isAllUnitsTechReady) return;
+                            handleSelectDepartment('TÜMÜ');
+                            handleSelectPersonnelType('Uçuş Teknisyeni');
+                            setStep(3);
+                          }}
+                          className={`w-full px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center justify-between border transition-colors ${
+                            isAllUnitsTechReady
+                              ? 'bg-indigo-600 text-white border-indigo-700 hover:bg-indigo-700 cursor-pointer'
+                              : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                          }`}
+                        >
+                          <span>Tüm Birimler · Teknisyen</span>
+                          <span className="font-mono">
+                            {isAllUnitsTechReady
+                              ? 'Hazır ✓'
+                              : `${3 - missingFleetsFor('Uçuş Teknisyeni').length}/3`}
+                          </span>
+                        </button>
+                        {showBell429Kosul2Notice && (
+                          <div className="mt-1 px-2 py-1 rounded bg-amber-100 border border-amber-300 text-amber-950 text-[10.5px] font-bold flex items-center gap-1">
+                            <AlertCircle className="w-3 h-3 text-amber-700 shrink-0" />
+                            <span>Bell-429 Koşul 2&apos;ye göre hazırlanmıştır</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                }
+
                 return (
                   <button
                     key={dept.id}
                     type="button"
                     onClick={() => handleSelectDepartment(dept.id)}
-                    className={`text-left p-6 rounded-xl border transition-all flex flex-col justify-between gap-4 ${
+                    className={`text-left p-5 rounded-xl border transition-all flex flex-col justify-between gap-3 ${
                       selected
                         ? 'border-indigo-600 bg-indigo-50/50 ring-2 ring-indigo-600/20'
                         : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/50'
@@ -686,6 +831,31 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                       <h3 className="text-lg font-bold text-slate-900">{dept.title}</h3>
                       <p className="text-xs font-medium text-slate-600 mt-0.5">{dept.subtitle}</p>
                       <p className="text-xs text-slate-500 mt-2 leading-relaxed">{dept.description}</p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 text-[10.5px] font-semibold">
+                      <span
+                        className={`px-2 py-0.5 rounded border ${
+                          fleetPilotDone
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : 'bg-slate-50 text-slate-400 border-slate-200'
+                        }`}
+                      >
+                        Pilot {fleetPilotDone ? '✓' : '○'}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded border ${
+                          fleetTechDone
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : 'bg-slate-50 text-slate-400 border-slate-200'
+                        }`}
+                      >
+                        Tek. {fleetTechDone ? '✓' : '○'}
+                      </span>
+                      {fleetBellMode === 'KOSUL_2' && (
+                        <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300">
+                          Koşul 2
+                        </span>
+                      )}
                     </div>
                   </button>
                 );
@@ -711,13 +881,18 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
               {PERSONNEL_TYPES.map(type => {
                 const selected = personnelType === type.id;
                 const roleList = Object.keys(getRoleDefinitions(type.id));
+                const missing = activeDept === 'TÜMÜ' ? missingFleetsFor(type.id) : [];
+                const isLocked = missing.length > 0;
                 return (
                   <button
                     key={type.id}
                     type="button"
-                    onClick={() => handleSelectPersonnelType(type.id)}
+                    disabled={isLocked}
+                    onClick={() => !isLocked && handleSelectPersonnelType(type.id)}
                     className={`text-left p-6 rounded-xl border transition-all flex flex-col justify-between gap-4 ${
-                      selected
+                      isLocked
+                        ? 'border-slate-200 bg-slate-50/70 opacity-60 cursor-not-allowed'
+                        : selected
                         ? 'border-indigo-600 bg-indigo-50/50 ring-2 ring-indigo-600/20'
                         : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/50'
                     }`}
@@ -725,16 +900,24 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                     <div className="flex items-start justify-between">
                       <div
                         className={`p-2.5 rounded-lg ${
-                          selected ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700'
+                          isLocked
+                            ? 'bg-slate-200 text-slate-400'
+                            : selected
+                            ? 'bg-indigo-600 text-white'
+                            : 'bg-slate-100 text-slate-700'
                         }`}
                       >
                         <Users className="w-5 h-5" />
                       </div>
-                      {selected && (
+                      {isLocked ? (
+                        <span className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded">
+                          Eksik: {missing.join(', ')}
+                        </span>
+                      ) : selected ? (
                         <span className="text-xs font-semibold text-indigo-700 flex items-center gap-1">
                           <Check className="w-4 h-4" /> Seçildi
                         </span>
-                      )}
+                      ) : null}
                     </div>
                     <div>
                       <h3 className="text-lg font-bold text-slate-900">{type.title}</h3>
@@ -743,6 +926,13 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                         <span className="font-semibold text-slate-700">Tanımlı Görevler: </span>
                         {roleList.join(' · ')}
                       </div>
+                      {activeDept === 'TÜMÜ' &&
+                        ((type.id === 'Pilot' && bell429PilotMode === 'KOSUL_2') ||
+                          (type.id === 'Uçuş Teknisyeni' && bell429TechMode === 'KOSUL_2')) && (
+                          <div className="mt-2 px-2.5 py-1 rounded bg-amber-100 border border-amber-300 text-amber-950 text-[11px] font-bold">
+                            Bell-429 Koşul 2&apos;ye göre hazırlanmıştır
+                          </div>
+                        )}
                     </div>
                   </button>
                 );
@@ -1508,7 +1698,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                     <strong className="block text-slate-900">
                       İkincil Görevlilerde En Az 1 Kişi Ankara Mesai Şartı
                     </strong>
-                    Düz pilot / teknisyen dışındaki rollerde (Başpilot, Müdür, Harekat ve Kalite, Daire Bşk. Yrd., Tip Şefi vb.) her gün en az 1 kişi Ankara mesaide bırakılır.
+                    Düz pilot / teknisyen dışındaki rollerde (Başpilot, Müdür, Harekat, Kalite, Daire Bşk. Yrd., Tip Şefi vb.) her gün en az 1 kişi Ankara mesaide bırakılır.
                   </span>
                 </label>
 
@@ -1607,7 +1797,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                           ? 'Koşul 2 — Bölge Yerleşik Pilot Bindirme Devri'
                           : 'Koşul 2 — Bölge Yerleşik Teknisyen + 5 Gün Destekleme',
                         desc: isPilot
-                          ? 'Muğla-Ula (Hakan Kozlu, Bilge Erdoğan), İzmir (Gürhan Aydın, Serhat İvecan) ve Antalya (Yücel Kıvrak, Adem Bilgin) pilotları bindirme kuralı ile çalışır: ilk kişi 1 hafta, diğer kişi 2 hafta görev yapar; sonrasında 2 haftalık periyotlarla birbirini değiştirir.'
+                          ? 'Muğla-Ula (Hakan Kozlu, Bilge Erdoğan), İzmir (Gürhan Aydın, Serhat İvecan) ve Antalya (Yücel Kıvrak, Adem Bilgin) pilotları bindirmeli açılır: ilk pilot 1 hafta, ikinci pilot 2 hafta görev yapar; ikisi de görev sonrası FMI → Salı/Çarşamba Ankara Mesai → Perşembe başlayan 1 hafta Ankara Bekleme yapıp 2 haftalık görevle geri döner.'
                           : 'Dursun Şimşek (Antalya) ve Ümit Naillioğlu (İzmir) 2 hafta görev yapar, ardından 5 gün FMI dinlenmesine geçtiklerinde Ankara’dan çıkan diğer Bell-429 teknisyeni 5 günlük destekleme görevi yapar.',
                       },
                     ]

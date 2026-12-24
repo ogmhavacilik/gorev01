@@ -30,7 +30,24 @@ import {
   reconcilePersonnelWithYoklama,
 } from './services/yoklamaService';
 
+export interface CompletedPlanEntry {
+  completedAt: string;
+  bell429Mode?: 'KOSUL_1' | 'KOSUL_2';
+}
+
+const COMPLETED_PLANS_STORAGE_KEY = 'ogm_completed_plans_v1';
 const makeRosterKey = (dept: DepartmentType, pType: PersonnelType) => `${dept}::${pType}`;
+
+const loadCompletedPlans = (): Record<string, CompletedPlanEntry> => {
+  try {
+    const raw = window.localStorage.getItem(COMPLETED_PLANS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+};
 
 const buildInitialRosterMap = (): Record<string, Personnel[]> => {
   const depts: DepartmentType[] = ['AT-802', 'T-70', 'Bell-429', 'TÜMÜ'];
@@ -53,6 +70,33 @@ const App: React.FC = () => {
   const [rosterMap, setRosterMap] = useState<Record<string, Personnel[]>>(buildInitialRosterMap);
   const [locations, setLocations] = useState<Location[]>(() => getRegionsForDepartment('AT-802', 'Pilot'));
   const [conditions, setConditions] = useState<PlanningConditions>(DEFAULT_CONDITIONS);
+  const [completedPlans, setCompletedPlans] = useState<Record<string, CompletedPlanEntry>>(
+    () => loadCompletedPlans()
+  );
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(COMPLETED_PLANS_STORAGE_KEY, JSON.stringify(completedPlans));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [completedPlans]);
+
+  const markPlanCompleted = useCallback(
+    (dept: DepartmentType, pType: PersonnelType, usedConditions: PlanningConditions) => {
+      const key = makeRosterKey(dept, pType);
+      setCompletedPlans(prev => ({
+        ...prev,
+        [key]: {
+          completedAt: new Date().toISOString(),
+          ...(dept === 'Bell-429'
+            ? { bell429Mode: usedConditions.bell429PilotConditionMode || 'KOSUL_1' }
+            : {}),
+        },
+      }));
+    },
+    []
+  );
 
   const activeDepartment = department || 'AT-802';
   const activePersonnelType = personnelType || 'Pilot';
@@ -248,6 +292,7 @@ const App: React.FC = () => {
         }
       );
       setSchedule(generatedRoster);
+      markPlanCompleted(dept, pType, finalConditions);
       setViewMode('workspace');
       setActiveTab('roster');
       setSuccessMsg(`${dept} ${pType} görev çizelgesi oluşturuldu.`);
@@ -297,6 +342,7 @@ const App: React.FC = () => {
       );
       setSchedule(generatedRoster);
       if (generatedRoster.length > 0) {
+        markPlanCompleted(activeDept, activeType, activeConds);
         setActiveTab('roster');
         setSuccessMsg('Görev çizelgesi güncellendi.');
       }
@@ -587,6 +633,7 @@ const App: React.FC = () => {
             yoklamaData={yoklamaData}
             isSyncingYoklama={isSyncingYoklama}
             onSyncYoklama={handleSyncYoklama}
+            completedPlans={completedPlans}
           />
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -645,6 +692,15 @@ const App: React.FC = () => {
                   personnel={personnel}
                   onSwapAssignments={handleSwapAssignments}
                   onApplySwapPlan={handleApplySwapPlan}
+                  effectiveBell429Mode={
+                    activeDepartment === 'Bell-429'
+                      ? conditions.bell429PilotConditionMode || 'KOSUL_1'
+                      : activeDepartment === 'TÜMÜ'
+                      ? completedPlans[makeRosterKey('Bell-429', activePersonnelType)]?.bell429Mode ||
+                        conditions.bell429PilotConditionMode ||
+                        'KOSUL_1'
+                      : undefined
+                  }
                 />
               ) : (
                 <Dashboard
@@ -655,6 +711,15 @@ const App: React.FC = () => {
                   assignments={schedule}
                   personnel={personnel}
                   fmiPostponements={fmiPostponements}
+                  effectiveBell429Mode={
+                    activeDepartment === 'Bell-429'
+                      ? conditions.bell429PilotConditionMode || 'KOSUL_1'
+                      : activeDepartment === 'TÜMÜ'
+                      ? completedPlans[makeRosterKey('Bell-429', activePersonnelType)]?.bell429Mode ||
+                        conditions.bell429PilotConditionMode ||
+                        'KOSUL_1'
+                      : undefined
+                  }
                 />
               )}
             </div>

@@ -58,13 +58,15 @@ const mapExternalRole = (
       return 'Daire Başkan Yardımcısı';
     }
     if (lower.includes('müdür') || lower.includes('mudur')) return 'Müdür';
+    if (lower.includes('kalite')) {
+      return 'Kalite';
+    }
     if (
       lower.includes('harekat') ||
       lower.includes('haraket') ||
-      lower.includes('kalite') ||
       lower.includes('idari')
     ) {
-      return 'Harekat ve Kalite';
+      return 'Harekat';
     }
     if (
       lower.includes('başpilot') ||

@@ -57,7 +57,7 @@ export const PERSONNEL_TYPES: Array<{
   {
     id: 'Pilot',
     title: 'Pilot',
-    description: 'Müdür, Harekat ve Kalite, Daire Başkan Yardımcısı, Başpilot, Kaptan Pilot ve İkinci Pilot kadrosu'
+    description: 'Müdür, Harekat, Kalite, Daire Başkan Yardımcısı, Başpilot, Kaptan Pilot ve İkinci Pilot kadrosu'
   },
   {
     id: 'Uçuş Teknisyeni',
@@ -69,7 +69,8 @@ export const PERSONNEL_TYPES: Array<{
 export const PILOT_ROLE_DEFINITIONS: Record<string, RoleDefinition> = {
   'Daire Başkan Yardımcısı': { duty: 0.5, ankara: 1.5, exp: 'N/F' },
   'Müdür': { duty: 0.5, ankara: 1.5, exp: 'N/F' },
-  'Harekat ve Kalite': { duty: 0.6, ankara: 1.4, exp: 'N/F' },
+  'Harekat': { duty: 0.8, ankara: 1.2, exp: 'N/F' },
+  'Kalite': { duty: 0.7, ankara: 1.3, exp: 'N/F' },
   'Başpilot': { duty: 0.5, ankara: 1.5, exp: 'N/F' },
   'Öğrenci Pilot': { duty: 1.0, ankara: 1.0, exp: 'N/F' },
   'Kaptan Pilot (T)': { duty: 1.0, ankara: 1.0, exp: 'Tecrübeli' },
@@ -101,19 +102,9 @@ export const TECH_MAINTENANCE_ROLES = new Set<string>([
 
 export const getRoleDefinitions = (
   personnelType: PersonnelType,
-  department?: DepartmentType
+  _department?: DepartmentType
 ): Record<string, RoleDefinition> => {
   if (personnelType === 'Pilot') {
-    if (department === 'Bell-429') {
-      return {
-        ...PILOT_ROLE_DEFINITIONS,
-        'Harekat ve Kalite': {
-          ...PILOT_ROLE_DEFINITIONS['Harekat ve Kalite'],
-          duty: 0.8,
-          ankara: 1.2,
-        },
-      };
-    }
     return PILOT_ROLE_DEFINITIONS;
   }
   return TECHNICIAN_ROLE_DEFINITIONS;
@@ -130,7 +121,8 @@ export const ROLE_COLORS: Record<string, string> = {
   // Pilot rolleri
   'Daire Başkan Yardımcısı': 'bg-rose-100 text-rose-800 border-rose-200',
   'Müdür': 'bg-indigo-100 text-indigo-800 border-indigo-200',
-  'Harekat ve Kalite': 'bg-amber-100 text-amber-800 border-amber-200',
+  'Harekat': 'bg-amber-100 text-amber-800 border-amber-200',
+  'Kalite': 'bg-teal-100 text-teal-800 border-teal-200',
   'Başpilot': 'bg-cyan-100 text-cyan-800 border-cyan-200',
   'Öğrenci Pilot': 'bg-sky-100 text-sky-800 border-sky-200',
   'Kaptan Pilot (T)': 'bg-slate-100 text-slate-700 border-slate-200',
@@ -473,6 +465,30 @@ export const resolvePersonnelUnit = (person: {
   return 'Diğer';
 };
 
+export const getBell429TasraCityRank = (person: { name?: string; fullName?: string }): number => {
+  const upper = (person.name || person.fullName || '').toLocaleUpperCase('tr');
+  if (
+    upper.includes('MUĞLA-ULA') ||
+    upper.includes('MUGLA-ULA') ||
+    upper.includes('MUĞLA - ULA') ||
+    upper.includes('(MUĞLA') ||
+    upper.includes('(MUGLA') ||
+    upper.includes('(ULA)')
+  ) {
+    return 0; // Muğla
+  }
+  if (upper.includes('(İZMİR') || upper.includes('(IZMIR')) {
+    return 1; // İzmir
+  }
+  if (upper.includes('(ANTALYA')) {
+    return 2; // Antalya
+  }
+  return 99;
+};
+
+export const isBell429TasraPerson = (person: { name?: string; fullName?: string }): boolean =>
+  getBell429TasraCityRank(person) < 99;
+
 export const normalizeBell429Pilot = (
   person: Personnel,
   personnelType: PersonnelType,
@@ -656,13 +672,15 @@ export const mapExternalTitleToRole = (
       return 'Daire Başkan Yardımcısı';
     }
     if (lower.includes('müdür') || lower.includes('mudur')) return 'Müdür';
+    if (lower.includes('kalite')) {
+      return 'Kalite';
+    }
     if (
       lower.includes('harekat') ||
       lower.includes('haraket') ||
-      lower.includes('kalite') ||
       lower.includes('idari')
     ) {
-      return 'Harekat ve Kalite';
+      return 'Harekat';
     }
     if (lower.includes('başpilot') || lower.includes('baspilot') || lower.includes('şef') || lower.includes('sef')) {
       return 'Başpilot';
