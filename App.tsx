@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Calendar as CalendarIcon, List, BarChart3, SlidersHorizontal } from 'lucide-react';
+import { Calendar as CalendarIcon, List, BarChart3, SlidersHorizontal, RotateCcw, AlertTriangle } from 'lucide-react';
 import ConfigurationForm from './components/TaskForm';
 import ScheduleView from './components/ScheduleView';
 import Dashboard from './components/Dashboard';
@@ -38,17 +38,6 @@ export interface CompletedPlanEntry {
 const COMPLETED_PLANS_STORAGE_KEY = 'ogm_completed_plans_v1';
 const makeRosterKey = (dept: DepartmentType, pType: PersonnelType) => `${dept}::${pType}`;
 
-const loadCompletedPlans = (): Record<string, CompletedPlanEntry> => {
-  try {
-    const raw = window.localStorage.getItem(COMPLETED_PLANS_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
-};
-
 const buildInitialRosterMap = (): Record<string, Personnel[]> => {
   const depts: DepartmentType[] = ['AT-802', 'T-70', 'Bell-429', 'TÜMÜ'];
   const types: PersonnelType[] = ['Pilot', 'Uçuş Teknisyeni'];
@@ -70,17 +59,17 @@ const App: React.FC = () => {
   const [rosterMap, setRosterMap] = useState<Record<string, Personnel[]>>(buildInitialRosterMap);
   const [locations, setLocations] = useState<Location[]>(() => getRegionsForDepartment('AT-802', 'Pilot'));
   const [conditions, setConditions] = useState<PlanningConditions>(DEFAULT_CONDITIONS);
-  const [completedPlans, setCompletedPlans] = useState<Record<string, CompletedPlanEntry>>(
-    () => loadCompletedPlans()
-  );
+  const [completedPlans, setCompletedPlans] = useState<Record<string, CompletedPlanEntry>>({});
+  const [showReloadConfirmModal, setShowReloadConfirmModal] = useState(false);
 
+  // Sayfa yenilendiğinde önceki önbellek kayıtlarını temizle (planlamalar yalnızca sayfa açık kaldığı sürece tutulur)
   useEffect(() => {
     try {
-      window.localStorage.setItem(COMPLETED_PLANS_STORAGE_KEY, JSON.stringify(completedPlans));
+      window.localStorage.removeItem(COMPLETED_PLANS_STORAGE_KEY);
     } catch {
-      // ignore storage quota errors
+      // ignore storage errors
     }
-  }, [completedPlans]);
+  }, []);
 
   const markPlanCompleted = useCallback(
     (dept: DepartmentType, pType: PersonnelType, usedConditions: PlanningConditions) => {
@@ -130,6 +119,50 @@ const App: React.FC = () => {
 
   const rosterMapRef = useRef<Record<string, Personnel[]>>(rosterMap);
   rosterMapRef.current = rosterMap;
+
+  const hasActivePlans = Object.keys(completedPlans).length > 0 || schedule.length > 0;
+  const allowUnloadRef = useRef(false);
+
+  useEffect(() => {
+    if (!hasActivePlans) return;
+
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (allowUnloadRef.current) return;
+      e.preventDefault();
+      e.returnValue = 'Var olan planlamalar temizlenecektir. Onaylıyor musunuz?';
+      return e.returnValue;
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const isF5 = e.key === 'F5';
+      const isCtrlR = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r';
+      if (isF5 || isCtrlR) {
+        e.preventDefault();
+        setShowReloadConfirmModal(true);
+      }
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [hasActivePlans]);
+
+  const handleConfirmResetAndReload = useCallback(() => {
+    allowUnloadRef.current = true;
+    try {
+      window.localStorage.removeItem(COMPLETED_PLANS_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    setCompletedPlans({});
+    setSchedule([]);
+    setFmiPostponements([]);
+    setShowReloadConfirmModal(false);
+    window.location.reload();
+  }, []);
 
   useEffect(() => {
     if (successMsg) {
@@ -564,7 +597,18 @@ const App: React.FC = () => {
             </button>
           </nav>
 
-          <div className="shrink-0">
+          <div className="shrink-0 flex items-center gap-2">
+            {hasActivePlans && (
+              <button
+                type="button"
+                onClick={() => setShowReloadConfirmModal(true)}
+                className="px-3 py-2 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                title="Mevcut planlamaları temizle ve sayfayı yenile"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Sıfırla
+              </button>
+            )}
             {viewMode === 'workspace' ? (
               <button
                 type="button"
@@ -726,6 +770,43 @@ const App: React.FC = () => {
           </div>
         )}
       </main>
+
+      {/* Sayfa Yenileme / Planlama Sıfırlama Onay Modalı */}
+      {showReloadConfirmModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="p-5 flex items-start gap-3">
+              <div className="p-2.5 rounded-xl bg-amber-100 text-amber-700 shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="space-y-1.5">
+                <h3 className="text-sm font-bold text-slate-900">
+                  Var olan planlamalar temizlenecektir
+                </h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Sayfayı yenilediğinizde şu ana kadar oluşturulan mevcut planlamaların tamamı sıfırlanacaktır. Onaylıyor musunuz?
+                </p>
+              </div>
+            </div>
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowReloadConfirmModal(false)}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors"
+              >
+                Hayır, Kal
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmResetAndReload}
+                className="px-4 py-2 text-xs font-bold text-white bg-amber-600 rounded-lg hover:bg-amber-700 transition-colors"
+              >
+                Evet, Yenile ve Sıfırla
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
