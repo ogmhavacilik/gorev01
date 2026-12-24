@@ -123,10 +123,8 @@ const Dashboard: React.FC<DashboardProps> = ({
   const isAllUnits = department === 'TÜMÜ';
   const deptDisplayLabel = isAllUnits ? 'Tüm Birimler' : department;
   const hasBell429Context =
-    department === 'Bell-429' ||
-    department === 'TÜMÜ' ||
-    locations.some(isBell429StandbyRegion);
-  const ankaraLabel = hasBell429Context ? 'Bekleme Hariç Ankara Mesai' : 'Ankara Mesai';
+    department === 'Bell-429' || department === 'TÜMÜ';
+  const ankaraLabel = 'Ankara Mesai';
   const standbyBarLabel = 'Ankara 1/2 Bekleme';
   const supportBarLabel = 'Bell-429 Dış Görev Destekleme';
 
@@ -219,6 +217,7 @@ const Dashboard: React.FC<DashboardProps> = ({
         a =>
           a.type === 'GOREV' &&
           hasBell429Context &&
+          (department === 'Bell-429' || resolvePersonnelUnit({ id: p.id, fullName: p.name }) === 'Bell-429') &&
           a.locationId &&
           isBell429StandbyRegion({ id: a.locationId })
       );
@@ -444,17 +443,7 @@ const Dashboard: React.FC<DashboardProps> = ({
       const unitFieldLocations = fieldLocations.filter(
         l => nativeIds.has(l.id) || assignedIds.has(l.id)
       );
-      const unitHasStandby =
-        hasStandbyLocations &&
-        (g.unit === 'Bell-429' ||
-          unitPersonnel.some(p =>
-            p.assignments.some(
-              a =>
-                a.type === 'GOREV' &&
-                a.locationId &&
-                isBell429StandbyRegion({ id: a.locationId })
-            )
-          ));
+      const unitHasStandby = hasStandbyLocations && g.unit === 'Bell-429';
       const unitWeeklyPlanRows = buildWeeklyPlanRows({
         allDates,
         personnel: unitPersonnel,
@@ -630,7 +619,7 @@ const Dashboard: React.FC<DashboardProps> = ({
             ? standbyBarLabel
             : isSupport
             ? supportBarLabel
-            : 'Saha Görevi',
+            : 'Dış Görev',
         kindCode: a.type === 'FMI' ? 'FMI' : isStandby ? 'STANDBY' : isSupport ? 'SUPPORT' : 'FIELD',
         regionName: loc ? loc.name : a.type === 'FMI' ? 'FMI' : ankaraLabel,
         dateRangeText: formatDateRange(a.startDate, a.endDate),
@@ -726,7 +715,7 @@ const Dashboard: React.FC<DashboardProps> = ({
             <div className="text-xl font-bold text-indigo-700 font-mono tabular-nums mt-1">
               {avgStandardDuty} Gün
             </div>
-            <div className="text-xs text-slate-500 mt-1">Saha görevi ortalaması</div>
+            <div className="text-xs text-slate-500 mt-1">Dış görev ortalaması</div>
           </div>
           <div className="p-4 rounded-lg bg-slate-50 border border-slate-200">
             <div className="text-xs text-slate-500">Özel Rol (&lt; 1.0) Ort.</div>
@@ -916,7 +905,7 @@ const Dashboard: React.FC<DashboardProps> = ({
                     colSpan={2}
                     className="py-1.5 px-2 border border-slate-300 text-center font-bold bg-indigo-100/80 text-indigo-950 whitespace-nowrap"
                   >
-                    Toplam Saha Görevi
+                    Toplam Dış Görev
                   </th>
                   {hasSupportDuties && (
                     <th
@@ -1283,7 +1272,7 @@ const Dashboard: React.FC<DashboardProps> = ({
                           </p>
                           <div className="space-y-1 font-mono tabular-nums">
                             <div className="flex justify-between gap-4 font-semibold text-indigo-600">
-                              <span>Saha Görevi:</span>
+                              <span>Dış Görev:</span>
                               <span>
                                 {data.dutyDays} Gün ({data.dutyPeriods} Periyot)
                               </span>
@@ -1330,7 +1319,7 @@ const Dashboard: React.FC<DashboardProps> = ({
                   dataKey="dutyDays"
                   stackId="a"
                   fill="#4f46e5"
-                  name="Saha Görev Günü"
+                  name="Dış Görev Günü"
                   cursor="pointer"
                   onClick={handleBarSelect}
                 />
@@ -1385,7 +1374,7 @@ const Dashboard: React.FC<DashboardProps> = ({
                     <tr>
                       <th className="py-2 px-2.5 border border-slate-200 text-center font-bold">Birim</th>
                       <th className="py-2 px-3 border border-slate-200 text-left font-bold">Personel Adı</th>
-                      <th className="py-2 px-2.5 border border-slate-200 text-right font-bold bg-indigo-50 text-indigo-900">Saha Görev Günü</th>
+                      <th className="py-2 px-2.5 border border-slate-200 text-right font-bold bg-indigo-50 text-indigo-900">Dış Görev Günü</th>
                       {hasSupportDuties && (
                         <th className="py-2 px-2.5 border border-slate-200 text-right font-bold bg-cyan-50 text-cyan-900">{supportBarLabel}</th>
                       )}
@@ -1465,7 +1454,7 @@ const Dashboard: React.FC<DashboardProps> = ({
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Saha Görevi:{' '}
+                  Dış Görev:{' '}
                   <strong className="text-indigo-700 font-mono">
                     {selectedPersonData.dutyDays} Gün
                   </strong>{' '}
@@ -1622,7 +1611,7 @@ const Dashboard: React.FC<DashboardProps> = ({
                       typeLabel = `${loc ? loc.name : 'Destek'} · Dış Görev Destekleme`;
                     } else if (a.type === 'GOREV') {
                       badgeColor = 'bg-indigo-100 text-indigo-800 border-indigo-200';
-                      typeLabel = loc ? loc.name : 'Saha Görevi';
+                      typeLabel = loc ? loc.name : 'Dış Görev';
                     }
 
                     return (
@@ -1827,7 +1816,9 @@ const Dashboard: React.FC<DashboardProps> = ({
         const renderGridCard = (
           cardTitle: string,
           unitPersonnel: typeof personnelRowsOrdered,
-          keyPrefix: string
+          keyPrefix: string,
+          showStandbyLegend: boolean,
+          showSupportLegend: boolean
         ) => {
           if (unitPersonnel.length === 0) return null;
           const dailyFieldCounts = new Array<number>(allDates.length).fill(0);
@@ -1950,7 +1941,12 @@ const Dashboard: React.FC<DashboardProps> = ({
                   </h3>
                 </div>
                 <span className="text-[11px] text-slate-600">
-                  AB1/AB2: Ankara Bekleme · * : {supportBarLabel} · FMI: Dinlenme · · : {ankaraLabel}
+                  {[
+                    ...(showStandbyLegend ? ['AB1/AB2: Ankara Bekleme'] : []),
+                    ...(showSupportLegend ? [`* : ${supportBarLabel}`] : []),
+                    'FMI: Dinlenme',
+                    `· : ${ankaraLabel}`,
+                  ].join(' · ')}
                 </span>
               </div>
 
@@ -2160,7 +2156,9 @@ const Dashboard: React.FC<DashboardProps> = ({
                 renderGridCard(
                   `Sayfa 4 · ${sec.unit} · Program Takvimi (Sezonluk Günlük Grid)`,
                   sec.unitPersonnel,
-                  `grid-unit-${sec.unit}`
+                  `grid-unit-${sec.unit}`,
+                  sec.unitHasStandby,
+                  hasSupportDuties && sec.unit === 'Bell-429'
                 )
               )}
             </div>
@@ -2170,7 +2168,9 @@ const Dashboard: React.FC<DashboardProps> = ({
         return renderGridCard(
           'Sayfa 4 · Program Takvimi (Sezonluk Günlük Grid)',
           personnelRowsOrdered,
-          'grid-single'
+          'grid-single',
+          hasStandbyLocations,
+          hasSupportDuties && department === 'Bell-429'
         );
       })()}
 

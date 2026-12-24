@@ -811,65 +811,31 @@ export const generateClosedLoopRoster = async (
         };
 
         if (count >= 2) {
-          // İki bölge pilotu aynı döngüyü 1 hafta kaydırmalı (bindirmeli) yürütür:
-          // - p1: 1 hafta görev -> FMI -> Sal/Çar Ankara Mesai -> Perşembe 7G Ankara Bekleme -> 2 hafta görev -> ...
-          // - p2: 2 hafta görev -> FMI -> Sal/Çar Ankara Mesai -> Perşembe 7G Ankara Bekleme -> 2 hafta görev -> ...
-          const localCoverageByDay = new Map<string, number>();
-          const markLocalSeg = (p: Personnel, s: string, e: string) => {
-            assignFixedLocalSegmentOrFallback(p, loc, locIdx, s, e);
-            for (const d of dateRange(s, e)) {
-              localCoverageByDay.set(d, (localCoverageByDay.get(d) || 0) + 1);
-            }
-          };
+          // Taşradaki iki pilottan her zaman en az 1'i bölgede olmak zorundadır (birbirlerinden teslim alırlar):
+          // - 1. Hafta: p1 (1 hafta) + p2 (2 haftalık açılışın 1. haftası)
+          // - 2. Hafta: p2 görevde; p1 FMI -> Sal/Çar Ankara Mesai
+          // - 3–4. Hafta: p1 (2 hafta) p2'den devralır; p2 FMI -> Sal/Çar Mesai -> Perşembe 7G Ankara Bekleme
+          // - 5–6. Hafta: p2 (2 hafta) p1'den devralır; p1 FMI -> Sal/Çar Mesai -> Perşembe 7G Ankara Bekleme
+          // - 2. koltuk (2. haftadan itibaren): Ankara pilotları kesintisiz 14 günlük nöbetlerle tamamlar
+          const seat1OpeningEnd = minDateStr(addDays(firstDutyStart, locRotDays - 1), seasonEnd);
+          assignFixedLocalSegmentOrFallback(p2, loc, locIdx, firstDutyStart, seat1OpeningEnd);
 
-          let p1Cursor = firstDutyStart;
-          let p1Cycle = 0;
-          while (p1Cursor <= seasonEnd) {
-            const dur = p1Cycle === 0 ? firstShortDays : locRotDays;
-            const segEnd = minDateStr(addDays(p1Cursor, dur - 1), seasonEnd);
-            markLocalSeg(p1, p1Cursor, segEnd);
-            p1Cursor = getNextPostStandbyDutyStart(segEnd);
-            p1Cycle += 1;
+          let seat1Cursor = addDays(seat1OpeningEnd, 1);
+          let turn = 1;
+          while (seat1Cursor <= seasonEnd) {
+            const currentLocal = turn % 2 === 1 ? p1 : p2;
+            const segEnd = minDateStr(addDays(seat1Cursor, locRotDays - 1), seasonEnd);
+            assignFixedLocalSegmentOrFallback(currentLocal, loc, locIdx, seat1Cursor, segEnd);
+            seat1Cursor = addDays(segEnd, 1);
+            turn += 1;
           }
 
-          let p2Cursor = firstDutyStart;
-          while (p2Cursor <= seasonEnd) {
-            const segEnd = minDateStr(addDays(p2Cursor, locRotDays - 1), seasonEnd);
-            markLocalSeg(p2, p2Cursor, segEnd);
-            p2Cursor = getNextPostStandbyDutyStart(segEnd);
-          }
+          const seat2OpeningEnd = minDateStr(addDays(firstDutyStart, firstShortDays - 1), seasonEnd);
+          assignFixedLocalSegmentOrFallback(p1, loc, locIdx, firstDutyStart, seat2OpeningEnd);
 
-          // Kalan günlük 2 kişilik kontenjan boşluklarını Ankara pilotları ile en fazla 2 haftalık (locRotDays) dalgalar halinde doldur
-          const remainingByDay = new Map<string, number>();
-          for (const d of dateRange(firstDutyStart, seasonEnd)) {
-            const rem = Math.max(0, 2 - (localCoverageByDay.get(d) || 0));
-            if (rem > 0) remainingByDay.set(d, rem);
-          }
-
-          for (const d of dateRange(firstDutyStart, seasonEnd)) {
-            while ((remainingByDay.get(d) || 0) > 0) {
-              let segEnd = d;
-              const maxEnd = minDateStr(addDays(d, locRotDays - 1), seasonEnd);
-              let cursor = addDays(d, 1);
-              while (cursor <= maxEnd && (remainingByDay.get(cursor) || 0) > 0) {
-                segEnd = cursor;
-                cursor = addDays(cursor, 1);
-              }
-              for (const usedDay of dateRange(d, segEnd)) {
-                remainingByDay.set(usedDay, Math.max(0, (remainingByDay.get(usedDay) || 0) - 1));
-              }
-              blockQueue.push({
-                locationId: loc.id,
-                locationName: loc.name,
-                locationOrder: locIdx,
-                category: 'MIXED',
-                blockStart: d,
-                blockEnd: segEnd,
-                isFirstWave: d === firstDutyStart,
-                isAnkaraStandby: false,
-                allowedPool: 'ANKARA_ONLY',
-              });
-            }
+          const ankaraStart = addDays(seat2OpeningEnd, 1);
+          if (ankaraStart <= seasonEnd) {
+            pushLocWavesToQueue(loc, locIdx, 'MIXED', ankaraStart, locRotDays, locRotDays, 1, 'ANKARA_ONLY');
           }
         } else {
           // Tek hatlı durumda: İlk kişi (p1) 1 hafta, diğer kişi (p2) 2 hafta, ardından sırayla 2'şer hafta birbirini değiştirir
@@ -996,16 +962,28 @@ export const generateClosedLoopRoster = async (
 
       if (isBell429Kosul2 && localTechs.length >= 1 && expCount + newCount + mixedCount >= 1) {
         const localTech = localTechs[0];
-        const supportCat: SlotCategory = 'MIXED';
-        const supportDays = Math.max(1, fmiDays || 5);
-        // Bindirmeli başlangıçta Antalya ve İzmir destekleme haftaları ile 4 gün FMI'lar çakışmasın diye ikinci sabit üssün açılışını kaydır
+        const coverCat: SlotCategory = 'MIXED';
+        const getTechNextDutyStart = (dutyEnd: string): string => {
+          const fmiEnd = addDays(dutyEnd, Math.max(0, fmiDays));
+          const afterFmi = addDays(fmiEnd, 1);
+          // FMI sonrası Salı/Çarşamba Ankara Mesai, ardından Perşembe 7G Ankara Bekleme başlar
+          const nextStandbyStart = getFirstWeekdayOnOrAfter(
+            afterFmi,
+            addDays(afterFmi, 14),
+            dutyStartDayOfWeek
+          );
+          return addDays(nextStandbyStart, 7);
+        };
+
+        // Bindirmeli açılışta bölge teknisyenlerinin FMI ve Ankara Bekleme haftaları çakışmasın diye ikinci üssü 1 hafta (7G) açılışlı başlat
         const initialLocalDays =
-          conditions.staggeredStart && localTechBaseIdx % 2 === 1
-            ? Math.max(4, Math.min(locRotDays, supportDays))
+          localTechBaseIdx % 2 === 1
+            ? Math.min(locRotDays, halfRotationDays)
             : locRotDays;
         localTechBaseIdx += 1;
 
-        // Hat 1: Bölge sabit teknisyeni görev yapar -> 5 gün FMI döneminde Ankara'dan 5 günlük Bell-429 Dış Görev Destekleme planlanır
+        // Hat 1: Bölge sabit teknisyeni görev yapar -> FMI -> Sal/Çar Ankara Mesai -> Perşembe 7G Ankara Bekleme.
+        // Bu 2 haftalık süreçte Ankara'dan giden teknisyen 5 gün destekleme değil, tam 14 günlük normal görev yapar.
         let cursor = firstDutyStart;
         let cycle = 0;
         while (cursor <= seasonEnd) {
@@ -1013,24 +991,25 @@ export const generateClosedLoopRoster = async (
           const dutyEnd = minDateStr(addDays(cursor, cycleDays - 1), seasonEnd);
           assignFixedLocalSegmentOrFallback(localTech, loc, locIdx, cursor, dutyEnd);
 
-          const supportStart = addDays(dutyEnd, 1);
-          if (supportStart > seasonEnd) break;
+          const coverStart = addDays(dutyEnd, 1);
+          if (coverStart > seasonEnd) break;
 
-          const supportEnd = minDateStr(addDays(supportStart, supportDays - 1), seasonEnd);
+          const nextLocalStart = getTechNextDutyStart(dutyEnd);
+          const coverEnd = minDateStr(addDays(nextLocalStart, -1), seasonEnd);
           blockQueue.push({
             locationId: loc.id,
             locationName: loc.name,
             locationOrder: locIdx,
-            category: supportCat,
-            blockStart: supportStart,
-            blockEnd: supportEnd,
+            category: coverCat,
+            blockStart: coverStart,
+            blockEnd: coverEnd,
             isFirstWave: false,
             isAnkaraStandby: false,
-            isSupportDuty: true,
+            isSupportDuty: false,
             allowedPool: 'ANKARA_ONLY',
           });
 
-          cursor = addDays(supportEnd, 1);
+          cursor = nextLocalStart;
           cycle += 1;
         }
 
@@ -2207,7 +2186,11 @@ export const generateClosedLoopRoster = async (
 
               // Partial tail/head split transfer (only when gap warrants splitting by at least 1 week so no 1-6 day slivers are ever created)
               const minSplitChunk = Math.max(7, halfRotationDays);
-              if (dutyCategory === 'FIELD' && pairGap >= minSplitChunk * 2) {
+              if (
+                dutyCategory === 'FIELD' &&
+                !(isBell429Kosul2 && personnelType === 'Uçuş Teknisyeni') &&
+                pairGap >= minSplitChunk * 2
+              ) {
                 const desiredTransfer = Math.floor(pairGap / 2);
                 for (const dDuty of donorDuties) {
                   const dLen = diffDaysInclusive(dDuty.startDate, dDuty.endDate);
@@ -2332,9 +2315,9 @@ export const generateClosedLoopRoster = async (
       return Math.max(7, idealStandbyDays);
     };
 
-    const isKosul2PilotMode = isBell429Kosul2 && personnelType === 'Pilot';
+    const isKosul2RegionalMode = isBell429Kosul2;
     const hasRecentKosul2PostFmiReturn = (personId: string, blockStart: string): boolean => {
-      if (!isKosul2PilotMode || !kosul2RegionalPilotIds.has(personId)) return false;
+      if (!isKosul2RegionalMode || !kosul2RegionalPilotIds.has(personId)) return false;
       const returns = lastFieldReturnDayByPerson.get(personId) || [];
       return returns.some(retDay => {
         if (retDay > blockStart) return false;
@@ -2423,9 +2406,9 @@ export const generateClosedLoopRoster = async (
       }
 
       let chosen: Personnel | null = null;
-      // Koşul 2 pilot önceliği: FMI'si bu Perşembe'den hemen önce biten (aradaki ~2 gün Ankara Mesai olan) bölge pilotları
-      // doğrudan bu Perşembe başlayan Ankara 1/2 Bekleme haftasına yerleşir.
-      if (isKosul2PilotMode) {
+      // Koşul 2 bölge personeli (pilot ve teknisyen) önceliği: FMI'si bu Perşembe'den hemen önce bitenler
+      // (aradaki Sal/Çar Ankara Mesai olan) doğrudan bu Perşembe başlayan Ankara 1/2 Bekleme haftasına yerleşir.
+      if (isKosul2RegionalMode) {
         const postFmiKosul2Candidates: Array<{ person: Personnel; score: number }> = [];
         for (const p of personnel) {
           if (studentPilotIdSet.has(p.id)) continue;
@@ -2445,19 +2428,11 @@ export const generateClosedLoopRoster = async (
           for (const p of personnel) {
             if (studentPilotIdSet.has(p.id)) continue;
             if (
-              tier.respectPoolRestriction &&
-              isBell429Kosul2 &&
-              !isKosul2PilotMode &&
-              kosul2RegionalPilotIds.has(p.id)
-            ) {
-              continue;
-            }
-            if (
-              isKosul2PilotMode &&
+              isKosul2RegionalMode &&
               tier.respectPoolRestriction &&
               kosul2RegionalPilotIds.has(p.id)
             ) {
-              // Koşul 2 bölge pilotları yalnızca FMI dönüşü sonrası ilk Perşembe bekleme haftasına girer
+              // Koşul 2 bölge personeli yalnızca FMI dönüşü sonrası ilk Perşembe bekleme haftasına girer
               continue;
             }
             if (

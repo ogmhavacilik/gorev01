@@ -84,6 +84,7 @@ interface SetupWizardProps {
   isSyncingYoklama?: boolean;
   onSyncYoklama?: (silent?: boolean) => Promise<void> | void;
   completedPlans?: Record<string, { completedAt: string; bell429Mode?: 'KOSUL_1' | 'KOSUL_2' }>;
+  onOpenAllUnits?: (pType: PersonnelType) => void;
 }
 
 const STEPS = [
@@ -115,6 +116,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
   isSyncingYoklama = false,
   onSyncYoklama,
   completedPlans = {},
+  onOpenAllUnits,
 }) => {
   const REQUIRED_FLEETS: Array<'AT-802' | 'T-70' | 'Bell-429'> = ['AT-802', 'T-70', 'Bell-429'];
   const isPlanDone = (d: DepartmentType, t: PersonnelType) =>
@@ -694,13 +696,15 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                     <div
                       key={dept.id}
                       onClick={() => {
-                        if (isAllUnitsAnyReady) {
+                        if (!isAllUnitsAnyReady) return;
+                        if (isAllUnitsPilotReady && !isAllUnitsTechReady && onOpenAllUnits) {
+                          onOpenAllUnits('Pilot');
+                        } else if (isAllUnitsTechReady && !isAllUnitsPilotReady && onOpenAllUnits) {
+                          onOpenAllUnits('Uçuş Teknisyeni');
+                        } else if (isAllUnitsPilotReady && onOpenAllUnits) {
+                          onOpenAllUnits('Pilot');
+                        } else {
                           handleSelectDepartment('TÜMÜ');
-                          if (isAllUnitsPilotReady && !isAllUnitsTechReady) {
-                            handleSelectPersonnelType('Pilot');
-                          } else if (isAllUnitsTechReady && !isAllUnitsPilotReady) {
-                            handleSelectPersonnelType('Uçuş Teknisyeni');
-                          }
                         }
                       }}
                       className={`text-left p-5 rounded-xl border transition-all flex flex-col justify-between gap-3 ${
@@ -741,7 +745,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                         <h3 className="text-lg font-bold text-slate-900">{dept.title}</h3>
                         <p className="text-xs font-medium text-slate-600 mt-0.5">{dept.subtitle}</p>
                         <p className="text-[11px] text-slate-500 mt-1.5 leading-relaxed">
-                          AT-802, T-70 ve Bell-429 tamamlandığında ilgili kadro için aktif olur.
+                          Mevcut AT-802, T-70 ve Bell-429 planlamaları hiç değiştirilmeden doğrudan tek listede birleştirilir.
                         </p>
                       </div>
                       <div className="space-y-1.5 pt-2 border-t border-slate-200/80">
@@ -751,9 +755,13 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                           onClick={e => {
                             e.stopPropagation();
                             if (!isAllUnitsPilotReady) return;
-                            handleSelectDepartment('TÜMÜ');
-                            handleSelectPersonnelType('Pilot');
-                            setStep(3);
+                            if (onOpenAllUnits) {
+                              onOpenAllUnits('Pilot');
+                            } else {
+                              handleSelectDepartment('TÜMÜ');
+                              handleSelectPersonnelType('Pilot');
+                              setStep(3);
+                            }
                           }}
                           className={`w-full px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center justify-between border transition-colors ${
                             isAllUnitsPilotReady
@@ -774,9 +782,13 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                           onClick={e => {
                             e.stopPropagation();
                             if (!isAllUnitsTechReady) return;
-                            handleSelectDepartment('TÜMÜ');
-                            handleSelectPersonnelType('Uçuş Teknisyeni');
-                            setStep(3);
+                            if (onOpenAllUnits) {
+                              onOpenAllUnits('Uçuş Teknisyeni');
+                            } else {
+                              handleSelectDepartment('TÜMÜ');
+                              handleSelectPersonnelType('Uçuş Teknisyeni');
+                              setStep(3);
+                            }
                           }}
                           className={`w-full px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center justify-between border transition-colors ${
                             isAllUnitsTechReady
@@ -1625,7 +1637,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                     <strong className="block text-slate-900">
                       Her FMI Dönüşü Ankara Mesai Zorunlu
                     </strong>
-                    FMI dinlenmesi biten personel, en az seçilen gün kadar Ankara mesaisi yaptıktan sonra yeni saha görevine gönderilir.
+                    FMI dinlenmesi biten personel, en az seçilen gün kadar Ankara mesaisi yaptıktan sonra yeni dış göreve gönderilir.
                   </span>
                 </label>
 
@@ -1795,10 +1807,10 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                         mode: 'KOSUL_2' as Bell429PilotConditionMode,
                         title: isPilot
                           ? 'Koşul 2 — Bölge Yerleşik Pilot Bindirme Devri'
-                          : 'Koşul 2 — Bölge Yerleşik Teknisyen + 5 Gün Destekleme',
+                          : 'Koşul 2 — Bölge Yerleşik Teknisyen + 14 Gün Görev Değişimi',
                         desc: isPilot
-                          ? 'Muğla-Ula (Hakan Kozlu, Bilge Erdoğan), İzmir (Gürhan Aydın, Serhat İvecan) ve Antalya (Yücel Kıvrak, Adem Bilgin) pilotları bindirmeli açılır: ilk pilot 1 hafta, ikinci pilot 2 hafta görev yapar; ikisi de görev sonrası FMI → Salı/Çarşamba Ankara Mesai → Perşembe başlayan 1 hafta Ankara Bekleme yapıp 2 haftalık görevle geri döner.'
-                          : 'Dursun Şimşek (Antalya) ve Ümit Naillioğlu (İzmir) 2 hafta görev yapar, ardından 5 gün FMI dinlenmesine geçtiklerinde Ankara’dan çıkan diğer Bell-429 teknisyeni 5 günlük destekleme görevi yapar.',
+                          ? 'Muğla-Ula (Hakan Kozlu, Bilge Erdoğan), İzmir (Gürhan Aydın, Serhat İvecan) ve Antalya (Yücel Kıvrak, Adem Bilgin) pilotları bindirmeli açılır: 1. pilot 1 hafta, 2. pilot 2 hafta görev yapar; sonrasında birbirlerinden teslim alarak iki pilottan en az biri her gün taşrada kalır, görev bitiminde FMI → Salı/Çarşamba Ankara Mesai → Perşembe başlayan 7 gün Ankara Bekleme yapılır.'
+                          : 'Dursun Şimşek (Antalya) ve Ümit Naillioğlu (İzmir) görev sonrası FMI → Salı/Çarşamba Ankara Mesai → Perşembe başlayan 1 hafta Ankara Bekleme yapar; o 2 haftalık süreçte Ankara’dan giden Bell-429 teknisyeni tam 14 günlük normal görev yaparak haftalık düzeni bozmaz.',
                       },
                     ]
                   ).map(opt => {

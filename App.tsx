@@ -23,6 +23,7 @@ import {
   STANDARD_REGIONS,
   buildSamplePersonnel,
   getRegionsForDepartment,
+  resolvePersonnelUnit,
 } from './constants/planningConfig';
 import { generateRoster } from './services/geminiService';
 import {
@@ -33,6 +34,11 @@ import {
 export interface CompletedPlanEntry {
   completedAt: string;
   bell429Mode?: 'KOSUL_1' | 'KOSUL_2';
+  schedule?: RosterAssignment[];
+  personnel?: Personnel[];
+  locations?: Location[];
+  conditions?: PlanningConditions;
+  fmiPostponements?: FMIPostponement[];
 }
 
 const COMPLETED_PLANS_STORAGE_KEY = 'ogm_completed_plans_v1';
@@ -72,7 +78,15 @@ const App: React.FC = () => {
   }, []);
 
   const markPlanCompleted = useCallback(
-    (dept: DepartmentType, pType: PersonnelType, usedConditions: PlanningConditions) => {
+    (
+      dept: DepartmentType,
+      pType: PersonnelType,
+      usedConditions: PlanningConditions,
+      savedSchedule?: RosterAssignment[],
+      savedPersonnel?: Personnel[],
+      savedLocations?: Location[],
+      savedPostponements?: FMIPostponement[]
+    ) => {
       const key = makeRosterKey(dept, pType);
       setCompletedPlans(prev => ({
         ...prev,
@@ -81,8 +95,139 @@ const App: React.FC = () => {
           ...(dept === 'Bell-429'
             ? { bell429Mode: usedConditions.bell429PilotConditionMode || 'KOSUL_1' }
             : {}),
+          ...(savedSchedule ? { schedule: savedSchedule } : {}),
+          ...(savedPersonnel ? { personnel: savedPersonnel } : {}),
+          ...(savedLocations ? { locations: savedLocations } : {}),
+          conditions: usedConditions,
+          ...(savedPostponements ? { fmiPostponements: savedPostponements } : {}),
         },
       }));
+    },
+    []
+  );
+
+  const buildCombinedAllUnitsPlan = useCallback(
+    (pType: PersonnelType, sourcePlans: Record<string, CompletedPlanEntry>) => {
+      const fleets: Array<'AT-802' | 'T-70' | 'Bell-429'> = ['AT-802', 'T-70', 'Bell-429'];
+      const entries = fleets.map(f => ({
+        fleet: f,
+        entry: sourcePlans[makeRosterKey(f, pType)],
+      }));
+      if (entries.some(e => !e.entry || !e.entry.schedule || !e.entry.personnel || !e.entry.locations)) {
+        return null;
+      }
+
+      // Personel listesini mevcut kayıtlı planlardan hiç değiştirmeden (ID ve birim korunarak) birleştir
+      let seq = 1;
+      const mergedPersonnel: Personnel[] = [];
+      const seenPersonIds = new Set<string>();
+      entries.forEach(({ fleet, entry }) => {
+        (entry!.personnel || []).forEach(p => {
+          if (seenPersonIds.has(p.id)) return;
+          seenPersonIds.add(p.id);
+          mergedPersonnel.push({
+            ...p,
+            fleetUnit: fleet,
+            orderNo: seq++,
+          });
+        });
+      });
+
+      // Görev bölgelerini ID bazlı tekilleştirerek birleştir (her birim yalnızca kendi görev/bekleme atamalarını taşır)
+      const locMap = new Map<string, Location>();
+      entries.forEach(({ entry }) => {
+        (entry!.locations || []).forEach(loc => {
+          if (!locMap.has(loc.id)) locMap.set(loc.id, { ...loc });
+        });
+      });
+      const mergedLocations = Array.from(locMap.values());
+
+      // Görev atamalarını BİREBİR, hiç dokunmadan ve yeniden hesaplamadan aktar
+      const mergedSchedule: RosterAssignment[] = [];
+      entries.forEach(({ entry }) => {
+        (entry!.schedule || []).forEach(a => mergedSchedule.push({ ...a }));
+      });
+
+      const mergedPostponements: FMIPostponement[] = [];
+      entries.forEach(({ entry }) => {
+        (entry!.fmiPostponements || []).forEach(fp => mergedPostponements.push({ ...fp }));
+      });
+
+      const allConds = entries
+        .map(e => e.entry?.conditions)
+        .filter((c): c is PlanningConditions => Boolean(c));
+      const bellConds = sourcePlans[makeRosterKey('Bell-429', pType)]?.conditions;
+      const startDates = allConds.map(c => c.startDate).filter(Boolean).sort();
+      const endDates = allConds.map(c => c.endDate).filter(Boolean).sort();
+      const mergedConditions: PlanningConditions = {
+        ...DEFAULT_CONDITIONS,
+        ...(bellConds || allConds[0] || {}),
+        ...(startDates.length > 0 ? { startDate: startDates[0] } : {}),
+        ...(endDates.length > 0 ? { endDate: endDates[endDates.length - 1] } : {}),
+      };
+
+      return {
+        personnel: mergedPersonnel,
+        locations: mergedLocations,
+        schedule: mergedSchedule,
+        conditions: mergedConditions,
+        fmiPostponements: mergedPostponements,
+      };
+    },
+    []
+  );
+
+  const syncScheduleToSavedPlans = useCallback(
+    (
+      dept: DepartmentType,
+      pType: PersonnelType,
+      nextSchedule: RosterAssignment[],
+      nextPostponements?: FMIPostponement[]
+    ) => {
+      setCompletedPlans(prev => {
+        const next = { ...prev };
+        if (dept === 'TÜMÜ') {
+          const allPeople = next[makeRosterKey('TÜMÜ', pType)]?.personnel || rosterMapRef.current[makeRosterKey('TÜMÜ', pType)] || [];
+          const fleetByPersonId = new Map<string, 'AT-802' | 'T-70' | 'Bell-429'>();
+          allPeople.forEach(p => {
+            const u = p.fleetUnit || resolvePersonnelUnit({ id: p.id, fullName: p.name });
+            if (u === 'AT-802' || u === 'T-70' || u === 'Bell-429') {
+              fleetByPersonId.set(p.id, u);
+            }
+          });
+          (['AT-802', 'T-70', 'Bell-429'] as const).forEach(fleet => {
+            const k = makeRosterKey(fleet, pType);
+            if (!next[k]) return;
+            const fleetSchedule = nextSchedule.filter(a => fleetByPersonId.get(a.personnelId) === fleet);
+            const fleetFp = nextPostponements
+              ? nextPostponements.filter(fp => fleetByPersonId.get(fp.personnelId) === fleet)
+              : next[k].fmiPostponements;
+            next[k] = {
+              ...next[k],
+              schedule: fleetSchedule,
+              ...(fleetFp ? { fmiPostponements: fleetFp } : {}),
+            };
+          });
+          const allKey = makeRosterKey('TÜMÜ', pType);
+          if (next[allKey]) {
+            next[allKey] = {
+              ...next[allKey],
+              schedule: nextSchedule,
+              ...(nextPostponements ? { fmiPostponements: nextPostponements } : {}),
+            };
+          }
+        } else {
+          const k = makeRosterKey(dept, pType);
+          if (next[k]) {
+            next[k] = {
+              ...next[k],
+              schedule: nextSchedule,
+              ...(nextPostponements ? { fmiPostponements: nextPostponements } : {}),
+            };
+          }
+        }
+        return next;
+      });
     },
     []
   );
@@ -294,6 +439,39 @@ const App: React.FC = () => {
     setLocations(finalLocations);
     setConditions(finalConditions);
 
+    // TÜMÜ seçildiğinde mevcut kayıtlı AT-802, T-70 ve Bell-429 planları hiç değiştirilmeden aktarılır
+    if (dept === 'TÜMÜ') {
+      const combined = buildCombinedAllUnitsPlan(pType, completedPlans);
+      if (combined) {
+        setRosterMap(prev => ({
+          ...prev,
+          [makeRosterKey('TÜMÜ', pType)]: combined.personnel,
+        }));
+        setLocations(combined.locations);
+        setConditions(combined.conditions);
+        setSchedule(combined.schedule);
+        setFmiPostponements(combined.fmiPostponements);
+        markPlanCompleted(
+          'TÜMÜ',
+          pType,
+          combined.conditions,
+          combined.schedule,
+          combined.personnel,
+          combined.locations,
+          combined.fmiPostponements
+        );
+        setError(null);
+        setViewMode('workspace');
+        setActiveTab('roster');
+        setSuccessMsg(
+          `Tüm Birimler (${pType}): Mevcut AT-802, T-70 ve Bell-429 planlamaları değiştirilmeden birleştirildi.`
+        );
+        return;
+      }
+      setError('Tüm Birimler görünümü için önce AT-802, T-70 ve Bell-429 planlamaları tamamlanmalıdır.');
+      return;
+    }
+
     setIsGenerating(true);
     setError(null);
     setFmiPostponements([]);
@@ -325,7 +503,7 @@ const App: React.FC = () => {
         }
       );
       setSchedule(generatedRoster);
-      markPlanCompleted(dept, pType, finalConditions);
+      markPlanCompleted(dept, pType, finalConditions, generatedRoster, finalPersonnel, finalLocations, []);
       setViewMode('workspace');
       setActiveTab('roster');
       setSuccessMsg(`${dept} ${pType} görev çizelgesi oluşturuldu.`);
@@ -338,10 +516,51 @@ const App: React.FC = () => {
     }
   };
 
+  const handleOpenAllUnits = useCallback(
+    (pType: PersonnelType) => {
+      const combined = buildCombinedAllUnitsPlan(pType, completedPlans);
+      if (!combined) {
+        setError('Tüm Birimler için önce AT-802, T-70 ve Bell-429 planlamaları oluşturulmalıdır.');
+        return;
+      }
+      setDepartment('TÜMÜ');
+      setPersonnelType(pType);
+      setRosterMap(prev => ({
+        ...prev,
+        [makeRosterKey('TÜMÜ', pType)]: combined.personnel,
+      }));
+      setLocations(combined.locations);
+      setConditions(combined.conditions);
+      setSchedule(combined.schedule);
+      setFmiPostponements(combined.fmiPostponements);
+      markPlanCompleted(
+        'TÜMÜ',
+        pType,
+        combined.conditions,
+        combined.schedule,
+        combined.personnel,
+        combined.locations,
+        combined.fmiPostponements
+      );
+      setError(null);
+      setViewMode('workspace');
+      setActiveTab('roster');
+      setSuccessMsg(
+        `Tüm Birimler (${pType}): Mevcut AT-802, T-70 ve Bell-429 planlamaları hiç değiştirilmeden aktarıldı.`
+      );
+    },
+    [buildCombinedAllUnitsPlan, completedPlans, markPlanCompleted]
+  );
+
   const handleRegenerateFromSidebar = async (nextConditions?: PlanningConditions) => {
     const activeDept = department || 'AT-802';
     const activeType = personnelType || 'Pilot';
     const activeConds = nextConditions || conditions;
+
+    if (activeDept === 'TÜMÜ') {
+      handleOpenAllUnits(activeType);
+      return;
+    }
 
     setIsGenerating(true);
     setError(null);
@@ -375,7 +594,7 @@ const App: React.FC = () => {
       );
       setSchedule(generatedRoster);
       if (generatedRoster.length > 0) {
-        markPlanCompleted(activeDept, activeType, activeConds);
+        markPlanCompleted(activeDept, activeType, activeConds, generatedRoster, personnel, locations, []);
         setActiveTab('roster');
         setSuccessMsg('Görev çizelgesi güncellendi.');
       }
@@ -459,6 +678,7 @@ const App: React.FC = () => {
       newSchedule[targetAssignmentIndex] = { ...targetAssignment, personnelId: tempPersonId };
 
       setSchedule(newSchedule);
+      syncScheduleToSavedPlans(activeDepartment, activePersonnelType, newSchedule);
       setSuccessMsg('Görevler başarıyla değiştirildi.');
     } else {
       if (hasConflict(targetPersonId, sourceAssignment.startDate, sourceAssignment.endDate)) {
@@ -467,6 +687,7 @@ const App: React.FC = () => {
       }
       newSchedule[sourceIndex] = { ...sourceAssignment, personnelId: targetPersonId };
       setSchedule(newSchedule);
+      syncScheduleToSavedPlans(activeDepartment, activePersonnelType, newSchedule);
       setSuccessMsg('Görev yeni personele atandı.');
     }
   };
@@ -475,6 +696,7 @@ const App: React.FC = () => {
     setError(null);
     const updated = applyDutySwapPlan(schedule, payload);
     setSchedule(updated);
+    syncScheduleToSavedPlans(activeDepartment, activePersonnelType, updated);
     setSuccessMsg(payload.summaryMessage);
   };
 
@@ -533,8 +755,10 @@ const App: React.FC = () => {
       extraTaskLocation: locations.find(l => l.id === extraLocationId)?.name,
     };
 
+    const nextPostponements = [...fmiPostponements, postponement];
     setSchedule(newSchedule);
-    setFmiPostponements(prev => [...prev, postponement]);
+    setFmiPostponements(nextPostponements);
+    syncScheduleToSavedPlans(activeDepartment, activePersonnelType, newSchedule, nextPostponements);
     setSuccessMsg(`FMI başarıyla güncellendi. ${daysToDefer} gün ertelendi.`);
   };
 
@@ -678,6 +902,7 @@ const App: React.FC = () => {
             isSyncingYoklama={isSyncingYoklama}
             onSyncYoklama={handleSyncYoklama}
             completedPlans={completedPlans}
+            onOpenAllUnits={handleOpenAllUnits}
           />
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

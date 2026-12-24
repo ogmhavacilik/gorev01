@@ -169,7 +169,7 @@ export const downloadStatisticsReportHtml = ({
       const x = padL + idx * slotW + (slotW - barW) / 2;
       let curY = padT + plotH;
       const segs: Array<{ val: number; color: string; label: string }> = [
-        { val: p.dutyDays, color: '#4f46e5', label: 'Saha Görev Günü' },
+        { val: p.dutyDays, color: '#4f46e5', label: 'Dış Görev Günü' },
         ...(hasSupportDuties
           ? [{ val: p.supportDutyDays, color: '#0891b2', label: supportBarLabel }]
           : []),
@@ -282,7 +282,7 @@ export const downloadStatisticsReportHtml = ({
               ? standbyBarLabel
               : isSupport
               ? supportBarLabel
-              : 'Saha Görevi';
+              : 'Dış Görev';
           const unitCellHtml = isAllUnits
             ? `<td class="center bold ${UNIT_HTML_CLASS[p.resolvedUnit]}">${escapeHtml(p.resolvedUnit)}</td>`
             : '';
@@ -379,7 +379,7 @@ export const downloadStatisticsReportHtml = ({
           rows,
           sliceLocations: [...finalFieldLocs, ...sliceStandbyLocs],
           sliceFieldLocations: finalFieldLocs,
-          sliceHasStandby: sliceStandbyLocs.length > 0,
+          sliceHasStandby: unitName === 'Bell-429' && sliceStandbyLocs.length > 0,
         };
       }).filter((s): s is HtmlUnitSlice => s !== null)
     : [
@@ -754,7 +754,7 @@ export const downloadStatisticsReportHtml = ({
             <th rowspan="2">Personel Adı</th>
             <th rowspan="2">Görevi</th>
             ${fieldLocations.map(l => `<th colspan="2" class="grp-indigo">${escapeHtml(l.name)}</th>`).join('')}
-            <th colspan="2" class="grp-indigo-dark">Toplam Saha Görevi</th>
+            <th colspan="2" class="grp-indigo-dark">Toplam Dış Görev</th>
             ${hasSupportDuties ? `<th colspan="2" class="grp-cyan">${escapeHtml(supportBarLabel)}</th>` : ''}
             ${hasStandbyLocations ? `<th colspan="2" class="grp-amber">${escapeHtml(standbyBarLabel)}</th>` : ''}
             <th colspan="2" class="grp-purple">FMI Dinlenme</th>
@@ -803,7 +803,7 @@ export const downloadStatisticsReportHtml = ({
       </svg>
     </div>
     <div class="legend">
-      <span class="legend-item"><span class="dot" style="background:#4f46e5"></span>Saha Görev Günü</span>
+      <span class="legend-item"><span class="dot" style="background:#4f46e5"></span>Dış Görev Günü</span>
       ${hasSupportDuties ? `<span class="legend-item"><span class="dot" style="background:#0891b2"></span>${escapeHtml(supportBarLabel)}</span>` : ''}
       ${hasStandbyLocations ? `<span class="legend-item"><span class="dot" style="background:#d97706"></span>${escapeHtml(standbyBarLabel)}</span>` : ''}
       <span class="legend-item"><span class="dot" style="background:#9333ea"></span>FMI Dinlenme</span>
@@ -816,7 +816,7 @@ export const downloadStatisticsReportHtml = ({
           <tr>
             <th>Birim</th>
             <th>Personel Adı</th>
-            <th class="grp-indigo">Saha Görev (Gün)</th>
+            <th class="grp-indigo">Dış Görev (Gün)</th>
             ${hasSupportDuties ? `<th class="grp-cyan">${escapeHtml(supportBarLabel)} (Gün)</th>` : ''}
             ${hasStandbyLocations ? `<th class="grp-amber">${escapeHtml(standbyBarLabel)} (Gün)</th>` : ''}
             <th class="grp-purple">FMI Dinlenme (Gün)</th>

@@ -399,9 +399,11 @@ const renderStackedBarChartPngBase64 = (
       ? [...personnelStats]
       : [...personnelStats].sort((a, b) => b.dutyDays - a.dutyDays);
     const slotW = plotW / sorted.length;
-    const barW = Math.min(44, Math.max(10, slotW * 0.66));
+    const barW = sorted.length <= 6
+      ? Math.min(110, Math.max(48, slotW * 0.42))
+      : Math.min(44, Math.max(10, slotW * 0.66));
 
-    if (isAllUnits) {
+    if (isAllUnits && sorted.length > 6) {
       let grpStart = 0;
       while (grpStart < sorted.length) {
         const u = sorted[grpStart].resolvedUnit;
@@ -448,25 +450,49 @@ const renderStackedBarChartPngBase64 = (
         curY -= segH;
         ctx.fillStyle = seg.color;
         ctx.fillRect(x, curY, barW, segH);
+        if (isAllUnits && segH >= 18) {
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 12px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(seg.val.toFixed(1), x + barW / 2, curY + segH / 2);
+        }
       });
 
-      // Angled label
-      const shortName = p.fullName.split(' ').slice(-1)[0];
-      const lbl = isAllUnits ? `${shortName} (${p.resolvedUnit})` : shortName;
-      ctx.save();
-      ctx.translate(x + barW / 2, padTop + plotH + 10);
-      ctx.rotate(-Math.PI / 4);
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'middle';
-      ctx.fillStyle = '#334155';
-      ctx.font = '10.5px sans-serif';
-      ctx.fillText(lbl, 0, 0);
-      ctx.restore();
+      if (isAllUnits) {
+        ctx.save();
+        ctx.fillStyle = '#0f172a';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        const parenIdx = p.fullName.indexOf('(');
+        if (parenIdx > 0) {
+          ctx.font = 'bold 12.5px sans-serif';
+          ctx.fillText(p.fullName.slice(0, parenIdx).trim(), x + barW / 2, padTop + plotH + 18);
+          ctx.font = '11px sans-serif';
+          ctx.fillStyle = '#475569';
+          ctx.fillText(p.fullName.slice(parenIdx).trim(), x + barW / 2, padTop + plotH + 34);
+        } else {
+          ctx.font = 'bold 13px sans-serif';
+          ctx.fillText(p.fullName, x + barW / 2, padTop + plotH + 22);
+        }
+        ctx.restore();
+      } else {
+        const shortName = p.fullName.split(' ').slice(-1)[0];
+        ctx.save();
+        ctx.translate(x + barW / 2, padTop + plotH + 10);
+        ctx.rotate(-Math.PI / 4);
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#334155';
+        ctx.font = '10.5px sans-serif';
+        ctx.fillText(shortName, 0, 0);
+        ctx.restore();
+      }
     });
 
     // Legend
     const legendItems = [
-      { label: 'Saha Görev Günü', color: '#4f46e5' },
+      { label: 'Dış Görev Günü', color: '#4f46e5' },
       ...(hasSupportDuties ? [{ label: supportBarLabel, color: '#0891b2' }] : []),
       ...(hasStandbyLocations ? [{ label: standbyBarLabel, color: '#d97706' }] : []),
       { label: 'FMI Dinlenme', color: '#9333ea' },
@@ -639,8 +665,114 @@ export const buildStatisticsWorkbookBuffer = async ({
     });
   }
 
+  interface UnitAggregateRow {
+    unit: UnitLabel;
+    label: string;
+    count: number;
+    locAvgs: Array<{ locId: string; periodsAvg: number; daysAvg: number }>;
+    dutyPeriodsAvg: number;
+    dutyDaysAvg: number;
+    supportDutyPeriodsAvg: number;
+    supportDutyDaysAvg: number;
+    ankaraStandbyPeriodsAvg: number;
+    ankaraStandbyDaysAvg: number;
+    fmiPeriodsAvg: number;
+    fmiDaysAvg: number;
+    ankaraDaysAvg: number;
+    totalDaysAvg: number;
+    items: typeof sortedForExcel;
+  }
+
+  const buildAggregateRow = (
+    unit: UnitLabel,
+    label: string,
+    items: typeof sortedForExcel
+  ): UnitAggregateRow => {
+    const n = Math.max(1, items.length);
+    const round1 = (v: number) => Number(v.toFixed(1));
+    const avgOf = (fn: (p: (typeof sortedForExcel)[number]) => number) =>
+      items.length === 0 ? 0 : round1(items.reduce((s, p) => s + fn(p), 0) / n);
+
+    const locAvgs = fieldLocations.map(loc => {
+      let totalPeriods = 0;
+      let totalDays = 0;
+      items.forEach(p => {
+        const matched = p.assignments.filter(
+          a => a.type === 'GOREV' && !a.isSupportDuty && a.locationId === loc.id
+        );
+        totalPeriods += matched.length;
+        totalDays += matched.reduce((s, a) => s + getDaysDiff(a.startDate, a.endDate), 0);
+      });
+      return {
+        locId: loc.id,
+        periodsAvg: items.length === 0 ? 0 : round1(totalPeriods / n),
+        daysAvg: items.length === 0 ? 0 : round1(totalDays / n),
+      };
+    });
+
+    const dutyPeriodsAvg = avgOf(p => p.dutyPeriods);
+    const dutyDaysAvg = avgOf(p => p.dutyDays);
+    const supportDutyPeriodsAvg = avgOf(p => p.supportDutyPeriods);
+    const supportDutyDaysAvg = avgOf(p => p.supportDutyDays);
+    const ankaraStandbyPeriodsAvg = avgOf(p => p.ankaraStandbyPeriods);
+    const ankaraStandbyDaysAvg = avgOf(p => p.ankaraStandbyDays);
+    const fmiPeriodsAvg = avgOf(p => p.fmiPeriods);
+    const fmiDaysAvg = avgOf(p => p.fmiDays);
+    const ankaraDaysAvg = avgOf(p => p.ankaraDays);
+    const totalDaysAvg = avgOf(p => p.totalDays);
+
+    return {
+      unit,
+      label,
+      count: items.length,
+      locAvgs,
+      dutyPeriodsAvg,
+      dutyDaysAvg,
+      supportDutyPeriodsAvg,
+      supportDutyDaysAvg,
+      ankaraStandbyPeriodsAvg,
+      ankaraStandbyDaysAvg,
+      fmiPeriodsAvg,
+      fmiDaysAvg,
+      ankaraDaysAvg,
+      totalDaysAvg,
+      items,
+    };
+  };
+
+  const unitSummaryRows: UnitAggregateRow[] = [];
+  if (isAllUnits) {
+    UNIT_DISPLAY_ORDER.forEach(unit => {
+      const items = sortedForExcel.filter(p => p.resolvedUnit === unit);
+      if (items.length === 0) return;
+      if (unit === 'Bell-429') {
+        const bellTasra = items.filter(p => p.isTasra);
+        const bellNonTasra = items.filter(p => !p.isTasra);
+        unitSummaryRows.push(
+          buildAggregateRow('Bell-429', 'Bell-429 (Taşra Dahil)', items)
+        );
+        if (bellTasra.length > 0) {
+          unitSummaryRows.push(
+            buildAggregateRow('Bell-429', 'Bell-429 (Taşra)', bellTasra)
+          );
+        }
+        if (bellNonTasra.length > 0) {
+          unitSummaryRows.push(
+            buildAggregateRow('Bell-429', 'Bell-429 (Taşra Hariç)', bellNonTasra)
+          );
+        }
+      } else {
+        unitSummaryRows.push(buildAggregateRow(unit, unit, items));
+      }
+    });
+  }
+
+  const overallSummaryRow = isAllUnits
+    ? buildAggregateRow('Diğer', 'TOPLAM (Genel Ortalama)', sortedForExcel)
+    : null;
+
   const sheet1Name = 'Özet İstatistikler';
-  const sheet2Name = 'Görev ve FMI Periyotları';
+  const sheet2Name = isAllUnits ? 'Birim Bazlı Dağılım' : 'Görev ve FMI Periyotları';
   const sheet3Name = 'Grafik Analizi';
   const sheet4Name = 'Program Takvimi (Grid)';
   const sheet5Name = 'Yangın Sezonu Haftalık Planlar';
@@ -653,11 +785,11 @@ export const buildStatisticsWorkbookBuffer = async ({
   // =========================================================================
   // SHEET 1: ÖZET İSTATİSTİKLER (Fully Styled, Merged Headers, Live Formulas)
   // =========================================================================
-  const fixedCols1 = isAllUnits ? 4 : 3;
+  const fixedCols1 = 3;
   const orderColIdx1 = 0;
   const unitColIdx1 = isAllUnits ? 1 : -1;
-  const nameColIdx1 = isAllUnits ? 2 : 1;
-  const roleColIdx1 = isAllUnits ? 3 : 2;
+  const nameColIdx1 = isAllUnits ? -1 : 1;
+  const roleColIdx1 = 2; // In isAllUnits mode, holds Personel Sayısı
 
   const ws1 = wb.addWorksheet(sheet1Name, {
     views: [{ state: 'frozen', xSplit: fixedCols1, ySplit: 4 }],
@@ -676,7 +808,9 @@ export const buildStatisticsWorkbookBuffer = async ({
   // Row 1: Title Banner
   ws1.mergeCells(`A1:${lastColLetter1}1`);
   const r1Title = ws1.getCell('A1');
-  r1Title.value = `${deptDisplayLabel} · ${personnelType} — SEZON İSTATİSTİK VE GÖREV DAĞILIM RAPORU`;
+  r1Title.value = isAllUnits
+    ? `${deptDisplayLabel} · ${personnelType} — BİRİM ORTALAMALARI VE GÖREV DAĞILIM RAPORU`
+    : `${deptDisplayLabel} · ${personnelType} — SEZON İSTATİSTİK VE GÖREV DAĞILIM RAPORU`;
   r1Title.font = { name: 'Calibri', size: 13, bold: true, color: { argb: 'FFFFFFFF' } };
   r1Title.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E1B4B' } };
   r1Title.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
@@ -685,7 +819,9 @@ export const buildStatisticsWorkbookBuffer = async ({
   // Row 2: Subtitle / Season KPI
   ws1.mergeCells(`A2:${lastColLetter1}2`);
   const r2Sub = ws1.getCell('A2');
-  r2Sub.value = `Sezon: ${seasonRangeLabel} (${totalSeasonDays} Gün)  |  Toplam Kadro: ${sortedForExcel.length} Personel  |  Aktif Saha Bölgesi: ${fieldLocations.map(l => l.name).join(', ')}`;
+  r2Sub.value = isAllUnits
+    ? `Sezon: ${seasonRangeLabel} (${totalSeasonDays} Gün)  |  Toplam ${unitSummaryRows.length} Birim (${sortedForExcel.length} Personel) — Kişi Başı Ortalamalar  |  Aktif Dış Görev Bölgesi: ${fieldLocations.map(l => l.name).join(', ')}`
+    : `Sezon: ${seasonRangeLabel} (${totalSeasonDays} Gün)  |  Toplam Kadro: ${sortedForExcel.length} Personel  |  Aktif Dış Görev Bölgesi: ${fieldLocations.map(l => l.name).join(', ')}`;
   r2Sub.font = { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF312E81' } };
   r2Sub.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEEF2FF' } };
   r2Sub.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
@@ -710,9 +846,11 @@ export const buildStatisticsWorkbookBuffer = async ({
   setMergedVerticalHeader(orderColIdx1, 'Sıra No', 'FFE2E8F0');
   if (isAllUnits) {
     setMergedVerticalHeader(unitColIdx1, 'Birim', 'FFCBD5E1');
+    setMergedVerticalHeader(roleColIdx1, 'Personel Sayısı', 'FFE2E8F0');
+  } else {
+    setMergedVerticalHeader(nameColIdx1, 'Personel Adı', 'FFE2E8F0');
+    setMergedVerticalHeader(roleColIdx1, 'Görevi', 'FFE2E8F0');
   }
-  setMergedVerticalHeader(nameColIdx1, 'Personel Adı', 'FFE2E8F0');
-  setMergedVerticalHeader(roleColIdx1, 'Görevi', 'FFE2E8F0');
 
   let cPtr = fixedCols1;
   const setGroupedRegionHeader = (title: string, groupBg: string, subBg: string, textHex = 'FF1E1B4B') => {
@@ -727,7 +865,8 @@ export const buildStatisticsWorkbookBuffer = async ({
     ws1.getCell(`${c1}3`).border = thinBorder;
     ws1.getCell(`${c2}3`).border = thinBorder;
 
-    ['Periyot', 'Gün'].forEach((sub, offset) => {
+    const subLabels = isAllUnits ? ['Ort. Periyot', 'Ort. Gün'] : ['Periyot', 'Gün'];
+    subLabels.forEach((sub, offset) => {
       const subCell = ws1.getCell(`${colIndexToLetter(cPtr + offset)}4`);
       subCell.value = sub;
       subCell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: 'FF334155' } };
@@ -745,7 +884,7 @@ export const buildStatisticsWorkbookBuffer = async ({
 
   const dutyPeriodsColIdx = cPtr;
   const dutyDaysColIdx = cPtr + 1;
-  setGroupedRegionHeader('Toplam Saha Görevi', 'FFC7D2FE', 'FFE0E7FF', 'FF1E1B4B');
+  setGroupedRegionHeader('Toplam Dış Görev', 'FFC7D2FE', 'FFE0E7FF', 'FF1E1B4B');
 
   let supportDaysColIdx = -1;
   if (hasSupportDuties) {
@@ -763,374 +902,594 @@ export const buildStatisticsWorkbookBuffer = async ({
   setGroupedRegionHeader('FMI Dinlenme', 'FFF3E8FF', 'FFFAF5FF', 'FF581C87');
 
   const ankaraDaysColIdx = cPtr;
-  setMergedVerticalHeader(ankaraDaysColIdx, `${ankaraLabel} (Gün)`, 'FFD1FAE5', 'FF065F46');
+  setMergedVerticalHeader(
+    ankaraDaysColIdx,
+    isAllUnits ? `${ankaraLabel} (Ort. Gün)` : `${ankaraLabel} (Gün)`,
+    'FFD1FAE5',
+    'FF065F46'
+  );
   cPtr += 1;
 
   const totalDaysColIdx = cPtr;
-  setMergedVerticalHeader(totalDaysColIdx, 'Toplam Gün Sayısı', 'FFCBD5E1', 'FF0F172A');
+  setMergedVerticalHeader(
+    totalDaysColIdx,
+    isAllUnits ? 'Toplam Gün Ortalaması' : 'Toplam Gün Sayısı',
+    'FFCBD5E1',
+    'FF0F172A'
+  );
 
   // Column widths
   ws1.getColumn(orderColIdx1 + 1).width = 9;
   if (isAllUnits) {
-    ws1.getColumn(unitColIdx1 + 1).width = 7.5;
+    ws1.getColumn(unitColIdx1 + 1).width = 28;
+    ws1.getColumn(roleColIdx1 + 1).width = 16;
+  } else {
+    ws1.getColumn(nameColIdx1 + 1).width = 30;
+    ws1.getColumn(roleColIdx1 + 1).width = 24;
   }
-  ws1.getColumn(nameColIdx1 + 1).width = 30;
-  ws1.getColumn(roleColIdx1 + 1).width = 24;
   for (let i = fixedCols1; i < totalCols1; i++) {
-    ws1.getColumn(i + 1).width = i >= ankaraDaysColIdx ? 22 : 12;
+    ws1.getColumn(i + 1).width = i >= ankaraDaysColIdx ? 22 : isAllUnits ? 13 : 12;
   }
 
   // Data rows start at Row 5
   const s1FirstDataRow = 5;
-  sortedForExcel.forEach((d, idx) => {
-    const rNum = s1FirstDataRow + idx;
-    const row = ws1.getRow(rNum);
-    row.height = 19;
-    const zebraFill = idx % 2 === 1 ? 'FFF8FAFC' : 'FFFFFFFF';
-    const isUnitBoundaryStart =
-      isAllUnits && idx > 0 && sortedForExcel[idx - 1].resolvedUnit !== d.resolvedUnit;
+  let s1OverallRowNum = -1;
 
-    const vals: Array<number | string | { formula: string; result: number }> = [
-      d.orderNo,
-      ...(isAllUnits ? [d.resolvedUnit] : []),
-      d.fullName,
-      d.role,
-    ];
-    fieldLocations.forEach(loc => {
-      const items = d.assignments.filter(
-        a => a.type === 'GOREV' && !a.isSupportDuty && a.locationId === loc.id
-      );
-      const days = items.reduce((s, a) => s + getDaysDiff(a.startDate, a.endDate), 0);
-      vals.push(items.length, days);
-    });
-    vals.push(d.dutyPeriods, d.dutyDays);
-    if (hasSupportDuties) {
-      vals.push(d.supportDutyPeriods, d.supportDutyDays);
-    }
-    if (hasStandbyLocations) {
-      vals.push(d.ankaraStandbyPeriods, d.ankaraStandbyDays);
-    }
-    vals.push(d.fmiPeriods, d.fmiDays, d.ankaraDays);
-
-    const dayFormulaParts = [
-      `${colIndexToLetter(dutyDaysColIdx)}${rNum}`,
-      ...(hasSupportDuties && supportDaysColIdx >= 0
-        ? [`${colIndexToLetter(supportDaysColIdx)}${rNum}`]
-        : []),
-      ...(hasStandbyLocations && standbyDaysColIdx >= 0
-        ? [`${colIndexToLetter(standbyDaysColIdx)}${rNum}`]
-        : []),
-      `${colIndexToLetter(fmiDaysColIdx)}${rNum}`,
-      `${colIndexToLetter(ankaraDaysColIdx)}${rNum}`,
-    ];
-    vals.push({ formula: dayFormulaParts.join('+'), result: d.totalDays });
-
-    vals.forEach((val, colIdx) => {
-      const cell = row.getCell(colIdx + 1);
-      cell.value = val;
-      cell.border = isUnitBoundaryStart
-        ? { ...thinBorder, top: { style: 'medium', color: { argb: 'FF475569' } } }
-        : thinBorder;
-
-      let bg = zebraFill;
-      let fg = 'FF0F172A';
-      let bold = false;
-
-      if (colIdx === orderColIdx1) {
-        fg = 'FF64748B';
-        cell.alignment = { vertical: 'middle', horizontal: 'center' };
-      } else if (colIdx === unitColIdx1) {
-        const uSt = UNIT_EXCEL_STYLES[d.resolvedUnit];
-        bg = uSt.bg;
-        fg = uSt.fg;
-        bold = true;
-        cell.alignment = { vertical: 'middle', horizontal: 'center', textRotation: 90 };
-      } else if (colIdx === nameColIdx1) {
-        bold = true;
-        cell.alignment = { vertical: 'middle', horizontal: 'left' };
-      } else if (colIdx === roleColIdx1) {
-        fg = 'FF475569';
-        cell.alignment = { vertical: 'middle', horizontal: 'left' };
-      } else {
-        cell.alignment = { vertical: 'middle', horizontal: 'right' };
-        cell.numFmt = '#,##0';
-        if (val === 0) fg = 'FFCBD5E1';
-      }
-
-      if (colIdx === dutyPeriodsColIdx || colIdx === dutyDaysColIdx) {
-        bg = 'FFEEF2FF';
-        fg = 'FF312E81';
-        bold = true;
-      } else if (hasSupportDuties && (colIdx === supportDaysColIdx - 1 || colIdx === supportDaysColIdx)) {
-        if (typeof val === 'number' && val > 0) {
-          bg = 'FFECFEFF';
-          fg = 'FF0E7490';
-          bold = true;
-        }
-      } else if (hasStandbyLocations && (colIdx === standbyDaysColIdx - 1 || colIdx === standbyDaysColIdx)) {
-        if (typeof val === 'number' && val > 0) {
-          bg = 'FFFFFBEB';
-          fg = 'FF92400E';
-          bold = true;
-        }
-      } else if (colIdx === fmiDaysColIdx - 1 || colIdx === fmiDaysColIdx) {
-        bg = 'FFFAF5FF';
-        fg = 'FF6B21A8';
-        bold = colIdx === fmiDaysColIdx;
-      } else if (colIdx === ankaraDaysColIdx) {
-        bg = 'FFECFDF5';
-        fg = 'FF065F46';
-        bold = true;
-      } else if (colIdx === totalDaysColIdx) {
-        bg = 'FFF1F5F9';
-        fg = 'FF0F172A';
-        bold = true;
-      }
-
-      cell.font = {
-        name: 'Calibri',
-        size: colIdx === unitColIdx1 ? 10.5 : 10,
-        bold,
-        color: { argb: fg },
-      };
-      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bg } };
-    });
-  });
-
-  // Merge vertical unit label cells in Sheet 1 when TÜMÜ
-  const unitStartRowByUnit = new Map<UnitLabel, number>();
   if (isAllUnits) {
-    unitGroups.forEach((group, gIdx) => {
-      const startR = s1FirstDataRow + group.startIdx;
-      const endR = s1FirstDataRow + group.endIdx;
-      unitStartRowByUnit.set(group.unit, startR);
-      const uSt = UNIT_EXCEL_STYLES[group.unit];
-      if (endR > startR) {
-        ws1.mergeCells(`B${startR}:B${endR}`);
+    const writeUnitAggregateRow = (
+      rNum: number,
+      orderLabel: string | number,
+      agg: UnitAggregateRow,
+      customBg?: string,
+      customFg?: string,
+      isSummary = false
+    ) => {
+      const row = ws1.getRow(rNum);
+      row.height = isSummary ? 22 : 21;
+      const uSt = UNIT_EXCEL_STYLES[agg.unit];
+      const vals: Array<number | string | { formula: string; result: number }> = [
+        orderLabel,
+        agg.label,
+        agg.count,
+      ];
+      agg.locAvgs.forEach(la => {
+        vals.push(la.periodsAvg, la.daysAvg);
+      });
+      vals.push(agg.dutyPeriodsAvg, agg.dutyDaysAvg);
+      if (hasSupportDuties) {
+        vals.push(agg.supportDutyPeriodsAvg, agg.supportDutyDaysAvg);
       }
-      const topUnitCell = ws1.getCell(`B${startR}`);
-      topUnitCell.value = group.unit;
-      topUnitCell.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: uSt.fg } };
-      topUnitCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: uSt.bg } };
-      topUnitCell.alignment = { vertical: 'middle', horizontal: 'center', textRotation: 90 };
-      for (let rr = startR; rr <= endR; rr++) {
-        ws1.getCell(`B${rr}`).border = {
-          ...thinBorder,
-          top:
-            rr === startR && gIdx > 0
-              ? { style: 'medium', color: { argb: 'FF475569' } }
-              : thinBorder.top,
-          bottom:
-            rr === endR && gIdx < unitGroups.length - 1
-              ? { style: 'medium', color: { argb: 'FF475569' } }
-              : thinBorder.bottom,
-        };
+      if (hasStandbyLocations) {
+        vals.push(agg.ankaraStandbyPeriodsAvg, agg.ankaraStandbyDaysAvg);
       }
-    });
-  }
+      vals.push(agg.fmiPeriodsAvg, agg.fmiDaysAvg, agg.ankaraDaysAvg);
 
-  // Totals row
-  const s1LastDataRow = s1FirstDataRow + sortedForExcel.length - 1;
-  if (sortedForExcel.length > 0) {
-    const totRowNum = s1LastDataRow + 1;
-    const totRow = ws1.getRow(totRowNum);
-    totRow.height = 22;
-    totRow.getCell(orderColIdx1 + 1).value = 'Σ';
-    if (isAllUnits) {
-      totRow.getCell(unitColIdx1 + 1).value = 'TÜMÜ';
-    }
-    totRow.getCell(nameColIdx1 + 1).value = `TOPLAM (${sortedForExcel.length} Personel)`;
-    totRow.getCell(roleColIdx1 + 1).value = 'Genel Toplam';
+      const dayFormulaParts = [
+        `${colIndexToLetter(dutyDaysColIdx)}${rNum}`,
+        ...(hasSupportDuties && supportDaysColIdx >= 0
+          ? [`${colIndexToLetter(supportDaysColIdx)}${rNum}`]
+          : []),
+        ...(hasStandbyLocations && standbyDaysColIdx >= 0
+          ? [`${colIndexToLetter(standbyDaysColIdx)}${rNum}`]
+          : []),
+        `${colIndexToLetter(fmiDaysColIdx)}${rNum}`,
+        `${colIndexToLetter(ankaraDaysColIdx)}${rNum}`,
+      ];
+      vals.push({ formula: dayFormulaParts.join('+'), result: agg.totalDaysAvg });
 
-    for (let c = 0; c < totalCols1; c++) {
-      const cell = totRow.getCell(c + 1);
-      if (c >= fixedCols1) {
-        const cLet = colIndexToLetter(c);
-        const colSum = sortedForExcel.reduce((acc, _d, idx) => {
-          const v = ws1.getRow(s1FirstDataRow + idx).getCell(c + 1).value;
-          const n =
-            typeof v === 'number'
-              ? v
-              : typeof v === 'object' && v !== null && 'result' in v && typeof v.result === 'number'
-              ? v.result
-              : 0;
-          return acc + n;
-        }, 0);
-        cell.value = { formula: `SUM(${cLet}${s1FirstDataRow}:${cLet}${s1LastDataRow})`, result: colSum };
-        cell.alignment = { vertical: 'middle', horizontal: 'right' };
-        cell.numFmt = '#,##0';
-      } else {
-        cell.alignment = {
-          vertical: 'middle',
-          horizontal: c === orderColIdx1 || c === unitColIdx1 ? 'center' : 'left',
-        };
-      }
-      cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
-      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
-      cell.border = {
-        top: { style: 'medium', color: { argb: 'FF64748B' } },
-        bottom: { style: 'double', color: { argb: 'FF475569' } },
-        left: { style: 'thin', color: { argb: 'FF94A3B8' } },
-        right: { style: 'thin', color: { argb: 'FF94A3B8' } },
-      };
-    }
-  }
+      vals.forEach((val, colIdx) => {
+        const cell = row.getCell(colIdx + 1);
+        cell.value = val;
+        cell.border = isSummary
+          ? {
+              top: { style: 'medium', color: { argb: 'FF64748B' } },
+              bottom: { style: 'thin', color: { argb: 'FF94A3B8' } },
+              left: { style: 'thin', color: { argb: 'FF94A3B8' } },
+              right: { style: 'thin', color: { argb: 'FF94A3B8' } },
+            }
+          : thinBorder;
 
-  // =========================================================================
-  // SHEET 2: GÖREV VE FMI PERİYOTLARI (Styled Chronology Table)
-  // =========================================================================
-  const ws2 = wb.addWorksheet(sheet2Name, {
-    views: [{ state: 'frozen', ySplit: 3 }],
-  });
+        let bg = customBg || (rNum % 2 === 0 ? 'FFF8FAFC' : 'FFFFFFFF');
+        let fg = customFg || 'FF0F172A';
+        let bold = isSummary;
 
-  const sheet2Headers = [
-    'Sıra No',
-    ...(isAllUnits ? ['Birim'] : []),
-    'Personel Adı',
-    'Görevi',
-    'Tür',
-    'Bölge',
-    'Tarih Aralığı',
-    'Başlangıç',
-    'Bitiş',
-    'Gün Sayısı',
-  ];
-  const lastColLetter2 = colIndexToLetter(sheet2Headers.length - 1);
+        if (colIdx === orderColIdx1) {
+          if (!isSummary) fg = 'FF64748B';
+          cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        } else if (colIdx === unitColIdx1) {
+          if (!isSummary) {
+            bg = uSt.bg;
+            fg = uSt.fg;
+          }
+          bold = true;
+          cell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+        } else if (colIdx === roleColIdx1) {
+          cell.alignment = { vertical: 'middle', horizontal: 'center' };
+          cell.numFmt = '#,##0';
+          bold = true;
+        } else {
+          const isBellOnlyCol =
+            (hasSupportDuties &&
+              supportDaysColIdx >= 0 &&
+              (colIdx === supportDaysColIdx - 1 || colIdx === supportDaysColIdx)) ||
+            (hasStandbyLocations &&
+              standbyDaysColIdx >= 0 &&
+              (colIdx === standbyDaysColIdx - 1 || colIdx === standbyDaysColIdx));
+          const isNotApplicable = !isSummary && agg.unit !== 'Bell-429' && isBellOnlyCol;
+          cell.alignment = {
+            vertical: 'middle',
+            horizontal: isNotApplicable ? 'center' : 'right',
+          };
+          cell.numFmt = isNotApplicable ? '0.0;0.0;"—"' : '#,##0.0';
+          if ((val === 0 && !isSummary) || isNotApplicable) fg = 'FFCBD5E1';
+        }
 
-  ws2.mergeCells(`A1:${lastColLetter2}1`);
-  const ws2Title = ws2.getCell('A1');
-  ws2Title.value = `${deptDisplayLabel} · ${personnelType} — PERSONEL GÖREV VE FMI PERİYOT KRONOLOJİSİ`;
-  ws2Title.font = { name: 'Calibri', size: 13, bold: true, color: { argb: 'FFFFFFFF' } };
-  ws2Title.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF312E81' } };
-  ws2Title.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-  ws2.getRow(1).height = 28;
+        if (!isSummary) {
+          if (colIdx === dutyPeriodsColIdx || colIdx === dutyDaysColIdx) {
+            bg = 'FFEEF2FF';
+            fg = 'FF312E81';
+            bold = true;
+          } else if (
+            hasSupportDuties &&
+            (colIdx === supportDaysColIdx - 1 || colIdx === supportDaysColIdx) &&
+            typeof val === 'number' &&
+            val > 0
+          ) {
+            bg = 'FFECFEFF';
+            fg = 'FF0E7490';
+            bold = true;
+          } else if (
+            hasStandbyLocations &&
+            (colIdx === standbyDaysColIdx - 1 || colIdx === standbyDaysColIdx) &&
+            typeof val === 'number' &&
+            val > 0
+          ) {
+            bg = 'FFFFFBEB';
+            fg = 'FF92400E';
+            bold = true;
+          } else if (colIdx === fmiDaysColIdx - 1 || colIdx === fmiDaysColIdx) {
+            bg = 'FFFAF5FF';
+            fg = 'FF6B21A8';
+            bold = colIdx === fmiDaysColIdx;
+          } else if (colIdx === ankaraDaysColIdx) {
+            bg = 'FFECFDF5';
+            fg = 'FF065F46';
+            bold = true;
+          } else if (colIdx === totalDaysColIdx) {
+            bg = 'FFF1F5F9';
+            fg = 'FF0F172A';
+            bold = true;
+          }
+        }
 
-  ws2.mergeCells(`A2:${lastColLetter2}2`);
-  const ws2Sub = ws2.getCell('A2');
-  ws2Sub.value = `Sezon: ${seasonRangeLabel} (${totalSeasonDays} Gün) · Tüm saha görevleri, Ankara bekleme nöbetleri ve FMI dinlenme dönemleri`;
-  ws2Sub.font = { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF312E81' } };
-  ws2Sub.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEEF2FF' } };
-  ws2Sub.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-  ws2.getRow(2).height = 20;
-
-  const s2OrderCol = 0;
-  const s2UnitCol = isAllUnits ? 1 : -1;
-  const s2NameCol = isAllUnits ? 2 : 1;
-  const s2TypeCol = isAllUnits ? 4 : 3;
-  const s2StartCol = isAllUnits ? 7 : 6;
-  const s2EndCol = isAllUnits ? 8 : 7;
-  const s2DaysCol = isAllUnits ? 9 : 8;
-
-  const ws2HeaderRow = ws2.getRow(3);
-  ws2HeaderRow.height = 22;
-  sheet2Headers.forEach((h, idx) => {
-    const cell = ws2HeaderRow.getCell(idx + 1);
-    cell.value = h;
-    cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
-    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF4338CA' } };
-    cell.alignment = {
-      vertical: 'middle',
-      horizontal:
-        idx === s2OrderCol || idx === s2UnitCol || idx === s2StartCol || idx === s2EndCol
-          ? 'center'
-          : idx === s2DaysCol
-          ? 'right'
-          : 'left',
+        cell.font = { name: 'Calibri', size: 10, bold, color: { argb: fg } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bg } };
+      });
     };
-    cell.border = headerBorder;
-  });
 
-  const ws2Widths = [10, ...(isAllUnits ? [12] : []), 28, 23, 20, 22, 24, 13, 13, 12];
-  ws2Widths.forEach((w, idx) => {
-    ws2.getColumn(idx + 1).width = w;
-  });
+    unitSummaryRows.forEach((agg, idx) => {
+      writeUnitAggregateRow(s1FirstDataRow + idx, idx + 1, agg);
+    });
 
-  let ws2RowIdx = 4;
-  sortedForExcel.forEach(d => {
-    const sortedAssignments = [...d.assignments].sort((a, b) =>
-      a.startDate.localeCompare(b.startDate)
-    );
-    sortedAssignments.forEach(a => {
-      const loc = locations.find(l => l.id === a.locationId);
-      const days = getDaysDiff(a.startDate, a.endDate);
-      const isStandby =
-        (department === 'Bell-429' || department === 'TÜMÜ') &&
-        a.locationId &&
-        isBell429StandbyRegion({ id: a.locationId });
-      const isSupport = Boolean(a.isSupportDuty);
-
-      const row = ws2.getRow(ws2RowIdx);
+    let nextSummaryRow = s1FirstDataRow + unitSummaryRows.length;
+    if (overallSummaryRow && sortedForExcel.length > 0) {
+      s1OverallRowNum = nextSummaryRow++;
+      writeUnitAggregateRow(s1OverallRowNum, 'Σ', overallSummaryRow, 'FFE2E8F0', 'FF0F172A', true);
+    }
+  } else {
+    sortedForExcel.forEach((d, idx) => {
+      const rNum = s1FirstDataRow + idx;
+      const row = ws1.getRow(rNum);
       row.height = 19;
-      const zebra = ws2RowIdx % 2 === 1 ? 'FFF8FAFC' : 'FFFFFFFF';
-      const kindLabel =
-        a.type === 'FMI'
-          ? 'FMI Dinlenme'
-          : isStandby
-          ? standbyBarLabel
-          : isSupport
-          ? supportBarLabel
-          : 'Saha Görevi';
+      const zebraFill = idx % 2 === 1 ? 'FFF8FAFC' : 'FFFFFFFF';
 
-      const values = [
+      const vals: Array<number | string | { formula: string; result: number }> = [
         d.orderNo,
-        ...(isAllUnits ? [d.resolvedUnit] : []),
         d.fullName,
         d.role,
-        kindLabel,
-        loc ? loc.name : a.type === 'FMI' ? 'FMI' : ankaraLabel,
-        formatDateRange(a.startDate, a.endDate),
-        a.startDate,
-        a.endDate,
-        days,
       ];
+      fieldLocations.forEach(loc => {
+        const items = d.assignments.filter(
+          a => a.type === 'GOREV' && !a.isSupportDuty && a.locationId === loc.id
+        );
+        const days = items.reduce((s, a) => s + getDaysDiff(a.startDate, a.endDate), 0);
+        vals.push(items.length, days);
+      });
+      vals.push(d.dutyPeriods, d.dutyDays);
+      if (hasSupportDuties) {
+        vals.push(d.supportDutyPeriods, d.supportDutyDays);
+      }
+      if (hasStandbyLocations) {
+        vals.push(d.ankaraStandbyPeriods, d.ankaraStandbyDays);
+      }
+      vals.push(d.fmiPeriods, d.fmiDays, d.ankaraDays);
 
-      values.forEach((val, colIdx) => {
+      const dayFormulaParts = [
+        `${colIndexToLetter(dutyDaysColIdx)}${rNum}`,
+        ...(hasSupportDuties && supportDaysColIdx >= 0
+          ? [`${colIndexToLetter(supportDaysColIdx)}${rNum}`]
+          : []),
+        ...(hasStandbyLocations && standbyDaysColIdx >= 0
+          ? [`${colIndexToLetter(standbyDaysColIdx)}${rNum}`]
+          : []),
+        `${colIndexToLetter(fmiDaysColIdx)}${rNum}`,
+        `${colIndexToLetter(ankaraDaysColIdx)}${rNum}`,
+      ];
+      vals.push({ formula: dayFormulaParts.join('+'), result: d.totalDays });
+
+      vals.forEach((val, colIdx) => {
         const cell = row.getCell(colIdx + 1);
         cell.value = val;
         cell.border = thinBorder;
 
-        let bg = zebra;
+        let bg = zebraFill;
         let fg = 'FF0F172A';
-        let bold = colIdx === s2NameCol || colIdx === s2DaysCol;
+        let bold = false;
 
-        if (colIdx === s2UnitCol) {
-          const uSt = UNIT_EXCEL_STYLES[d.resolvedUnit];
-          bg = uSt.bg;
-          fg = uSt.fg;
+        if (colIdx === orderColIdx1) {
+          fg = 'FF64748B';
+          cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        } else if (colIdx === nameColIdx1) {
           bold = true;
-        } else if (colIdx === s2TypeCol) {
-          if (a.type === 'FMI') {
-            bg = 'FFF3E8FF';
-            fg = 'FF6B21A8';
-          } else if (isStandby) {
-            bg = 'FFFEF3C7';
-            fg = 'FF92400E';
-          } else if (isSupport) {
-            bg = 'FFCFFAFE';
-            fg = 'FF155E75';
-          } else {
-            bg = 'FFE0E7FF';
-            fg = 'FF312E81';
+          cell.alignment = { vertical: 'middle', horizontal: 'left' };
+        } else if (colIdx === roleColIdx1) {
+          fg = 'FF475569';
+          cell.alignment = { vertical: 'middle', horizontal: 'left' };
+        } else {
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+          cell.numFmt = '#,##0';
+          if (val === 0) fg = 'FFCBD5E1';
+        }
+
+        if (colIdx === dutyPeriodsColIdx || colIdx === dutyDaysColIdx) {
+          bg = 'FFEEF2FF';
+          fg = 'FF312E81';
+          bold = true;
+        } else if (hasSupportDuties && (colIdx === supportDaysColIdx - 1 || colIdx === supportDaysColIdx)) {
+          if (typeof val === 'number' && val > 0) {
+            bg = 'FFECFEFF';
+            fg = 'FF0E7490';
+            bold = true;
           }
+        } else if (hasStandbyLocations && (colIdx === standbyDaysColIdx - 1 || colIdx === standbyDaysColIdx)) {
+          if (typeof val === 'number' && val > 0) {
+            bg = 'FFFFFBEB';
+            fg = 'FF92400E';
+            bold = true;
+          }
+        } else if (colIdx === fmiDaysColIdx - 1 || colIdx === fmiDaysColIdx) {
+          bg = 'FFFAF5FF';
+          fg = 'FF6B21A8';
+          bold = colIdx === fmiDaysColIdx;
+        } else if (colIdx === ankaraDaysColIdx) {
+          bg = 'FFECFDF5';
+          fg = 'FF065F46';
+          bold = true;
+        } else if (colIdx === totalDaysColIdx) {
+          bg = 'FFF1F5F9';
+          fg = 'FF0F172A';
           bold = true;
         }
 
         cell.font = { name: 'Calibri', size: 10, bold, color: { argb: fg } };
         cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bg } };
-        cell.alignment = {
-          vertical: 'middle',
-          horizontal:
-            colIdx === s2OrderCol || colIdx === s2UnitCol || colIdx === s2StartCol || colIdx === s2EndCol
-              ? 'center'
-              : colIdx === s2DaysCol
-              ? 'right'
-              : 'left',
-        };
-        if (colIdx === s2DaysCol) cell.numFmt = '#,##0';
       });
-      ws2RowIdx += 1;
     });
+
+    // Totals row for single-unit reports
+    const s1LastDataRow = s1FirstDataRow + sortedForExcel.length - 1;
+    if (sortedForExcel.length > 0) {
+      const totRowNum = s1LastDataRow + 1;
+      const totRow = ws1.getRow(totRowNum);
+      totRow.height = 22;
+      totRow.getCell(orderColIdx1 + 1).value = 'Σ';
+      totRow.getCell(nameColIdx1 + 1).value = `TOPLAM (${sortedForExcel.length} Personel)`;
+      totRow.getCell(roleColIdx1 + 1).value = 'Genel Toplam';
+
+      for (let c = 0; c < totalCols1; c++) {
+        const cell = totRow.getCell(c + 1);
+        if (c >= fixedCols1) {
+          const cLet = colIndexToLetter(c);
+          const colSum = sortedForExcel.reduce((acc, _d, idx) => {
+            const v = ws1.getRow(s1FirstDataRow + idx).getCell(c + 1).value;
+            const n =
+              typeof v === 'number'
+                ? v
+                : typeof v === 'object' && v !== null && 'result' in v && typeof v.result === 'number'
+                ? v.result
+                : 0;
+            return acc + n;
+          }, 0);
+          cell.value = { formula: `SUM(${cLet}${s1FirstDataRow}:${cLet}${s1LastDataRow})`, result: colSum };
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+          cell.numFmt = '#,##0';
+        } else {
+          cell.alignment = {
+            vertical: 'middle',
+            horizontal: c === orderColIdx1 ? 'center' : 'left',
+          };
+        }
+        cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
+        cell.border = {
+          top: { style: 'medium', color: { argb: 'FF64748B' } },
+          bottom: { style: 'double', color: { argb: 'FF475569' } },
+          left: { style: 'thin', color: { argb: 'FF94A3B8' } },
+          right: { style: 'thin', color: { argb: 'FF94A3B8' } },
+        };
+      }
+    }
+  }
+
+  // =========================================================================
+  // SHEET 2: BİRİM BAZLI DAĞILIM (TÜMÜ) veya GÖREV VE FMI PERİYOTLARI (Tek Birim)
+  // =========================================================================
+  const ws2 = wb.addWorksheet(sheet2Name, {
+    views: [{ state: 'frozen', ySplit: 3 }],
   });
+
+  if (isAllUnits) {
+    const s2Headers = [
+      'Birim',
+      'Kadro',
+      'Kategori',
+      'Toplam Gün',
+      'Kişi Başı Ort.',
+      'Min Gün',
+      'Max Gün',
+    ];
+    const lastColLetter2 = colIndexToLetter(s2Headers.length - 1);
+
+    ws2.mergeCells(`A1:${lastColLetter2}1`);
+    const ws2Title = ws2.getCell('A1');
+    ws2Title.value = `${deptDisplayLabel} · ${personnelType} — BİRİM BAZLI DAĞILIM KARŞILAŞTIRMA`;
+    ws2Title.font = { name: 'Calibri', size: 13, bold: true, color: { argb: 'FFFFFFFF' } };
+    ws2Title.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF312E81' } };
+    ws2Title.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws2.getRow(1).height = 28;
+
+    ws2.mergeCells(`A2:${lastColLetter2}2`);
+    const ws2Sub = ws2.getCell('A2');
+    ws2Sub.value = `Sezon: ${seasonRangeLabel} (${totalSeasonDays} Gün) · Kişi bazlı satır içermez; her birim için toplam, kişi başı ortalama, minimum ve maksimum gün dağılımı`;
+    ws2Sub.font = { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF312E81' } };
+    ws2Sub.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEEF2FF' } };
+    ws2Sub.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws2.getRow(2).height = 20;
+
+    const ws2HeaderRow = ws2.getRow(3);
+    ws2HeaderRow.height = 22;
+    s2Headers.forEach((h, idx) => {
+      const cell = ws2HeaderRow.getCell(idx + 1);
+      cell.value = h;
+      cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF4338CA' } };
+      cell.alignment = {
+        vertical: 'middle',
+        horizontal: idx === 0 || idx === 1 ? 'center' : idx === 2 ? 'left' : 'right',
+      };
+      cell.border = headerBorder;
+    });
+
+    [28, 11, 28, 15, 16, 13, 13].forEach((w, idx) => {
+      ws2.getColumn(idx + 1).width = w;
+    });
+
+    const catSpecs: Array<{
+      label: string;
+      bg: string;
+      fg: string;
+      pick: (p: (typeof sortedForExcel)[number]) => number;
+    }> = [
+      { label: 'Dış Görev', bg: 'FFE0E7FF', fg: 'FF312E81', pick: p => p.dutyDays },
+      ...(hasSupportDuties
+        ? [{ label: supportBarLabel, bg: 'FFCFFAFE', fg: 'FF155E75', pick: (p: (typeof sortedForExcel)[number]) => p.supportDutyDays }]
+        : []),
+      ...(hasStandbyLocations
+        ? [{ label: standbyBarLabel, bg: 'FFFEF3C7', fg: 'FF92400E', pick: (p: (typeof sortedForExcel)[number]) => p.ankaraStandbyDays }]
+        : []),
+      { label: 'FMI Dinlenme', bg: 'FFF3E8FF', fg: 'FF6B21A8', pick: p => p.fmiDays },
+      { label: ankaraLabel, bg: 'FFECFDF5', fg: 'FF065F46', pick: p => p.ankaraDays },
+    ];
+
+    let rPtr = 4;
+    unitSummaryRows.forEach((u, uIdx) => {
+      const uSt = UNIT_EXCEL_STYLES[u.unit];
+      const unitCatSpecs = catSpecs.filter(cat => {
+        if (
+          u.unit !== 'Bell-429' &&
+          (cat.label === standbyBarLabel || cat.label === supportBarLabel)
+        ) {
+          return false;
+        }
+        return true;
+      });
+      unitCatSpecs.forEach((cat, cIdx) => {
+        const vals = u.items.map(cat.pick);
+        const sum = vals.reduce((a, b) => a + b, 0);
+        const avg = vals.length > 0 ? Number((sum / vals.length).toFixed(1)) : 0;
+        const min = vals.length > 0 ? Math.min(...vals) : 0;
+        const max = vals.length > 0 ? Math.max(...vals) : 0;
+
+        const row = ws2.getRow(rPtr++);
+        row.height = 20;
+        const zebra = cIdx % 2 === 1 ? 'FFF8FAFC' : 'FFFFFFFF';
+        const rowData = [u.label, u.count, cat.label, sum, avg, min, max];
+        rowData.forEach((val, colIdx) => {
+          const cell = row.getCell(colIdx + 1);
+          cell.value = val;
+          cell.border =
+            cIdx === 0 && uIdx > 0
+              ? { ...thinBorder, top: { style: 'medium', color: { argb: 'FF475569' } } }
+              : thinBorder;
+
+          if (colIdx === 0) {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: uSt.bg } };
+            cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: uSt.fg } };
+            cell.alignment = { vertical: 'middle', horizontal: 'center' };
+          } else if (colIdx === 1) {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: zebra } };
+            cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF334155' } };
+            cell.alignment = { vertical: 'middle', horizontal: 'center' };
+            cell.numFmt = '#,##0';
+          } else if (colIdx === 2) {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: cat.bg } };
+            cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: cat.fg } };
+            cell.alignment = { vertical: 'middle', horizontal: 'left' };
+          } else {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: zebra } };
+            cell.font = {
+              name: 'Calibri',
+              size: 10,
+              bold: colIdx === 4,
+              color: { argb: colIdx === 4 ? cat.fg : 'FF0F172A' },
+            };
+            cell.alignment = { vertical: 'middle', horizontal: 'right' };
+            cell.numFmt = colIdx === 4 ? '#,##0.0' : '#,##0';
+          }
+        });
+      });
+    });
+  } else {
+    const sheet2Headers = [
+      'Sıra No',
+      'Personel Adı',
+      'Görevi',
+      'Tür',
+      'Bölge',
+      'Tarih Aralığı',
+      'Başlangıç',
+      'Bitiş',
+      'Gün Sayısı',
+    ];
+    const lastColLetter2 = colIndexToLetter(sheet2Headers.length - 1);
+
+    ws2.mergeCells(`A1:${lastColLetter2}1`);
+    const ws2Title = ws2.getCell('A1');
+    ws2Title.value = `${deptDisplayLabel} · ${personnelType} — PERSONEL GÖREV VE FMI PERİYOT KRONOLOJİSİ`;
+    ws2Title.font = { name: 'Calibri', size: 13, bold: true, color: { argb: 'FFFFFFFF' } };
+    ws2Title.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF312E81' } };
+    ws2Title.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws2.getRow(1).height = 28;
+
+    ws2.mergeCells(`A2:${lastColLetter2}2`);
+    const ws2Sub = ws2.getCell('A2');
+    ws2Sub.value = `Sezon: ${seasonRangeLabel} (${totalSeasonDays} Gün) · Tüm dış görevler, Ankara bekleme nöbetleri ve FMI dinlenme dönemleri`;
+    ws2Sub.font = { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF312E81' } };
+    ws2Sub.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEEF2FF' } };
+    ws2Sub.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws2.getRow(2).height = 20;
+
+    const s2OrderCol = 0;
+    const s2NameCol = 1;
+    const s2TypeCol = 3;
+    const s2StartCol = 6;
+    const s2EndCol = 7;
+    const s2DaysCol = 8;
+
+    const ws2HeaderRow = ws2.getRow(3);
+    ws2HeaderRow.height = 22;
+    sheet2Headers.forEach((h, idx) => {
+      const cell = ws2HeaderRow.getCell(idx + 1);
+      cell.value = h;
+      cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF4338CA' } };
+      cell.alignment = {
+        vertical: 'middle',
+        horizontal:
+          idx === s2OrderCol || idx === s2StartCol || idx === s2EndCol
+            ? 'center'
+            : idx === s2DaysCol
+            ? 'right'
+            : 'left',
+      };
+      cell.border = headerBorder;
+    });
+
+    [10, 28, 23, 20, 22, 24, 13, 13, 12].forEach((w, idx) => {
+      ws2.getColumn(idx + 1).width = w;
+    });
+
+    let ws2RowIdx = 4;
+    sortedForExcel.forEach(d => {
+      const sortedAssignments = [...d.assignments].sort((a, b) =>
+        a.startDate.localeCompare(b.startDate)
+      );
+      sortedAssignments.forEach(a => {
+        const loc = locations.find(l => l.id === a.locationId);
+        const days = getDaysDiff(a.startDate, a.endDate);
+        const isStandby =
+          department === 'Bell-429' &&
+          a.locationId &&
+          isBell429StandbyRegion({ id: a.locationId });
+        const isSupport = Boolean(a.isSupportDuty);
+
+        const row = ws2.getRow(ws2RowIdx);
+        row.height = 19;
+        const zebra = ws2RowIdx % 2 === 1 ? 'FFF8FAFC' : 'FFFFFFFF';
+        const kindLabel =
+          a.type === 'FMI'
+            ? 'FMI Dinlenme'
+            : isStandby
+            ? standbyBarLabel
+            : isSupport
+            ? supportBarLabel
+            : 'Dış Görev';
+
+        const values = [
+          d.orderNo,
+          d.fullName,
+          d.role,
+          kindLabel,
+          loc ? loc.name : a.type === 'FMI' ? 'FMI' : ankaraLabel,
+          formatDateRange(a.startDate, a.endDate),
+          a.startDate,
+          a.endDate,
+          days,
+        ];
+
+        values.forEach((val, colIdx) => {
+          const cell = row.getCell(colIdx + 1);
+          cell.value = val;
+          cell.border = thinBorder;
+
+          let bg = zebra;
+          let fg = 'FF0F172A';
+          let bold = colIdx === s2NameCol || colIdx === s2DaysCol;
+
+          if (colIdx === s2TypeCol) {
+            if (a.type === 'FMI') {
+              bg = 'FFF3E8FF';
+              fg = 'FF6B21A8';
+            } else if (isStandby) {
+              bg = 'FFFEF3C7';
+              fg = 'FF92400E';
+            } else if (isSupport) {
+              bg = 'FFCFFAFE';
+              fg = 'FF155E75';
+            } else {
+              bg = 'FFE0E7FF';
+              fg = 'FF312E81';
+            }
+            bold = true;
+          }
+
+          cell.font = { name: 'Calibri', size: 10, bold, color: { argb: fg } };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bg } };
+          cell.alignment = {
+            vertical: 'middle',
+            horizontal:
+              colIdx === s2OrderCol || colIdx === s2StartCol || colIdx === s2EndCol
+                ? 'center'
+                : colIdx === s2DaysCol
+                ? 'right'
+                : 'left',
+          };
+          if (colIdx === s2DaysCol) cell.numFmt = '#,##0';
+        });
+        ws2RowIdx += 1;
+      });
+    });
+  }
 
   // =========================================================================
   // SHEET 3: GRAFİK ANALİZİ (Formula-Linked Table + Embedded Chart + PNG Chart)
@@ -1139,23 +1498,24 @@ export const buildStatisticsWorkbookBuffer = async ({
     views: [{ state: 'frozen', ySplit: 4 }],
   });
 
-  const sheet3Headers = [
-    ...(isAllUnits ? ['Birim'] : []),
-    'Personel Adı',
-    'Saha Görev Günü',
-  ];
+  const sheet3Headers = isAllUnits
+    ? ['Birim', 'Kadro', 'Dış Görev Günü']
+    : ['Personel Adı', 'Dış Görev Günü'];
   if (hasSupportDuties) sheet3Headers.push(supportBarLabel);
   if (hasStandbyLocations) sheet3Headers.push(standbyBarLabel);
   sheet3Headers.push('FMI Dinlenme', ankaraLabel);
 
   const s3UnitCol = isAllUnits ? 0 : -1;
-  const s3NameCol = isAllUnits ? 1 : 0;
+  const s3CountCol = isAllUnits ? 1 : -1;
+  const s3NameCol = isAllUnits ? 0 : 0;
   const s3NumericStartCol = isAllUnits ? 2 : 1;
 
   const lastColLetter3 = colIndexToLetter(sheet3Headers.length - 1);
   ws3.mergeCells(`A1:${lastColLetter3}1`);
   const ws3Title = ws3.getCell('A1');
-  ws3Title.value = `${deptDisplayLabel} · ${personnelType} — KÖPRÜLÜ GRAFİK VERİLERİ VE DAĞILIM GRAFİĞİ`;
+  ws3Title.value = isAllUnits
+    ? `${deptDisplayLabel} · ${personnelType} — BİRİM ORTALAMALARI GRAFİK ANALİZİ`
+    : `${deptDisplayLabel} · ${personnelType} — KÖPRÜLÜ GRAFİK VERİLERİ VE DAĞILIM GRAFİĞİ`;
   ws3Title.font = { name: 'Calibri', size: 12, bold: true, color: { argb: 'FFFFFFFF' } };
   ws3Title.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF065F46' } };
   ws3Title.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
@@ -1174,8 +1534,12 @@ export const buildStatisticsWorkbookBuffer = async ({
   const ws3HeaderRow = ws3.getRow(4);
   ws3HeaderRow.height = 24;
   const s3HeaderColors = [
-    ...(isAllUnits ? [{ bg: 'FFCBD5E1', fg: 'FF0F172A' }] : []),
-    { bg: 'FFE2E8F0', fg: 'FF0F172A' },
+    ...(isAllUnits
+      ? [
+          { bg: 'FFCBD5E1', fg: 'FF0F172A' },
+          { bg: 'FFE2E8F0', fg: 'FF0F172A' },
+        ]
+      : [{ bg: 'FFE2E8F0', fg: 'FF0F172A' }]),
     { bg: 'FFC7D2FE', fg: 'FF1E1B4B' },
     ...(hasSupportDuties ? [{ bg: 'FFCFFAFE', fg: 'FF155E75' }] : []),
     ...(hasStandbyLocations ? [{ bg: 'FFFEF3C7', fg: 'FF78350F' }] : []),
@@ -1189,14 +1553,16 @@ export const buildStatisticsWorkbookBuffer = async ({
     cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: s3HeaderColors[idx].bg } };
     cell.alignment = {
       vertical: 'middle',
-      horizontal: idx === s3UnitCol ? 'center' : idx === s3NameCol ? 'left' : 'right',
+      horizontal: idx === s3CountCol ? 'center' : idx === s3NameCol ? 'left' : 'right',
       wrapText: true,
     };
     cell.border = headerBorder;
-    ws3.getColumn(idx + 1).width = idx === s3UnitCol ? 12 : idx === s3NameCol ? 29 : 22;
+    ws3.getColumn(idx + 1).width =
+      idx === s3UnitCol ? 28 : idx === s3CountCol ? 11 : idx === s3NameCol ? 29 : 22;
   });
 
-  const s1NameCol = colIndexToLetter(nameColIdx1);
+  const s1NameCol = colIndexToLetter(isAllUnits ? unitColIdx1 : nameColIdx1);
+  const s1CountCol = colIndexToLetter(roleColIdx1);
   const s1DutyCol = colIndexToLetter(dutyDaysColIdx);
   const s1SupportCol = supportDaysColIdx >= 0 ? colIndexToLetter(supportDaysColIdx) : '';
   const s1StandbyCol = standbyDaysColIdx >= 0 ? colIndexToLetter(standbyDaysColIdx) : '';
@@ -1204,46 +1570,129 @@ export const buildStatisticsWorkbookBuffer = async ({
   const s1AnkaraCol = colIndexToLetter(ankaraDaysColIdx);
 
   const s3FirstDataRow = 5;
-  sortedForExcel.forEach((d, idx) => {
-    const s1Row = s1FirstDataRow + idx;
-    const s3Row = s3FirstDataRow + idx;
-    const row = ws3.getRow(s3Row);
-    row.height = 19;
-    const zebra = idx % 2 === 1 ? 'FFF8FAFC' : 'FFFFFFFF';
+  let s3LastDataRow = s3FirstDataRow - 1;
 
-    const formulas: Array<{ formula: string; result: string | number }> = [
-      ...(isAllUnits
-        ? [
-            {
-              formula: `'${sheet1Name}'!B${unitStartRowByUnit.get(d.resolvedUnit) || s1Row}`,
-              result: d.resolvedUnit,
-            },
-          ]
-        : []),
-      { formula: `'${sheet1Name}'!${s1NameCol}${s1Row}`, result: d.fullName },
-      { formula: `'${sheet1Name}'!${s1DutyCol}${s1Row}`, result: d.dutyDays },
-    ];
-    if (hasSupportDuties && s1SupportCol) {
-      formulas.push({ formula: `'${sheet1Name}'!${s1SupportCol}${s1Row}`, result: d.supportDutyDays });
-    }
-    if (hasStandbyLocations && s1StandbyCol) {
-      formulas.push({ formula: `'${sheet1Name}'!${s1StandbyCol}${s1Row}`, result: d.ankaraStandbyDays });
-    }
-    formulas.push(
-      { formula: `'${sheet1Name}'!${s1FmiCol}${s1Row}`, result: d.fmiDays },
-      { formula: `'${sheet1Name}'!${s1AnkaraCol}${s1Row}`, result: d.ankaraDays }
-    );
+  const chartDataRows: Array<ExcelPersonStat & { resolvedUnit: UnitLabel }> = isAllUnits
+    ? unitSummaryRows.map((u, idx) => ({
+        id: `unit-${u.unit}-${idx}`,
+        orderNo: idx + 1,
+        fullName: u.label,
+        role: `${u.count} Personel`,
+        unit: u.unit,
+        resolvedUnit: u.unit,
+        dutyDays: u.dutyDaysAvg,
+        dutyPeriods: u.dutyPeriodsAvg,
+        supportDutyDays: u.supportDutyDaysAvg,
+        supportDutyPeriods: u.supportDutyPeriodsAvg,
+        ankaraStandbyDays: u.ankaraStandbyDaysAvg,
+        ankaraStandbyPeriods: u.ankaraStandbyPeriodsAvg,
+        fmiDays: u.fmiDaysAvg,
+        fmiPeriods: u.fmiPeriodsAvg,
+        ankaraDays: u.ankaraDaysAvg,
+        totalDays: u.totalDaysAvg,
+        assignments: [],
+      }))
+    : sortedForExcel;
 
-    formulas.forEach((item, colIdx) => {
-      const cell = row.getCell(colIdx + 1);
-      cell.value = item;
-      cell.border = thinBorder;
-      if (colIdx === s3UnitCol) {
-        const uSt = UNIT_EXCEL_STYLES[d.resolvedUnit];
-        cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: uSt.fg } };
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: uSt.bg } };
-        cell.alignment = { vertical: 'middle', horizontal: 'center' };
-      } else {
+  if (isAllUnits) {
+    const writeS3AggRow = (
+      s3RowNum: number,
+      s1RowNum: number,
+      agg: UnitAggregateRow,
+      customBg?: string,
+      customFg?: string,
+      isSummary = false
+    ) => {
+      const row = ws3.getRow(s3RowNum);
+      row.height = isSummary ? 22 : 21;
+      const uSt = UNIT_EXCEL_STYLES[agg.unit];
+      const formulas: Array<{ formula: string; result: string | number }> = [
+        { formula: `'${sheet1Name}'!${s1NameCol}${s1RowNum}`, result: agg.label },
+        { formula: `'${sheet1Name}'!${s1CountCol}${s1RowNum}`, result: agg.count },
+        { formula: `'${sheet1Name}'!${s1DutyCol}${s1RowNum}`, result: agg.dutyDaysAvg },
+      ];
+      if (hasSupportDuties && s1SupportCol) {
+        formulas.push({ formula: `'${sheet1Name}'!${s1SupportCol}${s1RowNum}`, result: agg.supportDutyDaysAvg });
+      }
+      if (hasStandbyLocations && s1StandbyCol) {
+        formulas.push({ formula: `'${sheet1Name}'!${s1StandbyCol}${s1RowNum}`, result: agg.ankaraStandbyDaysAvg });
+      }
+      formulas.push(
+        { formula: `'${sheet1Name}'!${s1FmiCol}${s1RowNum}`, result: agg.fmiDaysAvg },
+        { formula: `'${sheet1Name}'!${s1AnkaraCol}${s1RowNum}`, result: agg.ankaraDaysAvg }
+      );
+
+      formulas.forEach((item, colIdx) => {
+        const cell = row.getCell(colIdx + 1);
+        cell.value = item;
+        cell.border = isSummary ? headerBorder : thinBorder;
+        const bg =
+          customBg ||
+          (colIdx === 0 ? uSt.bg : s3RowNum % 2 === 0 ? 'FFF8FAFC' : 'FFFFFFFF');
+        const fg = customFg || (colIdx === 0 ? uSt.fg : 'FF0F172A');
+        cell.font = {
+          name: 'Calibri',
+          size: 10,
+          bold: isSummary || colIdx === 0 || colIdx === 1,
+          color: { argb: fg },
+        };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bg } };
+        cell.alignment = {
+          vertical: 'middle',
+          horizontal: colIdx === 0 ? 'left' : colIdx === 1 ? 'center' : 'right',
+        };
+        if (colIdx === 1) cell.numFmt = '#,##0';
+        if (colIdx >= s3NumericStartCol) {
+          let numCol = s3NumericStartCol + 1; // dutyDays is at s3NumericStartCol
+          const supCol = hasSupportDuties && s1SupportCol ? numCol++ : -1;
+          const sbCol = hasStandbyLocations && s1StandbyCol ? numCol++ : -1;
+          const isBellOnlyS3 =
+            !isSummary && agg.unit !== 'Bell-429' && (colIdx === supCol || colIdx === sbCol);
+          cell.numFmt = isBellOnlyS3 ? '0.0;0.0;"—"' : '#,##0.0';
+          if (isBellOnlyS3) {
+            cell.alignment = { vertical: 'middle', horizontal: 'center' };
+            cell.font = { ...cell.font, color: { argb: 'FFCBD5E1' } };
+          }
+        }
+      });
+    };
+
+    unitSummaryRows.forEach((agg, idx) => {
+      writeS3AggRow(s3FirstDataRow + idx, s1FirstDataRow + idx, agg);
+    });
+    s3LastDataRow = s3FirstDataRow + unitSummaryRows.length - 1;
+
+    let nextS3Row = s3LastDataRow + 1;
+    if (overallSummaryRow && s1OverallRowNum > 0) {
+      writeS3AggRow(nextS3Row++, s1OverallRowNum, overallSummaryRow, 'FFE2E8F0', 'FF0F172A', true);
+    }
+  } else {
+    sortedForExcel.forEach((d, idx) => {
+      const s1Row = s1FirstDataRow + idx;
+      const s3Row = s3FirstDataRow + idx;
+      const row = ws3.getRow(s3Row);
+      row.height = 19;
+      const zebra = idx % 2 === 1 ? 'FFF8FAFC' : 'FFFFFFFF';
+
+      const formulas: Array<{ formula: string; result: string | number }> = [
+        { formula: `'${sheet1Name}'!${s1NameCol}${s1Row}`, result: d.fullName },
+        { formula: `'${sheet1Name}'!${s1DutyCol}${s1Row}`, result: d.dutyDays },
+      ];
+      if (hasSupportDuties && s1SupportCol) {
+        formulas.push({ formula: `'${sheet1Name}'!${s1SupportCol}${s1Row}`, result: d.supportDutyDays });
+      }
+      if (hasStandbyLocations && s1StandbyCol) {
+        formulas.push({ formula: `'${sheet1Name}'!${s1StandbyCol}${s1Row}`, result: d.ankaraStandbyDays });
+      }
+      formulas.push(
+        { formula: `'${sheet1Name}'!${s1FmiCol}${s1Row}`, result: d.fmiDays },
+        { formula: `'${sheet1Name}'!${s1AnkaraCol}${s1Row}`, result: d.ankaraDays }
+      );
+
+      formulas.forEach((item, colIdx) => {
+        const cell = row.getCell(colIdx + 1);
+        cell.value = item;
+        cell.border = thinBorder;
         cell.font = {
           name: 'Calibri',
           size: 10,
@@ -1260,133 +1709,115 @@ export const buildStatisticsWorkbookBuffer = async ({
           horizontal: colIdx === s3NameCol ? 'left' : 'right',
         };
         if (colIdx >= s3NumericStartCol) cell.numFmt = '#,##0';
-      }
+      });
     });
-  });
 
-  const s3LastDataRow = s3FirstDataRow + sortedForExcel.length - 1;
-  if (sortedForExcel.length > 0) {
-    const totRow = ws3.getRow(s3LastDataRow + 1);
-    totRow.height = 22;
-    if (isAllUnits) {
-      totRow.getCell(1).value = 'TÜMÜ';
-      totRow.getCell(1).font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
-      totRow.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
-      totRow.getCell(1).alignment = { vertical: 'middle', horizontal: 'center' };
-      totRow.getCell(1).border = headerBorder;
-    }
-    const nameTotCell = totRow.getCell(s3NameCol + 1);
-    nameTotCell.value = 'TOPLAM';
-    nameTotCell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
-    nameTotCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
-    nameTotCell.alignment = { vertical: 'middle', horizontal: 'left' };
-    nameTotCell.border = headerBorder;
+    s3LastDataRow = s3FirstDataRow + sortedForExcel.length - 1;
+    if (sortedForExcel.length > 0) {
+      const totRow = ws3.getRow(s3LastDataRow + 1);
+      totRow.height = 22;
+      const nameTotCell = totRow.getCell(s3NameCol + 1);
+      nameTotCell.value = 'TOPLAM';
+      nameTotCell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
+      nameTotCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
+      nameTotCell.alignment = { vertical: 'middle', horizontal: 'left' };
+      nameTotCell.border = headerBorder;
 
-    const colValueSelectors: Array<(d: ExcelPersonStat) => number> = [
-      d => d.dutyDays,
-      ...(hasSupportDuties ? [(d: ExcelPersonStat) => d.supportDutyDays] : []),
-      ...(hasStandbyLocations ? [(d: ExcelPersonStat) => d.ankaraStandbyDays] : []),
-      d => d.fmiDays,
-      d => d.ankaraDays,
-    ];
-
-    for (let c = s3NumericStartCol; c < sheet3Headers.length; c++) {
-      const colL = colIndexToLetter(c);
-      const selector = colValueSelectors[c - s3NumericStartCol];
-      const sumVal = sortedForExcel.reduce((acc, d) => acc + (selector ? selector(d) : 0), 0);
-      const cell = totRow.getCell(c + 1);
-      cell.value = { formula: `SUM(${colL}${s3FirstDataRow}:${colL}${s3LastDataRow})`, result: sumVal };
-      cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
-      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
-      cell.alignment = { vertical: 'middle', horizontal: 'right' };
-      cell.numFmt = '#,##0';
-      cell.border = headerBorder;
-    }
-
-    // Taşra Ortalaması & Diğer Ortalaması satırları (TOPLAM'ın hemen altında)
-    const addAverageSummaryRow = (
-      rowNum: number,
-      unitTag: string,
-      label: string,
-      sliceStartIdx: number,
-      sliceEndIdx: number,
-      bgHex: string,
-      fgHex: string
-    ) => {
-      if (sliceEndIdx < sliceStartIdx) return;
-      const rStart = s3FirstDataRow + sliceStartIdx;
-      const rEnd = s3FirstDataRow + sliceEndIdx;
-      const subset = sortedForExcel.slice(sliceStartIdx, sliceEndIdx + 1);
-      const avgRow = ws3.getRow(rowNum);
-      avgRow.height = 21;
-
-      if (isAllUnits) {
-        const uCell = avgRow.getCell(1);
-        uCell.value = unitTag;
-        uCell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: fgHex } };
-        uCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bgHex } };
-        uCell.alignment = { vertical: 'middle', horizontal: 'center' };
-        uCell.border = thinBorder;
-      }
-
-      const lblCell = avgRow.getCell(s3NameCol + 1);
-      lblCell.value = label;
-      lblCell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: fgHex } };
-      lblCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bgHex } };
-      lblCell.alignment = { vertical: 'middle', horizontal: 'left' };
-      lblCell.border = thinBorder;
+      const colValueSelectors: Array<(d: ExcelPersonStat) => number> = [
+        d => d.dutyDays,
+        ...(hasSupportDuties ? [(d: ExcelPersonStat) => d.supportDutyDays] : []),
+        ...(hasStandbyLocations ? [(d: ExcelPersonStat) => d.ankaraStandbyDays] : []),
+        d => d.fmiDays,
+        d => d.ankaraDays,
+      ];
 
       for (let c = s3NumericStartCol; c < sheet3Headers.length; c++) {
         const colL = colIndexToLetter(c);
         const selector = colValueSelectors[c - s3NumericStartCol];
-        const avgVal =
-          subset.length > 0
-            ? subset.reduce((acc, d) => acc + (selector ? selector(d) : 0), 0) / subset.length
-            : 0;
-        const cell = avgRow.getCell(c + 1);
-        cell.value = {
-          formula: `AVERAGE(${colL}${rStart}:${colL}${rEnd})`,
-          result: Number(avgVal.toFixed(1)),
-        };
-        cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: fgHex } };
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bgHex } };
+        const sumVal = sortedForExcel.reduce((acc, d) => acc + (selector ? selector(d) : 0), 0);
+        const cell = totRow.getCell(c + 1);
+        cell.value = { formula: `SUM(${colL}${s3FirstDataRow}:${colL}${s3LastDataRow})`, result: sumVal };
+        cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
         cell.alignment = { vertical: 'middle', horizontal: 'right' };
-        cell.numFmt = '#,##0.0';
-        cell.border = thinBorder;
+        cell.numFmt = '#,##0';
+        cell.border = headerBorder;
       }
-    };
 
-    let nextAvgRow = s3LastDataRow + 2;
-    if (tasraCount > 0) {
-      addAverageSummaryRow(
-        nextAvgRow++,
-        'TAŞRA',
-        'Taşra Ortalaması (Muğla, İzmir, Antalya)',
-        0,
-        tasraCount - 1,
-        'FFFEF3C7',
-        'FF92400E'
-      );
-    }
-    if (otherCount > 0) {
-      addAverageSummaryRow(
-        nextAvgRow++,
-        'DİĞER',
-        'Diğer Ortalaması',
-        tasraCount,
-        sortedForExcel.length - 1,
-        'FFECFDF5',
-        'FF065F46'
-      );
+      const addAverageSummaryRow = (
+        rowNum: number,
+        label: string,
+        sliceStartIdx: number,
+        sliceEndIdx: number,
+        bgHex: string,
+        fgHex: string
+      ) => {
+        if (sliceEndIdx < sliceStartIdx) return;
+        const rStart = s3FirstDataRow + sliceStartIdx;
+        const rEnd = s3FirstDataRow + sliceEndIdx;
+        const subset = sortedForExcel.slice(sliceStartIdx, sliceEndIdx + 1);
+        const avgRow = ws3.getRow(rowNum);
+        avgRow.height = 21;
+
+        const lblCell = avgRow.getCell(s3NameCol + 1);
+        lblCell.value = label;
+        lblCell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: fgHex } };
+        lblCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bgHex } };
+        lblCell.alignment = { vertical: 'middle', horizontal: 'left' };
+        lblCell.border = thinBorder;
+
+        for (let c = s3NumericStartCol; c < sheet3Headers.length; c++) {
+          const colL = colIndexToLetter(c);
+          const selector = colValueSelectors[c - s3NumericStartCol];
+          const avgVal =
+            subset.length > 0
+              ? subset.reduce((acc, d) => acc + (selector ? selector(d) : 0), 0) / subset.length
+              : 0;
+          const cell = avgRow.getCell(c + 1);
+          cell.value = {
+            formula: `AVERAGE(${colL}${rStart}:${colL}${rEnd})`,
+            result: Number(avgVal.toFixed(1)),
+          };
+          cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: fgHex } };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bgHex } };
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+          cell.numFmt = '#,##0.0';
+          cell.border = thinBorder;
+        }
+      };
+
+      let nextAvgRow = s3LastDataRow + 2;
+      if (tasraCount > 0) {
+        addAverageSummaryRow(
+          nextAvgRow++,
+          'Taşra Ortalaması (Muğla, İzmir, Antalya)',
+          0,
+          tasraCount - 1,
+          'FFFEF3C7',
+          'FF92400E'
+        );
+      }
+      if (otherCount > 0) {
+        addAverageSummaryRow(
+          nextAvgRow++,
+          'Diğer Ortalaması',
+          tasraCount,
+          sortedForExcel.length - 1,
+          'FFECFDF5',
+          'FF065F46'
+        );
+      }
     }
   }
 
   // Embed visual high-res PNG chart in Sheet 3 (guarantees visual stacked bar chart across ALL viewers including Google Sheets / LibreOffice / QuickLook)
   const chartStartColIdx = sheet3Headers.length + 1;
   const chartPngBase64 = renderStackedBarChartPngBase64(
-    `${deptDisplayLabel} · ${personnelType} — Gün Dengesi ve Dağılım Grafiği`,
+    isAllUnits
+      ? `${deptDisplayLabel} · ${personnelType} — Birim Ortalamaları Gün Dağılımı`
+      : `${deptDisplayLabel} · ${personnelType} — Gün Dengesi ve Dağılım Grafiği`,
     `Sezon: ${seasonRangeLabel} (${totalSeasonDays} Gün)`,
-    sortedForExcel,
+    chartDataRows,
     hasSupportDuties,
     supportBarLabel,
     hasStandbyLocations,
@@ -1519,7 +1950,7 @@ export const buildStatisticsWorkbookBuffer = async ({
     const totFieldDaysColLetter = colIndexToLetter(totFieldDaysColIdx);
     const totFieldPerColLetter = colIndexToLetter(totFieldPerColIdx);
     summaryGroups.push({
-      title: 'Toplam Saha Görevi',
+      title: 'Toplam Dış Görev',
       bg: 'FFC7D2FE',
       subBg: 'FFE0E7FF',
       fg: 'FF1E1B4B',
@@ -1720,7 +2151,15 @@ export const buildStatisticsWorkbookBuffer = async ({
 
     ws4.mergeCells(`A2:${lastColLetter4}2`);
     const ws4Sub = ws4.getCell('A2');
-    ws4Sub.value = `Sezon: ${seasonRangeLabel} (${totalSeasonDays} Gün)  |  AB1/AB2: Ankara Bekleme  |  * : ${supportBarLabel}  |  FMI: Dinlenme  |  · : ${ankaraLabel}  |  Sağ Tablo: EĞERSAY (COUNTIF) & TOPLA (SUM) Formüllüdür`;
+    const legendParts = [
+      `Sezon: ${seasonRangeLabel} (${totalSeasonDays} Gün)`,
+      ...(unitHasStandby ? ['AB1/AB2: Ankara Bekleme'] : []),
+      ...(unitHasSupport ? [`* : ${supportBarLabel}`] : []),
+      'FMI: Dinlenme',
+      `· : ${ankaraLabel}`,
+      'Sağ Tablo: EĞERSAY (COUNTIF) & TOPLA (SUM) Formüllüdür',
+    ];
+    ws4Sub.value = legendParts.join('  |  ');
     ws4Sub.font = { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF1E293B' } };
     ws4Sub.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
     ws4Sub.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
@@ -2541,21 +2980,8 @@ export const buildStatisticsWorkbookBuffer = async ({
         const unitFieldLocs = fieldLocations.filter(
           l => nativeIds.has(l.id) || assignedIds.has(l.id)
         );
-        const unitHasStandby =
-          hasStandbyLocations &&
-          (unit === 'Bell-429' ||
-            unitPersonnel.some(p =>
-              p.assignments.some(
-                a =>
-                  a.type === 'GOREV' &&
-                  a.locationId &&
-                  isBell429StandbyRegion({ id: a.locationId })
-              )
-            ));
-        const unitHasSupport =
-          hasSupportDuties &&
-          (unit === 'Bell-429' ||
-            unitPersonnel.some(p => p.assignments.some(a => Boolean(a.isSupportDuty))));
+        const unitHasStandby = hasStandbyLocations && unit === 'Bell-429';
+        const unitHasSupport = hasSupportDuties && unit === 'Bell-429';
         return { unitPersonnel, unitFieldLocs, unitHasStandby, unitHasSupport };
       };
 
@@ -2611,15 +3037,15 @@ export const buildStatisticsWorkbookBuffer = async ({
   // Post-process zip to inject genuine live OOXML Stacked Bar Chart on Sheet 3 anchored at top-right (above/beside table)
   const zip = await JSZip.loadAsync(excelJsBuffer);
 
-  const categories = sortedForExcel.map(d => d.fullName);
-  const categoryColLetter = isAllUnits ? 'B' : 'A';
+  const categories = chartDataRows.map(d => d.fullName);
+  const categoryColLetter = 'A';
   let nextCol = isAllUnits ? 2 : 1;
   const seriesSpecs: ChartSeriesSpec[] = [
     {
-      title: 'Saha Görev Günü',
+      title: 'Dış Görev Günü',
       colLetter: colIndexToLetter(nextCol++),
       hexColor: '4F46E5',
-      values: sortedForExcel.map(d => d.dutyDays),
+      values: chartDataRows.map(d => d.dutyDays),
     },
   ];
   if (hasSupportDuties) {
@@ -2627,7 +3053,7 @@ export const buildStatisticsWorkbookBuffer = async ({
       title: supportBarLabel,
       colLetter: colIndexToLetter(nextCol++),
       hexColor: '0891B2',
-      values: sortedForExcel.map(d => d.supportDutyDays),
+      values: chartDataRows.map(d => d.supportDutyDays),
     });
   }
   if (hasStandbyLocations) {
@@ -2635,20 +3061,20 @@ export const buildStatisticsWorkbookBuffer = async ({
       title: standbyBarLabel,
       colLetter: colIndexToLetter(nextCol++),
       hexColor: 'D97706',
-      values: sortedForExcel.map(d => d.ankaraStandbyDays),
+      values: chartDataRows.map(d => d.ankaraStandbyDays),
     });
   }
   seriesSpecs.push({
     title: 'FMI Dinlenme',
     colLetter: colIndexToLetter(nextCol++),
     hexColor: '9333EA',
-    values: sortedForExcel.map(d => d.fmiDays),
+    values: chartDataRows.map(d => d.fmiDays),
   });
   seriesSpecs.push({
     title: ankaraLabel,
     colLetter: colIndexToLetter(nextCol++),
     hexColor: '10B981',
-    values: sortedForExcel.map(d => d.ankaraDays),
+    values: chartDataRows.map(d => d.ankaraDays),
   });
 
   const chartXml = buildChartXml(

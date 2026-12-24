@@ -1366,7 +1366,7 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                           >
                             <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-900">
                               <MapPin className="w-3.5 h-3.5 text-indigo-600" />
-                              Saha Görevi
+                              Dış Görev
                             </div>
                             <p className="text-[10.5px] text-slate-500 mt-1 leading-snug">
                               Bu tarihte ({fmtRange(selectedPeriod.startDate, selectedPeriod.endDate)}) diğer sahalardaki kişileri gör ve değiştir
@@ -1412,7 +1412,7 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                           >
                             <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-900">
                               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                              Bekleme Hariç Ankara
+                              Ankara Mesai
                             </div>
                             <p className="text-[10.5px] text-slate-500 mt-1 leading-snug">
                               Ankara mesai havuzundaki uygun kişileri gör; yerine göreve gidecek kişiyi seç
@@ -1521,7 +1521,7 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                               <div className="space-y-2 pt-3 border-t border-slate-200">
                                 <h4 className="text-xs font-bold text-indigo-900 flex items-center justify-between">
                                   <span>
-                                    2) Bu Tarihte ({fmtRange(selectedPeriod.startDate, selectedPeriod.endDate)}) Diğer Saha Görevlerinde Olanlar
+                                    2) Bu Tarihte ({fmtRange(selectedPeriod.startDate, selectedPeriod.endDate)}) Diğer Dış Görevlerde Olanlar
                                   </span>
                                   <span className="text-[11px] font-mono text-indigo-700">
                                     {samePeriodFieldOptions.length} kişi
@@ -1529,7 +1529,7 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                                 </h4>
                                 {samePeriodFieldOptions.length === 0 ? (
                                   <div className="p-4 text-xs text-slate-400 border border-dashed border-slate-200 rounded-lg text-center">
-                                    Bu tarihlerde diğer saha bölgelerinde planlı personel bulunamadı.
+                                    Bu tarihlerde diğer dış görev bölgelerinde planlı personel bulunamadı.
                                   </div>
                                 ) : (
                                   <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
@@ -1541,7 +1541,7 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                               {/* 2B) Optional: Pick a DIFFERENT date in any field region */}
                               <div className="space-y-2 pt-3 border-t border-slate-200">
                                 <h4 className="text-xs font-bold text-slate-700">
-                                  Farklı Bir Tarihteki Saha Göreviyle Değiştir (Bölge Seçin)
+                                  Farklı Bir Tarihteki Dış Görevle Değiştir (Bölge Seçin)
                                 </h4>
                                 <div className="flex flex-wrap gap-2">
                                   {fieldRegionsForDateSwap.map(({ location, dutyCount }) => {
@@ -1731,7 +1731,7 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                               <div className="space-y-2">
                                 <h4 className="text-xs font-bold text-emerald-900 flex items-center justify-between">
                                   <span>
-                                    2) Bekleme Hariç Ankara Mesaide Olanlar ({fmtRange(selectedPeriod.startDate, selectedPeriod.endDate)}) — Yerine Göreve Gidecek Kişiyi Seçin
+                                    2) Ankara Mesaide Olanlar ({fmtRange(selectedPeriod.startDate, selectedPeriod.endDate)}) — Yerine Göreve Gidecek Kişiyi Seçin
                                   </span>
                                   <span className="text-[11px] font-mono text-emerald-700">
                                     {pureAnkaraPool.length} kişi
@@ -1739,7 +1739,7 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
                                 </h4>
                                 {pureAnkaraPool.length === 0 ? (
                                   <div className="p-4 text-xs text-slate-400 border border-dashed border-emerald-200 rounded-lg text-center">
-                                    Bu tarih aralığında bekleme hariç tamamen boş Ankara mesai personeli yok.
+                                    Bu tarih aralığında Ankara mesaide tamamen boş personel yok.
                                   </div>
                                 ) : (
                                   <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
