@@ -53,8 +53,10 @@ import {
   getRoleDefinitions,
   isBell429StandbyRegion,
   isBell429TasraPerson,
+  MASTER_UNIT_SORT_ORDER,
   normalizeBell429Pilot,
   parsePersonnelFile,
+  resolveLocationFleetUnit,
   resolvePersonnelUnit,
 } from '../constants/planningConfig';
 import StudentPilotInfoModal from './StudentPilotInfoModal';
@@ -80,6 +82,7 @@ interface SetupWizardProps {
   ) => void;
   isGenerating: boolean;
   generationProgress?: GenerationProgress | null;
+  generationError?: string | null;
   initialStep?: number;
   liveSyncEnabled?: boolean;
   setLiveSyncEnabled?: React.Dispatch<React.SetStateAction<boolean>>;
@@ -119,6 +122,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
   onCompleteAndGenerate,
   isGenerating,
   generationProgress,
+  generationError = null,
   initialStep = 1,
   liveSyncEnabled = true,
   setLiveSyncEnabled,
@@ -228,10 +232,26 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
   };
 
   const buildPoolForDepartment = (dept: DepartmentType, targetType: PersonnelType): Location[] => {
+    const deptRegions = getRegionsForDepartment(dept, targetType);
+    if (dept === 'TÜMÜ') {
+      // Tüm Birimler için her filonun kendi benzersiz bölgelerini kullan (çakışan Antalya/Çanakkale birleştirilmez)
+      return normalizeLocationsForType(
+        deptRegions.map(r => ({
+          ...r,
+          fleetUnit: resolveLocationFleetUnit(r, dept),
+        })),
+        targetType,
+        dept
+      );
+    }
     const map = new Map<string, Location>();
-    getRegionsForDepartment(dept, targetType).forEach(r => map.set(r.id, { ...r }));
+    deptRegions.forEach(r =>
+      map.set(r.id, { ...r, fleetUnit: resolveLocationFleetUnit(r, dept) })
+    );
     STANDARD_REGIONS.forEach(r => {
-      if (!map.has(r.id)) map.set(r.id, { ...r });
+      if (!map.has(r.id)) {
+        map.set(r.id, { ...r, fleetUnit: resolveLocationFleetUnit(r, dept) });
+      }
     });
     return normalizeLocationsForType(Array.from(map.values()), targetType, dept);
   };
@@ -602,6 +622,18 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
   const isPilotFlow = personnelType === 'Pilot';
   const visibleSteps = isPilotFlow ? PILOT_STEPS : TECH_STEPS;
 
+  const mandatoryAmirlikError = useMemo(() => {
+    if (conditions.enforceAmirlikAnkaraNorm === false) return null;
+    if (!isPilotFlow || personnel.length === 0) return null;
+    for (const amirlikName of ['Harekat Amirliği', 'Ekip Planlama Amirliği'] as const) {
+      const count = personnel.filter(p => p.amirlik === amirlikName).length;
+      if (count > 0 && count < 2) {
+        return `${amirlikName} için Ankara'da her gün en az 1 kişi bulundurma kuralı tek personelle (${count} kişi) sağlanamayacağından kurulum tamamlanamamıştır.`;
+      }
+    }
+    return null;
+  }, [conditions.enforceAmirlikAnkaraNorm, isPilotFlow, personnel]);
+
   const canProceedFromStep = (currentStep: number): boolean => {
     if (currentStep === 1) {
       return Boolean(personnelType);
@@ -617,6 +649,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
       return (
         personnel.length > 0 &&
         locations.length > 0 &&
+        !mandatoryAmirlikError &&
         Boolean(conditions.startDate) &&
         Boolean(conditions.endDate) &&
         conditions.endDate >= conditions.startDate
@@ -1200,11 +1233,14 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
               </div>
             )}
 
-            {/* Regions List */}
+            {/* Regions List (Birim bazlı hücre birleştirmeli - rowSpan) */}
             <div className="border border-slate-200 rounded-xl overflow-hidden overflow-x-auto">
               <table className="w-full text-left text-xs border-collapse">
                 <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
                   <tr>
+                    <th className="py-3 px-4 font-semibold w-36 text-center border-r border-slate-200">
+                      Birim
+                    </th>
                     <th className="py-3 px-4 font-semibold w-12 text-center">Seç</th>
                     <th className="py-3 px-4 font-semibold">Bölge Adı</th>
                     {isPilot ? (
@@ -1229,118 +1265,107 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                     </th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {regionPool.map(region => {
-                    const activeLoc = locations.find(l => l.id === region.id);
-                    const isChecked = Boolean(activeLoc);
-                    const currentSource = activeLoc || region;
-                    const isStandby = isBell429StandbyRegion(region);
-                    const regionDutyDays =
-                      currentSource.rotationDays ?? (isStandby ? 7 : conditions.rotationDays);
+                <tbody>
+                  {MASTER_UNIT_SORT_ORDER.map(unitName => {
+                    const groupRegions = regionPool.filter(
+                      r => resolveLocationFleetUnit(r, activeDept) === unitName
+                    );
+                    if (groupRegions.length === 0) return null;
+                    const unitDailyTotal = groupRegions.reduce((sum, r) => {
+                      const activeLoc = locations.find(l => l.id === r.id);
+                      if (!activeLoc) return sum;
+                      return (
+                        sum +
+                        ((activeLoc.requiredMixed || 0) > 0
+                          ? activeLoc.requiredMixed!
+                          : (activeLoc.requiredExperienced || 0) + (activeLoc.requiredNew || 0))
+                      );
+                    }, 0);
+                    const unitCellClass =
+                      unitName === 'Bell-429'
+                        ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
+                        : unitName === 'T-70'
+                        ? 'bg-amber-50 text-amber-900 border-amber-200'
+                        : 'bg-indigo-50 text-indigo-900 border-indigo-200';
+                    return groupRegions.map((region, rIdx) => {
+                      const activeLoc = locations.find(l => l.id === region.id);
+                      const isChecked = Boolean(activeLoc);
+                      const currentSource = activeLoc || region;
+                      const isStandby = isBell429StandbyRegion(region);
+                      const regionDutyDays =
+                        currentSource.rotationDays ?? (isStandby ? 7 : conditions.rotationDays);
+                      const isFirstInGroup = rIdx === 0;
+                      const isLastInGroup = rIdx === groupRegions.length - 1;
 
-                    return (
-                      <tr
-                        key={region.id}
-                        className={isChecked ? 'bg-white' : 'bg-slate-50/50 text-slate-400'}
-                      >
-                        <td className="py-3 px-4 text-center">
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            onChange={() => handleToggleRegion(region)}
-                            className="w-4 h-4 text-indigo-600 border-slate-300 rounded focus:ring-indigo-500 cursor-pointer"
-                          />
-                        </td>
-                        <td className="py-3 px-4">
-                          <div className="flex items-center gap-2 font-semibold text-sm text-slate-800">
-                            <MapPin
-                              className={`w-4 h-4 shrink-0 ${
-                                isChecked
-                                  ? isStandby
-                                    ? 'text-amber-600'
-                                    : 'text-indigo-600'
-                                  : 'text-slate-300'
-                              }`}
-                            />
-                            <div>
-                              <span className={isChecked ? 'text-slate-900' : 'text-slate-400'}>
-                                {region.name}
-                              </span>
-                              {isStandby && (
-                                <span className="ml-2 text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
-                                  Bell-429 · 7 Gün Bekleme
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        </td>
-                        {isPilot ? (
+                      return (
+                        <tr
+                          key={region.id}
+                          className={`${
+                            isChecked ? 'bg-white' : 'bg-slate-50/50 text-slate-400'
+                          } ${
+                            isLastInGroup ? 'border-b-2 border-slate-200' : 'border-b border-slate-100'
+                          }`}
+                        >
+                          {isFirstInGroup && (
+                            <td
+                              rowSpan={groupRegions.length}
+                              className={`py-3 px-3 text-center align-middle border-r border-b-2 border-slate-200 font-bold ${unitCellClass}`}
+                            >
+                              <div className="text-sm font-extrabold tracking-tight">{unitName}</div>
+                              <div className="mt-1 text-[10.5px] font-mono font-semibold opacity-80">
+                                {groupRegions.length} Bölge
+                              </div>
+                              <div className="mt-0.5 text-[10.5px] font-mono font-bold opacity-90">
+                                {unitDailyTotal} {isPilot ? 'Pilot' : 'Kişi'}/gün
+                              </div>
+                            </td>
+                          )}
                           <td className="py-3 px-4 text-center">
                             <input
-                              type="number"
-                              min={0}
-                              disabled={!isChecked}
-                              value={
-                                (currentSource.requiredMixed || 0) > 0
-                                  ? currentSource.requiredMixed
-                                  : Math.max(
-                                      1,
-                                      (currentSource.requiredExperienced || 0) +
-                                        (currentSource.requiredNew || 0)
-                                    )
-                              }
-                              onChange={e =>
-                                handleUpdateLocationSlots(
-                                  region.id,
-                                  'requiredMixed',
-                                  parseInt(e.target.value)
-                                )
-                              }
-                              className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => handleToggleRegion(region)}
+                              className="w-4 h-4 text-indigo-600 border-slate-300 rounded focus:ring-indigo-500 cursor-pointer"
                             />
                           </td>
-                        ) : (
-                          <>
-                            <td className="py-3 px-4 text-center">
-                              <input
-                                type="number"
-                                min={0}
-                                disabled={!isChecked}
-                                value={currentSource.requiredExperienced}
-                                onChange={e =>
-                                  handleUpdateLocationSlots(
-                                    region.id,
-                                    'requiredExperienced',
-                                    parseInt(e.target.value)
-                                  )
-                                }
-                                className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
+                          <td className="py-3 px-4">
+                            <div className="flex items-center gap-2 font-semibold text-sm text-slate-800">
+                              <MapPin
+                                className={`w-4 h-4 shrink-0 ${
+                                  isChecked
+                                    ? isStandby
+                                      ? 'text-amber-600'
+                                      : 'text-indigo-600'
+                                    : 'text-slate-300'
+                                }`}
                               />
-                            </td>
-                            {showTechNewColumn && (
-                              <td className="py-3 px-4 text-center">
-                                <input
-                                  type="number"
-                                  min={0}
-                                  disabled={!isChecked}
-                                  value={currentSource.requiredNew}
-                                  onChange={e =>
-                                    handleUpdateLocationSlots(
-                                      region.id,
-                                      'requiredNew',
-                                      parseInt(e.target.value)
-                                    )
-                                  }
-                                  className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
-                                />
-                              </td>
-                            )}
+                              <div>
+                                <span className={isChecked ? 'text-slate-900' : 'text-slate-400'}>
+                                  {region.name}
+                                </span>
+                                {isStandby && (
+                                  <span className="ml-2 text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
+                                    7 Gün Bekleme
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                          {isPilot ? (
                             <td className="py-3 px-4 text-center">
                               <input
                                 type="number"
                                 min={0}
                                 disabled={!isChecked}
-                                value={currentSource.requiredMixed || 0}
+                                value={
+                                  (currentSource.requiredMixed || 0) > 0
+                                    ? currentSource.requiredMixed
+                                    : Math.max(
+                                        1,
+                                        (currentSource.requiredExperienced || 0) +
+                                          (currentSource.requiredNew || 0)
+                                      )
+                                }
                                 onChange={e =>
                                   handleUpdateLocationSlots(
                                     region.id,
@@ -1351,30 +1376,83 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                                 className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
                               />
                             </td>
-                          </>
-                        )}
-                        <td className="py-3 px-4 text-center">
-                          <div className="inline-flex items-center gap-1.5">
-                            <input
-                              type="number"
-                              min={3}
-                              max={30}
-                              disabled={!isChecked}
-                              value={regionDutyDays}
-                              onChange={e =>
-                                handleUpdateLocationSlots(
-                                  region.id,
-                                  'rotationDays',
-                                  parseInt(e.target.value)
-                                )
-                              }
-                              className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
-                            />
-                            <span className="text-[11px] text-slate-400">gün</span>
-                          </div>
-                        </td>
-                      </tr>
-                    );
+                          ) : (
+                            <>
+                              <td className="py-3 px-4 text-center">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  disabled={!isChecked}
+                                  value={currentSource.requiredExperienced}
+                                  onChange={e =>
+                                    handleUpdateLocationSlots(
+                                      region.id,
+                                      'requiredExperienced',
+                                      parseInt(e.target.value)
+                                    )
+                                  }
+                                  className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
+                                />
+                              </td>
+                              {showTechNewColumn && (
+                                <td className="py-3 px-4 text-center">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    disabled={!isChecked}
+                                    value={currentSource.requiredNew}
+                                    onChange={e =>
+                                      handleUpdateLocationSlots(
+                                        region.id,
+                                        'requiredNew',
+                                        parseInt(e.target.value)
+                                      )
+                                    }
+                                    className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
+                                  />
+                                </td>
+                              )}
+                              <td className="py-3 px-4 text-center">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  disabled={!isChecked}
+                                  value={currentSource.requiredMixed || 0}
+                                  onChange={e =>
+                                    handleUpdateLocationSlots(
+                                      region.id,
+                                      'requiredMixed',
+                                      parseInt(e.target.value)
+                                    )
+                                  }
+                                  className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
+                                />
+                              </td>
+                            </>
+                          )}
+                          <td className="py-3 px-4 text-center">
+                            <div className="inline-flex items-center gap-1.5">
+                              <input
+                                type="number"
+                                min={3}
+                                max={30}
+                                disabled={!isChecked}
+                                value={regionDutyDays}
+                                onChange={e =>
+                                  handleUpdateLocationSlots(
+                                    region.id,
+                                    'rotationDays',
+                                    parseInt(e.target.value)
+                                  )
+                                }
+                                className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
+                              />
+                              <span className="text-[11px] text-slate-400">gün</span>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    });
                   })}
                 </tbody>
               </table>
@@ -1416,7 +1494,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
           </div>
         )}
 
-        {/* STEP 5: KOŞULLAR, KATSAYILAR VE SEZON TARİHLERİ */}
+        {/* STEP 5: KOŞULLAR VE SEZON TARİHLERİ */}
         {step === 5 && (
           <div className="space-y-6">
             <div className="border-b border-slate-100 pb-4">
@@ -1424,64 +1502,41 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                 Adım 0{visibleSteps.findIndex(s => s.id === 5) + 1} / 0{visibleSteps.length} · {isPilotFlow ? 'Tek Ana Havuz' : activeDept} · {activeType} · {locations.length} Bölge
               </div>
               <h2 className="text-xl font-bold text-slate-900">
-                Koşullar, Katsayılar ve Sezon Tarihleri
+                Koşullar ve Sezon Tarihleri
               </h2>
               <p className="text-sm text-slate-500 mt-1">
-                Yüklenen listedeki her personelin görevini, Görev ve Ankara katsayılarını, sezon tarihlerini ve geçmiş program kurallarını belirleyin.
+                Sezon başlangıç ve bitiş tarihlerini, alt koşulları ve Bell-429 çalışma koşulunu belirleyin.
               </p>
             </div>
 
-            {/* Date Range & Live Calculation Metrics */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              <div className="lg:col-span-5 grid grid-cols-2 gap-3 p-4 bg-slate-50 border border-slate-200 rounded-xl">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                    Sezon Başlangıcı
-                  </label>
-                  <input
-                    type="date"
-                    value={conditions.startDate}
-                    onChange={e =>
-                      setConditions(prev => ({ ...prev, startDate: e.target.value }))
-                    }
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono bg-white focus:ring-2 focus:ring-indigo-500 outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                    Sezon Bitişi
-                  </label>
-                  <input
-                    type="date"
-                    value={conditions.endDate}
-                    min={conditions.startDate}
-                    onChange={e =>
-                      setConditions(prev => ({ ...prev, endDate: e.target.value }))
-                    }
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono bg-white focus:ring-2 focus:ring-indigo-500 outline-none"
-                  />
-                </div>
+            {/* Date Range */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-4 bg-slate-50 border border-slate-200 rounded-xl max-w-xl">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                  Sezon Başlangıcı
+                </label>
+                <input
+                  type="date"
+                  value={conditions.startDate}
+                  onChange={e =>
+                    setConditions(prev => ({ ...prev, startDate: e.target.value }))
+                  }
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono bg-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                />
               </div>
-
-              <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="p-3.5 bg-white border border-slate-200 rounded-xl">
-                  <div className="text-xs text-slate-500">Sezon Süresi</div>
-                  <div className="text-lg font-bold text-slate-900 font-mono tabular-nums mt-1">
-                    {targetStats.totalSeasonDays} Gün
-                  </div>
-                </div>
-                <div className="p-3.5 bg-white border border-slate-200 rounded-xl">
-                  <div className="text-xs text-slate-500">Günlük İhtiyaç</div>
-                  <div className="text-lg font-bold text-slate-900 font-mono tabular-nums mt-1">
-                    {targetStats.dailyTotalSlots} Kişi
-                  </div>
-                </div>
-                <div className="p-3.5 bg-indigo-50/60 border border-indigo-200 rounded-xl">
-                  <div className="text-xs text-indigo-700 font-medium">1.0 Baz Hedef</div>
-                  <div className="text-lg font-bold text-indigo-900 font-mono tabular-nums mt-1">
-                    ~{Math.round(targetStats.baseDutyDays)} Gün
-                  </div>
-                </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                  Sezon Bitişi
+                </label>
+                <input
+                  type="date"
+                  value={conditions.endDate}
+                  min={conditions.startDate}
+                  onChange={e =>
+                    setConditions(prev => ({ ...prev, endDate: e.target.value }))
+                  }
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono bg-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                />
               </div>
             </div>
 
@@ -1841,7 +1896,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                       },
                     ]
                   ).map(opt => {
-                    const currentMode = conditions.bell429PilotConditionMode || 'KOSUL_1';
+                    const currentMode = conditions.bell429PilotConditionMode || 'KOSUL_2';
                     const selected = currentMode === opt.mode;
                     return (
                       <label
@@ -1875,239 +1930,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
               </div>
             )}
 
-            {/* Bell-429 Özel Koşul: Ankara 1 & 2 Bekleme Ekibi Seçimi */}
-            {(activeDept === 'Bell-429' || activeDept === 'TÜMÜ') && (
-              <div className="p-4 bg-white border border-amber-200 rounded-xl space-y-3">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-xs font-bold text-slate-900">
-                      Bell-429 Özel Koşul: Ankara 1 &amp; Ankara 2 Bekleme Ekibi ({activeType})
-                    </h3>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Dış görev ve FMI planı tamamlandıktan sonra Ankara&apos;da müsait olan personelden (öncelikle ikincil görevli / Ankara mesaisi fazla ve FMI&apos;den yeni dönenlerden) 7 günlük Ankara 1 / Ankara 2 Bekleme atanır (Pilot: günlük 2 kişi, Teknisyen: günlük 1 kişi).
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setConditions(prev => ({
-                          ...prev,
-                          bell429StandbyPersonnelIds: personnel.map(p => p.id),
-                        }))
-                      }
-                      className="px-2.5 py-1 text-[11px] font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-md transition-colors"
-                    >
-                      Tümünü Seç
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setConditions(prev => ({
-                          ...prev,
-                          bell429StandbyPersonnelIds: personnel
-                            .filter(p => Math.abs((p.workloadFactor || 0) - 1) < 0.01)
-                            .map(p => p.id),
-                        }))
-                      }
-                      className="px-2.5 py-1 text-[11px] font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-md transition-colors"
-                    >
-                      Sadece 1.0 / 1.0
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setConditions(prev => ({
-                          ...prev,
-                          bell429StandbyPersonnelIds: [],
-                        }))
-                      }
-                      className="px-2.5 py-1 text-[11px] font-medium bg-white border border-slate-200 hover:bg-slate-50 text-slate-600 rounded-md transition-colors"
-                    >
-                      Temizle
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-44 overflow-y-auto p-1">
-                  {[...personnel]
-                    .sort((a, b) => a.orderNo - b.orderNo)
-                    .map(p => {
-                      const selectedIds = conditions.bell429StandbyPersonnelIds || [];
-                      const isSelected = selectedIds.includes(p.id);
-                      return (
-                        <label
-                          key={p.id}
-                          className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors ${
-                            isSelected
-                              ? 'bg-amber-50 border-amber-300 text-slate-900 font-medium'
-                              : 'bg-slate-50/70 border-slate-200 text-slate-600 hover:bg-slate-100/70'
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={isSelected}
-                            onChange={e => {
-                              const checked = e.target.checked;
-                              setConditions(prev => {
-                                const current = prev.bell429StandbyPersonnelIds || [];
-                                const next = checked
-                                  ? Array.from(new Set([...current, p.id]))
-                                  : current.filter(id => id !== p.id);
-                                return { ...prev, bell429StandbyPersonnelIds: next };
-                              });
-                            }}
-                            className="w-3.5 h-3.5 text-amber-600 rounded border-slate-300 shrink-0"
-                          />
-                          <span className="truncate">{p.name}</span>
-                          <span className="ml-auto text-[10px] text-slate-400 shrink-0">
-                            {p.role}
-                          </span>
-                        </label>
-                      );
-                    })}
-                </div>
-              </div>
-            )}
-
-            {/* Sabit Görev Atamaları (Tarih ve Yer Belirleme) */}
-            <div className="p-4 bg-white border border-sky-200 rounded-xl space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-                    <Pin className="w-3.5 h-3.5 text-sky-600" />
-                    Sabit Görev Atamaları (Tarih ve Yer Belirleme)
-                  </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Seçtiğiniz personeli belirttiğiniz tarih ve bölgede sabitler; otomatik dağıtım bu günleri değiştirmez ve aynı kontenjana ekstra kişi atamaz.
-                  </p>
-                </div>
-                <span className="text-[11px] font-mono tabular-nums font-semibold text-sky-700 bg-sky-50 px-2 py-0.5 rounded border border-sky-200">
-                  {(conditions.fixedAssignments || []).length} kayıt
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
-                <select
-                  value={fixedPersonId}
-                  onChange={e => setFixedPersonId(e.target.value)}
-                  className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs bg-white outline-none focus:border-sky-500"
-                >
-                  <option value="">Personel seç...</option>
-                  {[...personnel]
-                    .sort((a, b) => a.orderNo - b.orderNo)
-                    .map(p => (
-                      <option key={p.id} value={p.id}>
-                        #{p.orderNo} {p.name}
-                      </option>
-                    ))}
-                </select>
-                <select
-                  value={fixedLocationId}
-                  onChange={e => setFixedLocationId(e.target.value)}
-                  className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs bg-white outline-none focus:border-sky-500"
-                >
-                  <option value="">Görev yeri seç...</option>
-                  {locations.map(l => (
-                    <option key={l.id} value={l.id}>
-                      {l.name}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="date"
-                  value={fixedStartDate}
-                  min={conditions.startDate}
-                  max={conditions.endDate}
-                  onChange={e => {
-                    setFixedStartDate(e.target.value);
-                    if (fixedEndDate < e.target.value) setFixedEndDate(e.target.value);
-                  }}
-                  className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-mono outline-none focus:border-sky-500"
-                />
-                <input
-                  type="date"
-                  value={fixedEndDate}
-                  min={fixedStartDate || conditions.startDate}
-                  max={conditions.endDate}
-                  onChange={e => setFixedEndDate(e.target.value)}
-                  className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-mono outline-none focus:border-sky-500"
-                />
-                <button
-                  type="button"
-                  onClick={handleAddFixedAssignment}
-                  className="px-3 py-1.5 bg-sky-600 hover:bg-sky-700 text-white rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
-                >
-                  <Plus className="w-3.5 h-3.5" /> Sabitle
-                </button>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <label className="flex items-center gap-2 text-slate-600 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={fixedIncludeFmi}
-                    onChange={e => setFixedIncludeFmi(e.target.checked)}
-                    className="w-3.5 h-3.5 text-sky-600 rounded border-slate-300"
-                  />
-                  <span>Görev bitiminde FMI dinlenme ekle</span>
-                </label>
-                <input
-                  type="text"
-                  placeholder="İsteğe bağlı not..."
-                  value={fixedNote}
-                  onChange={e => setFixedNote(e.target.value)}
-                  className="px-2.5 py-1 border border-slate-200 rounded-lg text-xs bg-slate-50 focus:bg-white outline-none focus:border-sky-500 w-full sm:w-56"
-                />
-              </div>
-
-              {fixedRuleError && (
-                <p className="text-xs text-red-600 flex items-center gap-1">
-                  <AlertCircle className="w-3.5 h-3.5 shrink-0" /> {fixedRuleError}
-                </p>
-              )}
-
-              {(conditions.fixedAssignments || []).length > 0 && (
-                <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
-                  {(conditions.fixedAssignments || []).map(rule => {
-                    const person = personnel.find(p => p.id === rule.personnelId);
-                    const loc = locations.find(l => l.id === rule.locationId);
-                    return (
-                      <div
-                        key={rule.id}
-                        className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 bg-sky-50/40 text-xs"
-                      >
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-semibold text-slate-900">
-                            {person?.name || 'Bilinmeyen Personel'}
-                          </span>
-                          <span className="px-2 py-0.5 bg-white border border-sky-200 rounded text-sky-800 font-medium">
-                            {loc?.name || rule.locationId}
-                          </span>
-                          <span className="font-mono tabular-nums text-slate-600">
-                            {rule.startDate} → {rule.endDate}
-                          </span>
-                          <span className="text-[11px] text-slate-500">
-                            {rule.includeFmiAfter !== false ? 'FMI dahil' : 'FMI yok'}
-                          </span>
-                          {rule.note && (
-                            <span className="text-[11px] italic text-slate-500">({rule.note})</span>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveFixedAssignment(rule.id)}
-                          className="p-1 text-slate-400 hover:text-red-600 transition-colors"
-                          title="Sabit atamayı sil"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+            {/* Kaldırıldı: Bell-429 Ankara 1/2 Bekleme Ekibi Seçimi ve Sabit Görev Atamaları */}
 
             {/* İki Kişiden Biri Ankara'da Olsun (Çift Takibi) */}
             <div className="p-4 bg-white border border-emerald-200 rounded-xl space-y-3">
@@ -2208,189 +2031,15 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
               )}
             </div>
 
-            {/* Personnel Coefficients Table */}
-            <div className="border border-slate-200 rounded-xl overflow-hidden">
-              {!isPilot && (
-                <div className="bg-slate-50 px-4 py-2.5 border-b border-slate-200 flex items-center justify-between text-xs">
-                  <span className="text-slate-600">
-                    Tecrübe bilgisi girilmeyecekse personeli <strong className="text-slate-800">N/F (Bilgi Yok / Karma)</strong> olarak seçebilirsiniz.
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleSetAllPersonnelNF}
-                    className="px-3 py-1 bg-white border border-slate-300 hover:border-indigo-400 hover:text-indigo-700 text-slate-700 rounded-md font-medium transition-colors whitespace-nowrap shrink-0"
-                  >
-                    Tümünü N/F (Karma) Yap
-                  </button>
+            {(mandatoryAmirlikError || generationError) && (
+              <div className="p-4 rounded-xl bg-red-50 border border-red-300 text-red-900 text-xs flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-bold">Kurulum Tamamlanamadı</div>
+                  <div className="mt-0.5">{mandatoryAmirlikError || generationError}</div>
                 </div>
-              )}
-              <div className="overflow-x-auto max-h-[380px]">
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead className="bg-slate-50 text-slate-600 sticky top-0 z-10 border-b border-slate-200">
-                    <tr>
-                      <th className="py-2.5 px-3 font-semibold w-16">Sıra</th>
-                      <th className="py-2.5 px-3 font-semibold min-w-[160px]">Personel Adı</th>
-                      <th className="py-2.5 px-3 font-semibold min-w-[190px]">Görevi</th>
-                      {!isPilot && (
-                        <th className="py-2.5 px-3 font-semibold w-36">Tecrübe</th>
-                      )}
-                      <th className="py-2.5 px-3 font-semibold text-center w-28">Görev K.</th>
-                      <th className="py-2.5 px-3 font-semibold text-center w-32">Ankara / İdari K.</th>
-                      {conditions.includePreviousDutyBalance && (
-                        <th className="py-2.5 px-3 font-semibold text-center w-28">Geçmiş Gün</th>
-                      )}
-                      <th className="py-2.5 px-3 font-semibold text-right w-28">Hedef Görev</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {[...personnel]
-                      .sort((a, b) => a.orderNo - b.orderNo)
-                      .map(p => (
-                        <tr key={p.id} className="hover:bg-slate-50/70">
-                          <td className="py-2 px-3 font-mono tabular-nums text-slate-500">
-                            {p.orderNo}
-                          </td>
-                          <td className="py-2 px-3">
-                            <input
-                              type="text"
-                              value={p.name}
-                              onChange={e => handleUpdatePerson(p.id, 'name', e.target.value)}
-                              className="w-full px-2 py-1 border border-transparent hover:border-slate-200 focus:border-indigo-500 rounded font-semibold text-slate-800 bg-transparent focus:bg-white outline-none"
-                            />
-                          </td>
-                          <td className="py-2 px-3">
-                            <select
-                              value={p.role}
-                              onChange={e => handleUpdatePerson(p.id, 'role', e.target.value)}
-                              className={`w-full px-2 py-1.5 border border-slate-200 rounded-md text-xs font-medium bg-white outline-none focus:border-indigo-500 ${
-                                ROLE_COLORS[p.role]
-                                  ? ROLE_COLORS[p.role].split(' ').find(c => c.startsWith('text-')) ||
-                                    'text-slate-700'
-                                  : 'text-slate-700'
-                              }`}
-                            >
-                              {Object.keys(roleDefinitions).map(role => (
-                                <option key={role} value={role}>
-                                  {role}
-                                </option>
-                              ))}
-                            </select>
-                          </td>
-                          {!isPilot && (
-                            <td className="py-2 px-3">
-                              <select
-                                value={p.experience}
-                                onChange={e =>
-                                  handleUpdatePerson(
-                                    p.id,
-                                    'experience',
-                                    e.target.value as ExperienceLevel
-                                  )
-                                }
-                                className="w-full px-2 py-1.5 border border-slate-200 rounded-md text-xs bg-white text-slate-700 outline-none focus:border-indigo-500"
-                              >
-                                <option value="Tecrübeli">Tecrübeli</option>
-                                <option value="Yeni">Yeni</option>
-                                <option value="N/F">N/F (Bilgi Yok)</option>
-                              </select>
-                            </td>
-                          )}
-                          <td className="py-2 px-3 text-center">
-                            <input
-                              type="number"
-                              min={0}
-                              max={2.0}
-                              step={0.1}
-                              value={p.workloadFactor}
-                              onChange={e =>
-                                handleUpdatePerson(
-                                  p.id,
-                                  'workloadFactor',
-                                  e.target.value === '' ? 0 : parseFloat(e.target.value)
-                                )
-                              }
-                              className="w-16 text-center px-2 py-1 border border-slate-300 rounded-md font-mono tabular-nums text-xs bg-white focus:border-indigo-500 outline-none"
-                            />
-                          </td>
-                          <td className="py-2 px-3 text-center">
-                            <input
-                              type="number"
-                              min={0}
-                              max={2.0}
-                              step={0.1}
-                              value={p.ankaraFactor}
-                              onChange={e =>
-                                handleUpdatePerson(
-                                  p.id,
-                                  'ankaraFactor',
-                                  e.target.value === '' ? 0 : parseFloat(e.target.value)
-                                )
-                              }
-                              className="w-16 text-center px-2 py-1 border border-slate-300 rounded-md font-mono tabular-nums text-xs bg-white focus:border-indigo-500 outline-none"
-                            />
-                          </td>
-                          {conditions.includePreviousDutyBalance && (
-                            <td className="py-2 px-3 text-center">
-                              <input
-                                type="number"
-                                min={0}
-                                value={p.previousDutyDays || 0}
-                                onChange={e =>
-                                  handleUpdatePerson(
-                                    p.id,
-                                    'previousDutyDays',
-                                    Math.max(0, parseInt(e.target.value) || 0)
-                                  )
-                                }
-                                className="w-16 text-center px-2 py-1 border border-slate-300 rounded-md font-mono tabular-nums text-xs bg-white focus:border-indigo-500 outline-none"
-                              />
-                            </td>
-                          )}
-                          <td className="py-2 px-3 text-right">
-                            <div className="flex items-center justify-end gap-1">
-                              <input
-                                type="number"
-                                min={0}
-                                step={1}
-                                value={
-                                  typeof p.targetDutyDays === 'number' ? p.targetDutyDays : ''
-                                }
-                                placeholder={`~${targetStats.targetsByPersonId[p.id] ?? 0}`}
-                                title="Boş bırakılırsa katsayıya göre otomatik hesaplanır. Manuel gün yazarak hedefi kilitleyebilirsiniz."
-                                onChange={e =>
-                                  handleUpdatePerson(
-                                    p.id,
-                                    'targetDutyDays',
-                                    e.target.value === '' ? undefined : e.target.value
-                                  )
-                                }
-                                className={`w-16 text-right px-2 py-1 border rounded-md font-mono tabular-nums text-xs font-semibold outline-none ${
-                                  typeof p.targetDutyDays === 'number'
-                                    ? 'bg-indigo-50 border-indigo-400 text-indigo-800'
-                                    : 'bg-white border-slate-200 text-indigo-700 placeholder:text-indigo-600/70'
-                                }`}
-                              />
-                              <span className="text-[11px] text-slate-500">gün</span>
-                              {typeof p.targetDutyDays === 'number' && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleUpdatePerson(p.id, 'targetDutyDays', undefined)
-                                  }
-                                  className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-600"
-                                  title="Otomatik katsayı hesabına dön"
-                                >
-                                  Oto
-                                </button>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
-                  </tbody>
-                </table>
               </div>
-            </div>
+            )}
           </div>
         )}
 

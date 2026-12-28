@@ -4,6 +4,7 @@ import ConfigurationForm from './components/TaskForm';
 import ScheduleView from './components/ScheduleView';
 import Dashboard from './components/Dashboard';
 import SetupWizard from './components/SetupWizard';
+import AnnualLeaveModal from './components/AnnualLeaveModal';
 import { applyDutySwapPlan, SwapPlanPayload } from './components/DutySwapModal';
 import {
   DepartmentType,
@@ -30,6 +31,10 @@ import {
   fetchYoklamaSync,
   reconcilePersonnelWithYoklama,
 } from './services/yoklamaService';
+import {
+  buildExportStatisticsParams,
+  downloadStatisticsReportExcel,
+} from './utils/excelStatisticsExport';
 
 export interface CompletedPlanEntry {
   completedAt: string;
@@ -67,6 +72,8 @@ const App: React.FC = () => {
   const [conditions, setConditions] = useState<PlanningConditions>(DEFAULT_CONDITIONS);
   const [completedPlans, setCompletedPlans] = useState<Record<string, CompletedPlanEntry>>({});
   const [showReloadConfirmModal, setShowReloadConfirmModal] = useState(false);
+  const [isLeaveModalOpen, setIsLeaveModalOpen] = useState(false);
+  const [isExportingLeaveExcel, setIsExportingLeaveExcel] = useState(false);
 
   // Sayfa yenilendiğinde önceki önbellek kayıtlarını temizle (planlamalar yalnızca sayfa açık kaldığı sürece tutulur)
   useEffect(() => {
@@ -93,7 +100,7 @@ const App: React.FC = () => {
         [key]: {
           completedAt: new Date().toISOString(),
           ...(dept === 'Bell-429'
-            ? { bell429Mode: usedConditions.bell429PilotConditionMode || 'KOSUL_1' }
+            ? { bell429Mode: usedConditions.bell429PilotConditionMode || 'KOSUL_2' }
             : {}),
           ...(savedSchedule ? { schedule: savedSchedule } : {}),
           ...(savedPersonnel ? { personnel: savedPersonnel } : {}),
@@ -463,6 +470,7 @@ const App: React.FC = () => {
         setError(null);
         setViewMode('workspace');
         setActiveTab('roster');
+        setIsLeaveModalOpen(true);
         setSuccessMsg(
           `Tüm Birimler (${pType}): Mevcut AT-802, T-70 ve Bell-429 planlamaları değiştirilmeden birleştirildi.`
         );
@@ -506,6 +514,9 @@ const App: React.FC = () => {
       markPlanCompleted(dept, pType, finalConditions, generatedRoster, finalPersonnel, finalLocations, []);
       setViewMode('workspace');
       setActiveTab('roster');
+      if (generatedRoster.length > 0) {
+        setIsLeaveModalOpen(true);
+      }
       setSuccessMsg(`${dept} ${pType} görev çizelgesi oluşturuldu.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Planlama oluşturulurken bir hata oluştu.');
@@ -596,6 +607,7 @@ const App: React.FC = () => {
       if (generatedRoster.length > 0) {
         markPlanCompleted(activeDept, activeType, activeConds, generatedRoster, personnel, locations, []);
         setActiveTab('roster');
+        setIsLeaveModalOpen(true);
         setSuccessMsg('Görev çizelgesi güncellendi.');
       }
     } catch (err) {
@@ -895,6 +907,7 @@ const App: React.FC = () => {
             onCompleteAndGenerate={handleCompleteWizardAndGenerate}
             isGenerating={isGenerating}
             generationProgress={generationProgress}
+            generationError={error}
             initialStep={wizardInitialStep}
             liveSyncEnabled={liveSyncEnabled}
             setLiveSyncEnabled={setLiveSyncEnabled}
@@ -961,13 +974,14 @@ const App: React.FC = () => {
                   personnel={personnel}
                   onSwapAssignments={handleSwapAssignments}
                   onApplySwapPlan={handleApplySwapPlan}
+                  onOpenLeaveModal={() => setIsLeaveModalOpen(true)}
                   effectiveBell429Mode={
                     activeDepartment === 'Bell-429'
-                      ? conditions.bell429PilotConditionMode || 'KOSUL_1'
+                      ? conditions.bell429PilotConditionMode || 'KOSUL_2'
                       : activeDepartment === 'TÜMÜ'
                       ? completedPlans[makeRosterKey('Bell-429', activePersonnelType)]?.bell429Mode ||
                         conditions.bell429PilotConditionMode ||
-                        'KOSUL_1'
+                        'KOSUL_2'
                       : undefined
                   }
                 />
@@ -980,13 +994,14 @@ const App: React.FC = () => {
                   assignments={schedule}
                   personnel={personnel}
                   fmiPostponements={fmiPostponements}
+                  onOpenLeaveModal={() => setIsLeaveModalOpen(true)}
                   effectiveBell429Mode={
                     activeDepartment === 'Bell-429'
-                      ? conditions.bell429PilotConditionMode || 'KOSUL_1'
+                      ? conditions.bell429PilotConditionMode || 'KOSUL_2'
                       : activeDepartment === 'TÜMÜ'
                       ? completedPlans[makeRosterKey('Bell-429', activePersonnelType)]?.bell429Mode ||
                         conditions.bell429PilotConditionMode ||
-                        'KOSUL_1'
+                        'KOSUL_2'
                       : undefined
                   }
                 />
@@ -995,6 +1010,35 @@ const App: React.FC = () => {
           </div>
         )}
       </main>
+
+      {/* Görev Planlama Sonrası İzin Oluşturma Penceresi */}
+      <AnnualLeaveModal
+        isOpen={isLeaveModalOpen && schedule.length > 0}
+        onClose={() => setIsLeaveModalOpen(false)}
+        department={activeDepartment}
+        personnelType={activePersonnelType}
+        personnel={personnel}
+        assignments={schedule}
+        locations={locations}
+        conditions={conditions}
+        isExportingExcel={isExportingLeaveExcel}
+        onExportExcel={async () => {
+          try {
+            setIsExportingLeaveExcel(true);
+            const exportParams = buildExportStatisticsParams({
+              department: activeDepartment,
+              personnelType: activePersonnelType,
+              locations,
+              conditions,
+              assignments: schedule,
+              personnel,
+            });
+            await downloadStatisticsReportExcel(exportParams);
+          } finally {
+            setIsExportingLeaveExcel(false);
+          }
+        }}
+      />
 
       {/* Sayfa Yenileme / Planlama Sıfırlama Onay Modalı */}
       {showReloadConfirmModal && (

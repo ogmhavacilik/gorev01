@@ -6,6 +6,7 @@ export interface WeeklyPlanPersonInput {
   orderNo: number;
   fullName: string;
   role: string;
+  unitLabel?: string;
   assignments: RosterAssignment[];
 }
 
@@ -57,6 +58,9 @@ export interface WeeklyPlanDutySummaryEntry {
 
 export interface WeeklyPlanSecondaryRoleAnkaraMember {
   fullName: string;
+  unitLabel?: string;
+  isCrossUnit?: boolean;
+  displayName: string;
   isFullWeek: boolean;
   rangeText: string;
   hasStandby: boolean;
@@ -141,12 +145,16 @@ export const buildWeeklyPlanRows = ({
   locations,
   fieldLocations,
   dutyStartDayOfWeek = 4,
+  secondaryRolePersonnelPool,
+  currentUnit,
 }: {
   allDates: string[];
   personnel: WeeklyPlanPersonInput[];
   locations: Location[];
   fieldLocations: Location[];
   dutyStartDayOfWeek?: number;
+  secondaryRolePersonnelPool?: WeeklyPlanPersonInput[];
+  currentUnit?: string;
 }): WeeklyPlanRowData[] => {
   if (allDates.length === 0) return [];
 
@@ -197,9 +205,14 @@ export const buildWeeklyPlanRows = ({
   const locMap = new Map<string, Location>();
   locations.forEach(l => locMap.set(l.id, l));
 
-  // Discover all special secondary roles present in this personnel list (preserving stable order)
+  // Discover all special secondary roles across the full master pool (not just one fleet slice),
+  // so unit-specific weekly sheets show Ankara presence even when covered by another fleet's personnel.
+  const secondarySource =
+    secondaryRolePersonnelPool && secondaryRolePersonnelPool.length > 0
+      ? [...secondaryRolePersonnelPool].sort((a, b) => a.orderNo - b.orderNo)
+      : orderedPersonnel;
   const secondaryRolesMap = new Map<string, WeeklyPlanPersonInput[]>();
-  orderedPersonnel.forEach(p => {
+  secondarySource.forEach(p => {
     const roleTrim = p.role.trim();
     if (!roleTrim || STANDARD_PLAIN_ROLES.has(roleTrim)) return;
     const list = secondaryRolesMap.get(roleTrim) || [];
@@ -393,7 +406,16 @@ export const buildWeeklyPlanRows = ({
         const members: WeeklyPlanSecondaryRoleAnkaraMember[] = [];
         const coveredDays = new Set<string>();
 
-        rolePeople.forEach(p => {
+        const sortedRolePeople = currentUnit
+          ? [...rolePeople].sort((a, b) => {
+              const aOwn = a.unitLabel === currentUnit ? 0 : 1;
+              const bOwn = b.unitLabel === currentUnit ? 0 : 1;
+              if (aOwn !== bOwn) return aOwn - bOwn;
+              return a.orderNo - b.orderNo;
+            })
+          : rolePeople;
+
+        sortedRolePeople.forEach(p => {
           const ankDays: string[] = [];
           let hasStandby = false;
           weekDates.forEach(dStr => {
@@ -402,8 +424,8 @@ export const buildWeeklyPlanRows = ({
               ankDays.push(dStr);
               coveredDays.add(dStr);
             } else if (occ.type === 'GOREV' && occ.locationId) {
-              const loc = locMap.get(occ.locationId);
-              if (loc && isBell429StandbyRegion(loc)) {
+              const loc = locMap.get(occ.locationId) || { id: occ.locationId };
+              if (isBell429StandbyRegion(loc)) {
                 ankDays.push(dStr);
                 coveredDays.add(dStr);
                 hasStandby = true;
@@ -414,15 +436,24 @@ export const buildWeeklyPlanRows = ({
           if (ankDays.length > 0) {
             const isFullWeek = ankDays.length === weekDates.length;
             const rangeText = compressDateRanges(ankDays);
+            const isCrossUnit = Boolean(
+              currentUnit && p.unitLabel && p.unitLabel !== currentUnit
+            );
+            const displayName = isCrossUnit
+              ? `${p.fullName} (${p.unitLabel} Personeli)`
+              : p.fullName;
             const sbTag = hasStandby ? ' · Bekleme' : '';
             members.push({
               fullName: p.fullName,
+              unitLabel: p.unitLabel,
+              isCrossUnit,
+              displayName,
               isFullWeek,
               rangeText,
               hasStandby,
               text: isFullWeek
-                ? `${p.fullName}${hasStandby ? ' (Bekleme)' : ''}`
-                : `${p.fullName} [${rangeText}${sbTag}]`,
+                ? `${displayName}${hasStandby ? ' (Bekleme)' : ''}`
+                : `${displayName} [${rangeText}${sbTag}]`,
             });
           }
         });

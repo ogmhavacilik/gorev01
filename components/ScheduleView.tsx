@@ -1,10 +1,11 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   RosterAssignment,
   Location,
   Personnel,
   AssignmentType,
   DepartmentType,
+  FleetDepartment,
   PersonnelType,
   PlanningConditions,
 } from '../types';
@@ -23,9 +24,11 @@ import {
   ListChecks,
   CalendarX,
   Building2,
+  CalendarCheck2,
 } from 'lucide-react';
 import {
   AMIRLIK_COLORS,
+  MASTER_UNIT_SORT_ORDER,
   ROLE_COLORS,
   STANDARD_PLAIN_ROLES,
   TECH_MAINTENANCE_ROLES,
@@ -35,11 +38,14 @@ import {
   isBell429StandbyRegion,
   isBirimAmiriOrSecondary,
   isPersonnelTasra,
+  resolveLocationFleetUnit,
   resolvePersonnelUnit,
 } from '../constants/planningConfig';
 import { detectAutoLeaveWeeks } from '../utils/rosterAnalytics';
 import { buildWeeklyPlanRows } from '../utils/weeklyPlanBuilder';
 import DutySwapModal, { SwapPlanPayload } from './DutySwapModal';
+
+type ScheduleScopeFilter = 'ALL' | FleetDepartment | 'AMIRLIK';
 
 interface ScheduleViewProps {
   department: DepartmentType;
@@ -51,6 +57,7 @@ interface ScheduleViewProps {
   onSwapAssignments?: (sourceId: string, targetPersonId: string, targetDate: string) => void;
   onApplySwapPlan?: (payload: SwapPlanPayload) => void;
   effectiveBell429Mode?: 'KOSUL_1' | 'KOSUL_2';
+  onOpenLeaveModal?: () => void;
 }
 
 const LOCATION_PALETTE = [
@@ -85,18 +92,51 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
   onSwapAssignments,
   onApplySwapPlan,
   effectiveBell429Mode,
+  onOpenLeaveModal,
 }) => {
   const [viewMode, setViewMode] = useState<'daily' | 'weekly'>('daily');
-  const [scopeFilter, setScopeFilter] = useState<'ALL' | 'AMIRLIK'>('ALL');
+  const [scopeFilter, setScopeFilter] = useState<ScheduleScopeFilter>('ALL');
   const [weekOffset, setWeekOffset] = useState(0);
   const [isSwapMode, setIsSwapMode] = useState(false);
   const [isSwapModalOpen, setIsSwapModalOpen] = useState(false);
   const [selectedSwapId, setSelectedSwapId] = useState<string | null>(null);
 
-  const hasBell429Context =
-    department === 'Bell-429' ||
-    department === 'TÜMÜ' ||
-    locations.some(isBell429StandbyRegion);
+  const unitCounts = useMemo(() => {
+    const counts: Record<FleetDepartment, number> = {
+      'Bell-429': 0,
+      'T-70': 0,
+      'AT-802': 0,
+    };
+    personnel.forEach(p => {
+      const unit = resolvePersonnelUnit(p);
+      if (unit in counts) {
+        counts[unit as FleetDepartment] += 1;
+      }
+    });
+    return counts;
+  }, [personnel]);
+
+  const activeFleetUnits = useMemo(
+    () => MASTER_UNIT_SORT_ORDER.filter(u => unitCounts[u] > 0),
+    [unitCounts]
+  );
+
+  const amirlikPersonnelCount = useMemo(
+    () => personnel.filter(p => isBirimAmiriOrSecondary(p)).length,
+    [personnel]
+  );
+
+  useEffect(() => {
+    if (scopeFilter === 'AMIRLIK' && amirlikPersonnelCount === 0) {
+      setScopeFilter('ALL');
+    } else if (
+      (scopeFilter === 'Bell-429' || scopeFilter === 'T-70' || scopeFilter === 'AT-802') &&
+      unitCounts[scopeFilter] === 0
+    ) {
+      setScopeFilter('ALL');
+    }
+  }, [scopeFilter, amirlikPersonnelCount, unitCounts]);
+
   const hasSupportDuties = useMemo(
     () =>
       assignments.some(a => a.isSupportDuty) ||
@@ -180,17 +220,24 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
     });
   }, [personnel, assignments, department, scopeFilter, personnelType]);
 
-  const amirlikPersonnelCount = useMemo(
-    () => personnel.filter(p => isBirimAmiriOrSecondary(p)).length,
-    [personnel]
-  );
+  const displayedPersonnel = useMemo(() => {
+    if (scopeFilter === 'ALL') return sortedPersonnel;
+    if (scopeFilter === 'AMIRLIK') {
+      return sortedPersonnel.filter(p => isBirimAmiriOrSecondary(p));
+    }
+    return sortedPersonnel.filter(p => resolvePersonnelUnit(p) === scopeFilter);
+  }, [sortedPersonnel, scopeFilter]);
 
-  const displayedPersonnel = useMemo(
-    () =>
-      scopeFilter === 'AMIRLIK'
-        ? sortedPersonnel.filter(p => isBirimAmiriOrSecondary(p))
-        : sortedPersonnel,
-    [sortedPersonnel, scopeFilter]
+  const displayedLocations = useMemo(() => {
+    if (scopeFilter === 'Bell-429' || scopeFilter === 'T-70' || scopeFilter === 'AT-802') {
+      return locations.filter(loc => resolveLocationFleetUnit(loc, department) === scopeFilter);
+    }
+    return locations;
+  }, [locations, scopeFilter, department]);
+
+  const hasBell429StandbyInScope = useMemo(
+    () => displayedLocations.some(isBell429StandbyRegion),
+    [displayedLocations]
   );
 
   const excuseReasonMap = useMemo(() => {
@@ -324,24 +371,38 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
     });
   }, [conditions, sortedPersonnel, personnelType, allDates, personById, assignmentsByPerson, locMap]);
 
-  // Weekly plan rows (28 weeks: Görevdekiler / İzindekiler / Mesaidekiler / Özel Sorumluluk Ankara'dakiler)
+  // Weekly plan rows (Görevdekiler / İzindekiler / Mesaidekiler / Özel Sorumluluk Ankara'dakiler)
   const weeklyRows = useMemo(() => {
-    const fieldLocations = locations.filter(l => !isBell429StandbyRegion(l));
+    const fieldLocations = displayedLocations.filter(l => !isBell429StandbyRegion(l));
+    const currentUnit =
+      scopeFilter === 'Bell-429' || scopeFilter === 'T-70' || scopeFilter === 'AT-802'
+        ? scopeFilter
+        : undefined;
     return buildWeeklyPlanRows({
       allDates,
-      personnel: sortedPersonnel.map(p => ({
+      personnel: displayedPersonnel.map(p => ({
         id: p.id,
         orderNo: p.orderNo,
         fullName: p.name,
         role: p.role,
+        unitLabel: resolvePersonnelUnit(p),
         assignments: assignmentsByPerson.get(p.id) || [],
       })),
       locations,
       fieldLocations,
       dutyStartDayOfWeek:
         typeof conditions.dutyStartDayOfWeek === 'number' ? conditions.dutyStartDayOfWeek : 4,
+      secondaryRolePersonnelPool: sortedPersonnel.map(p => ({
+        id: p.id,
+        orderNo: p.orderNo,
+        fullName: p.name,
+        role: p.role,
+        unitLabel: resolvePersonnelUnit(p),
+        assignments: assignmentsByPerson.get(p.id) || [],
+      })),
+      currentUnit,
     });
-  }, [allDates, sortedPersonnel, locations, assignmentsByPerson, conditions.dutyStartDayOfWeek]);
+  }, [allDates, displayedPersonnel, displayedLocations, sortedPersonnel, scopeFilter, assignmentsByPerson, conditions.dutyStartDayOfWeek]);
 
   const weeklySecondaryRoles = useMemo(() => {
     if (weeklyRows.length === 0) return [];
@@ -385,7 +446,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
     return {
       id: null,
       type: 'ANKARA' as AssignmentType,
-      label: hasBell429Context ? 'Ankara Bekleme' : 'ANKARA',
+      label: 'Ankara Mesai',
       isSupportDuty: false,
       isFixed: false,
     };
@@ -412,7 +473,14 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
 
   const handleDownloadCSV = () => {
     const safeType = personnelType === 'Pilot' ? 'Pilot' : 'Teknisyen';
-    const safeDept = department === 'TÜMÜ' ? 'Tum_Birimler' : department;
+    const safeDept =
+      scopeFilter === 'ALL'
+        ? department === 'TÜMÜ'
+          ? 'Tum_Birimler'
+          : department
+        : scopeFilter === 'AMIRLIK'
+        ? 'Amirler'
+        : scopeFilter;
 
     if (viewMode === 'weekly') {
       const roleHeaders = weeklySecondaryRoles.map(r => `${r} (Ankara'da)`);
@@ -456,9 +524,9 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
       return;
     }
 
-    let csvContent = 'Sıra No;Personel Adı;Görevi;' + allDates.join(';') + '\n';
-    sortedPersonnel.forEach(p => {
-      let row = `"${p.orderNo}";"${p.name}";"${p.role}"`;
+    let csvContent = 'Sıra No;Birim;Personel Adı;Görevi;' + allDates.join(';') + '\n';
+    displayedPersonnel.forEach(p => {
+      let row = `"${p.orderNo}";"${resolvePersonnelUnit(p)}";"${p.name}";"${p.role}"`;
       allDates.forEach(date => {
         const status = getStatusForPerson(p.id, date);
         row += `;"${status.label}${status.isFixed ? ' (Sabit)' : ''}"`;
@@ -475,6 +543,90 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+  };
+
+  const renderBottomScopeTabs = () => {
+    const scopeTabs: Array<{
+      id: ScheduleScopeFilter;
+      label: string;
+      count: number;
+      activeClass: string;
+      idleClass: string;
+      isAmir?: boolean;
+    }> = [
+      {
+        id: 'ALL',
+        label: 'Tümü',
+        count: personnel.length,
+        activeClass: 'bg-slate-900 text-white border-slate-900 shadow-sm',
+        idleClass: 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100',
+      },
+      ...activeFleetUnits.map(unit => ({
+        id: unit as ScheduleScopeFilter,
+        label: unit,
+        count: unitCounts[unit],
+        activeClass:
+          unit === 'Bell-429'
+            ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
+            : unit === 'T-70'
+            ? 'bg-amber-600 text-white border-amber-600 shadow-sm'
+            : 'bg-indigo-600 text-white border-indigo-600 shadow-sm',
+        idleClass:
+          unit === 'Bell-429'
+            ? 'bg-white text-emerald-800 border-emerald-200 hover:bg-emerald-50'
+            : unit === 'T-70'
+            ? 'bg-white text-amber-800 border-amber-200 hover:bg-amber-50'
+            : 'bg-white text-indigo-800 border-indigo-200 hover:bg-indigo-50',
+      })),
+    ];
+
+    if (amirlikPersonnelCount > 0) {
+      scopeTabs.push({
+        id: 'AMIRLIK',
+        label: 'Amirler',
+        count: amirlikPersonnelCount,
+        activeClass: 'bg-teal-700 text-white border-teal-700 shadow-sm',
+        idleClass: 'bg-white text-teal-800 border-teal-200 hover:bg-teal-50',
+        isAmir: true,
+      });
+    }
+
+    return (
+      <div className="bg-slate-100/90 border-t border-slate-200 px-3 py-2 flex flex-wrap items-center justify-between gap-2 no-print">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {scopeTabs.map(tab => {
+            const active = scopeFilter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setScopeFilter(tab.id)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap ${
+                  active ? tab.activeClass : tab.idleClass
+                }`}
+              >
+                {tab.isAmir && <Building2 className="w-3.5 h-3.5 shrink-0" />}
+                <span>{tab.label}</span>
+                <span
+                  className={`font-mono tabular-nums text-[10.5px] px-1.5 py-0.2 rounded ${
+                    active ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  {tab.count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="text-[11px] font-medium text-slate-500">
+          Gösterilen:{' '}
+          <strong className="text-slate-800 font-mono tabular-nums">
+            {displayedPersonnel.length}
+          </strong>{' '}
+          personel
+        </div>
+      </div>
+    );
   };
 
   return (
@@ -498,7 +650,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
               Personel Görev Takvimi
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              {department} · {personnelType} · {locations.length} Bölge · {weeklyRows.length} Hafta
+              {scopeFilter === 'ALL' ? department : scopeFilter === 'AMIRLIK' ? 'Amirler' : scopeFilter} · {personnelType} · {displayedLocations.length} Bölge · {weeklyRows.length} Hafta
             </p>
             {(department === 'Bell-429' || department === 'TÜMÜ') &&
               (effectiveBell429Mode || conditions.bell429PilotConditionMode) === 'KOSUL_2' && (
@@ -536,37 +688,19 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
               Haftalık Özet ({weeklyRows.length}H)
             </button>
           </div>
-
-          {amirlikPersonnelCount > 0 && (
-            <div className="flex items-center bg-slate-100 p-1 rounded-lg border border-slate-200">
-              <button
-                type="button"
-                onClick={() => setScopeFilter('ALL')}
-                className={`px-2.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                  scopeFilter === 'ALL'
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Tüm Kadro ({personnel.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setScopeFilter('AMIRLIK')}
-                className={`flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                  scopeFilter === 'AMIRLIK'
-                    ? 'bg-indigo-600 text-white shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Building2 className="w-3.5 h-3.5" />
-                Birim Amirlikleri ({amirlikPersonnelCount})
-              </button>
-            </div>
-          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {onOpenLeaveModal && (
+            <button
+              type="button"
+              onClick={onOpenLeaveModal}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors border bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100 whitespace-nowrap shrink-0"
+            >
+              <CalendarCheck2 className="w-3.5 h-3.5" />
+              Yıllık İzin Listesi
+            </button>
+          )}
           {(onApplySwapPlan || onSwapAssignments) && (
             <button
               type="button"
@@ -677,7 +811,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
         <>
           {/* Location Legend */}
           <div className="flex flex-wrap items-center gap-3 px-1 text-xs text-slate-600 no-print">
-            {locations.map(loc => (
+            {displayedLocations.map(loc => (
               <div key={loc.id} className="flex items-center gap-1.5">
                 <span
                   className={`inline-block w-3 h-3 rounded-sm border ${getLocationStyle(loc.id)}`}
@@ -686,7 +820,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
               </div>
             ))}
             <span className="text-slate-300">|</span>
-            {hasSupportDuties && (
+            {hasSupportDuties && (scopeFilter === 'ALL' || scopeFilter === 'Bell-429' || scopeFilter === 'AMIRLIK') && (
               <div className="flex items-center gap-1.5">
                 <span className="inline-block w-3 h-3 rounded-sm border bg-cyan-100 border-cyan-500" />
                 <span className="font-medium text-cyan-800">Bell-429 Dış Görev Destekleme</span>
@@ -700,6 +834,11 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
               <Pin className="w-3 h-3 text-sky-600" />
               <span>Sabit Atama</span>
             </div>
+            {hasBell429StandbyInScope && (
+              <span className="text-[11px] text-amber-700 font-medium">
+                (AB1/AB2: Bell-429 Ankara Bekleme)
+              </span>
+            )}
           </div>
 
           {isSwapMode && (
@@ -714,11 +853,11 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
             id="schedule-container"
             className="bg-white rounded-xl border border-slate-200 overflow-hidden print:border-0"
           >
-            <div className="overflow-x-auto print-full-width">
+            <div className="overflow-auto max-h-[580px] print-full-width">
               <table className="w-full text-sm border-collapse">
-                <thead>
+                <thead className="sticky top-0 z-20">
                   <tr>
-                    <th className="p-3 bg-slate-50 border-b border-slate-200 text-left font-semibold text-slate-700 min-w-[220px] sticky left-0 z-10 border-r">
+                    <th className="p-3 bg-slate-50 border-b border-slate-200 text-left font-semibold text-slate-700 min-w-[220px] sticky left-0 top-0 z-30 border-r">
                       Personel
                     </th>
                     {visibleDates.map(date => {
@@ -953,6 +1092,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                 )}
               </table>
             </div>
+            {renderBottomScopeTabs()}
           </div>
         </>
       ) : (
@@ -1144,7 +1284,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                                   key={`${wk.weekKey}-role-${roleName}-${mIdx}`}
                                   className="text-teal-950 leading-snug"
                                 >
-                                  <span className="font-semibold">{m.fullName}</span>
+                                  <span className="font-semibold">{m.displayName || m.fullName}</span>
                                   {!m.isFullWeek && (
                                     <span className="ml-1 text-[10.5px] font-mono text-slate-600">
                                       [{m.rangeText}]
@@ -1167,6 +1307,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
               </tbody>
             </table>
           </div>
+          {renderBottomScopeTabs()}
         </div>
       )}
 

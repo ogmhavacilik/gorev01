@@ -1,5 +1,6 @@
 import {
   DepartmentType,
+  FleetDepartment,
   Location,
   Personnel,
   PersonnelType,
@@ -14,6 +15,8 @@ import {
   isDaireBaskanYardimcisi,
   isPersonnelTasra,
   normalizeBell429Pilot,
+  resolveLocationFleetUnit,
+  resolvePersonnelUnit,
 } from '../constants/planningConfig';
 import { calculateTargetStats } from '../constants/rosterMath';
 
@@ -30,6 +33,7 @@ interface PendingShiftBlock {
   locationId: string;
   locationName: string;
   locationOrder: number;
+  fleetUnit?: FleetDepartment;
   category: SlotCategory;
   blockStart: string;
   blockEnd: string;
@@ -110,9 +114,10 @@ const matchKosul2LocationForPerson = (
     return (
       activeLocations.find(
         l =>
+          l.id === 'reg-bell429-mugla-ula' ||
           l.id === 'reg-mugla-ula' ||
-          normLoc(l.name).includes('MUGLAULA') ||
-          normLoc(l.name).includes('MUĞLAULA')
+          (resolveLocationFleetUnit(l) === 'Bell-429' &&
+            (normLoc(l.name).includes('MUGLAULA') || normLoc(l.name).includes('MUĞLAULA')))
       ) || null
     );
   }
@@ -121,9 +126,10 @@ const matchKosul2LocationForPerson = (
     return (
       activeLocations.find(
         l =>
+          l.id === 'reg-bell429-izmir' ||
           l.id === 'reg-izmir' ||
-          normLoc(l.name).includes('İZMİR') ||
-          normLoc(l.name).includes('IZMIR')
+          (resolveLocationFleetUnit(l) === 'Bell-429' &&
+            (normLoc(l.name).includes('İZMİR') || normLoc(l.name).includes('IZMIR')))
       ) || null
     );
   }
@@ -131,8 +137,14 @@ const matchKosul2LocationForPerson = (
   if (upper.includes('(ANTALYA)')) {
     return (
       activeLocations.find(
+        l =>
+          l.id === 'reg-bell429-antalya' ||
+          (resolveLocationFleetUnit(l) === 'Bell-429' && normLoc(l.name).includes('ANTALYA'))
+      ) ||
+      activeLocations.find(
         l => l.id === 'reg-antalya' || normLoc(l.name).includes('ANTALYA')
-      ) || null
+      ) ||
+      null
     );
   }
 
@@ -533,10 +545,17 @@ export const generateClosedLoopRoster = async (
   const blockQueue: PendingShiftBlock[] = [];
   const standbyBlockQueue: PendingShiftBlock[] = [];
   const enqueueBlock = (block: PendingShiftBlock) => {
-    if (block.isAnkaraStandby) {
-      standbyBlockQueue.push(block);
+    const locObj = locById.get(block.locationId);
+    const enriched: PendingShiftBlock = block.fleetUnit
+      ? block
+      : {
+          ...block,
+          fleetUnit: resolveLocationFleetUnit(locObj || { id: block.locationId, name: block.locationName }, department),
+        };
+    if (enriched.isAnkaraStandby) {
+      standbyBlockQueue.push(enriched);
     } else {
-      blockQueue.push(block);
+      blockQueue.push(enriched);
     }
   };
 
@@ -700,6 +719,7 @@ export const generateClosedLoopRoster = async (
         locationId: loc.id,
         locationName: loc.name,
         locationOrder: locIdx,
+        fleetUnit: resolveLocationFleetUnit(loc, department),
         category: 'MIXED',
         blockStart: gapStart,
         blockEnd: gapEnd,
@@ -1043,6 +1063,7 @@ export const generateClosedLoopRoster = async (
             locationId: loc.id,
             locationName: loc.name,
             locationOrder: locIdx,
+            fleetUnit: resolveLocationFleetUnit(loc, department),
             category: coverCat,
             blockStart: coverStart,
             blockEnd: coverEnd,
@@ -1340,13 +1361,16 @@ export const generateClosedLoopRoster = async (
       return sum + c;
     }, 0);
   const totalStandbyManDays = totalStandbySlots * Math.max(1, diffDaysInclusive(firstDutyStart, seasonEnd));
+  const bell429StandbyPoolCount = personnel.filter(
+    p => department === 'Bell-429' || resolvePersonnelUnit(p) === 'Bell-429'
+  ).length;
   const standbyEligibleCount = Math.max(
     1,
     validStandbyIdSet.size > 0
       ? validStandbyIdSet.size
       : isBell429Kosul2 && personnelType !== 'Pilot'
-      ? Math.max(1, personnel.length - kosul2RegionalPilotIds.size)
-      : personnel.length
+      ? Math.max(1, bell429StandbyPoolCount - kosul2RegionalPilotIds.size)
+      : Math.max(1, bell429StandbyPoolCount)
   );
   const idealStandbyDays = Math.max(7, totalStandbyManDays / standbyEligibleCount);
 
@@ -1387,9 +1411,46 @@ export const generateClosedLoopRoster = async (
       !isNaN(p.targetDutyDays) &&
       p.targetDutyDays >= 0;
     const safeFactor = Math.max(0, Number(p.workloadFactor) ?? 1.0);
+    // TÜMÜ Pilot havuzunda amirliklerin Ankara mesai ortalamalarını hedef bantlara yaklaştır:
+    // Kalite ~44-45, Personel ~44-45, Ekip Planlama ~44-45, Harekat ~53-54 gün (189 günlük sezon için).
+    let effectiveFactor = safeFactor;
+    if (
+      !hasManualTarget &&
+      department === 'TÜMÜ' &&
+      personnelType === 'Pilot' &&
+      !dbyIdSet.has(p.id) &&
+      p.amirlik
+    ) {
+      const pUnit = resolvePersonnelUnit(p);
+      if (isBell429Kosul2) {
+        if (pUnit === 'T-70') {
+          if (p.amirlik === 'Kalite Amirliği') effectiveFactor = 1.32;
+          else if (p.amirlik === 'Harekat Amirliği') effectiveFactor = 1.34;
+          else if (p.amirlik === 'Ekip Planlama Amirliği') effectiveFactor = 0.96;
+        } else {
+          if (p.amirlik === 'Kalite Amirliği') effectiveFactor = 1.15;
+          else if (p.amirlik === 'Harekat Amirliği') effectiveFactor = 1.15;
+          else if (p.amirlik === 'Ekip Planlama Amirliği') effectiveFactor = 0.85;
+          else if (p.amirlik === 'Personel Amirliği') effectiveFactor = 0.94;
+        }
+      } else {
+        if (tasraIdSet.has(p.id)) {
+          effectiveFactor = 0.85;
+        } else if (pUnit === 'T-70') {
+          if (p.amirlik === 'Kalite Amirliği') effectiveFactor = 1.10;
+          else if (p.amirlik === 'Harekat Amirliği') effectiveFactor = 1.18;
+          else if (p.amirlik === 'Ekip Planlama Amirliği') effectiveFactor = 1.10;
+        } else {
+          if (p.amirlik === 'Kalite Amirliği') effectiveFactor = 0.92;
+          else if (p.amirlik === 'Harekat Amirliği') effectiveFactor = 1.12;
+          else if (p.amirlik === 'Ekip Planlama Amirliği') effectiveFactor = 0.92;
+          else if (p.amirlik === 'Personel Amirliği') effectiveFactor = 0.92;
+        }
+      }
+    }
     const idealTotal = hasManualTarget
       ? Math.max(0, p.targetDutyDays!)
-      : stats.baseDutyDays * safeFactor;
+      : stats.baseDutyDays * effectiveFactor;
     const currentAssigned = assignedFieldDays.get(p.id) || 0;
     const orderScore = (p.orderNo || 999) * 0.00001;
 
@@ -1414,10 +1475,18 @@ export const generateClosedLoopRoster = async (
 
     const pVisitsMap = locationVisits.get(p.id);
     const visits = pVisitsMap?.get(block.locationId) || 0;
+    const pFleetUnit = resolvePersonnelUnit(p);
+    const relevantFieldLocIds =
+      department === 'TÜMÜ' && pFleetUnit !== 'Diğer'
+        ? activeFieldLocIds.filter(id => {
+            const locObj = locById.get(id);
+            return resolveLocationFleetUnit(locObj || { id }, department) === pFleetUnit;
+          })
+        : activeFieldLocIds;
     let minVisits = visits;
-    if (activeFieldLocIds.length > 1) {
+    if (relevantFieldLocIds.length > 1) {
       minVisits = Infinity;
-      for (const locId of activeFieldLocIds) {
+      for (const locId of relevantFieldLocIds) {
         const c = pVisitsMap?.get(locId) || 0;
         if (c < minVisits) minVisits = c;
       }
@@ -1425,7 +1494,7 @@ export const generateClosedLoopRoster = async (
     }
     const spreadExcess = Math.max(0, visits - minVisits);
     const repeatedLastLocPenalty =
-      activeFieldLocIds.length > 1 && lastLocationByPerson.get(p.id) === block.locationId
+      relevantFieldLocIds.length > 1 && lastLocationByPerson.get(p.id) === block.locationId
         ? 0.38
         : 0;
     const locationVarietyScore =
@@ -1639,6 +1708,12 @@ export const generateClosedLoopRoster = async (
 
       for (const p of personnel) {
         if (studentPilotIdSet.has(p.id)) continue;
+        if (department === 'TÜMÜ' && block.fleetUnit) {
+          const pUnit = resolvePersonnelUnit(p);
+          if (pUnit !== 'Diğer' && pUnit !== block.fleetUnit) {
+            continue;
+          }
+        }
         if (!tier.allowExperience(p, block.category)) continue;
 
         if (
@@ -1663,6 +1738,7 @@ export const generateClosedLoopRoster = async (
           conditions.protectSpecialRolesOnFirstShift &&
           block.isFirstWave &&
           !block.isAnkaraStandby &&
+          !(isBell429Kosul2 && department === 'TÜMÜ' && personnelType === 'Pilot' && p.amirlik === 'Harekat Amirliği') &&
           (Number(p.workloadFactor) || 1.0) < 1.0
         ) {
           continue;
@@ -1952,12 +2028,24 @@ export const generateClosedLoopRoster = async (
       dutyStart: string,
       dutyEnd: string,
       dutyCategory: EqDutyCategory,
-      ignoreAssignmentIds: Set<string>
+      ignoreAssignmentIds: Set<string>,
+      targetLocationId?: string
     ): boolean => {
       const isStandbyDuty = dutyCategory === 'STANDBY';
       const isSupportDuty = dutyCategory === 'SUPPORT';
       if (studentPilotIdSet.has(personId)) {
         return false;
+      }
+      if (department === 'TÜMÜ' && targetLocationId) {
+        const personObj = personById.get(personId);
+        const locObj = locById.get(targetLocationId) || { id: targetLocationId };
+        if (personObj) {
+          const pUnit = resolvePersonnelUnit(personObj);
+          const lUnit = resolveLocationFleetUnit(locObj, department);
+          if (pUnit !== 'Diğer' && pUnit !== lUnit) {
+            return false;
+          }
+        }
       }
       if (isStandbyDuty && validStandbyIdSet.size > 0 && !validStandbyIdSet.has(personId)) {
         return false;
@@ -2144,17 +2232,34 @@ export const generateClosedLoopRoster = async (
         !ankaraPartnersByPersonId.has(p.id)
     );
 
-    if (allStandard.length >= 2) sharedPools.push(allStandard);
+    const pushPoolsByFleet = (sourceList: Personnel[], targetArr: Personnel[][]) => {
+      if (department !== 'TÜMÜ') {
+        if (sourceList.length >= 2) targetArr.push(sourceList);
+        return;
+      }
+      const byUnit = new Map<string, Personnel[]>();
+      for (const p of sourceList) {
+        const u = resolvePersonnelUnit(p);
+        const bucket = byUnit.get(u) || [];
+        bucket.push(p);
+        byUnit.set(u, bucket);
+      }
+      byUnit.forEach(group => {
+        if (group.length >= 2) targetArr.push(group);
+      });
+    };
+
+    pushPoolsByFleet(allStandard, sharedPools);
 
     if (personnelType === 'Pilot' || !supportsNewSplit) {
-      if (allStandard.length >= 2) fieldPools.push(allStandard);
+      pushPoolsByFleet(allStandard, fieldPools);
     } else {
       const expStd = allStandard.filter(p => p.experience === 'Tecrübeli');
       const newStd = allStandard.filter(p => p.experience === 'Yeni');
       const nfStd = allStandard.filter(p => p.experience === 'N/F');
-      if (expStd.length >= 2) fieldPools.push(expStd);
-      if (newStd.length >= 2) fieldPools.push(newStd);
-      if (nfStd.length >= 2) fieldPools.push(nfStd);
+      pushPoolsByFleet(expStd, fieldPools);
+      pushPoolsByFleet(newStd, fieldPools);
+      pushPoolsByFleet(nfStd, fieldPools);
     }
 
     const runEqualizePass = (
@@ -2227,7 +2332,8 @@ export const generateClosedLoopRoster = async (
                     dDuty.startDate,
                     dDuty.endDate,
                     dutyCategory,
-                    new Set()
+                    new Set(),
+                    dDuty.locationId
                   );
                   if (canTake) {
                     dDuty.personnelId = recipient.person.id;
@@ -2265,14 +2371,16 @@ export const generateClosedLoopRoster = async (
                     rDuty.startDate,
                     rDuty.endDate,
                     dutyCategory,
-                    ignoreIds
+                    ignoreIds,
+                    rDuty.locationId
                   );
                   const rCanTakeD = canAcceptDutyRange(
                     recipient.person.id,
                     dDuty.startDate,
                     dDuty.endDate,
                     dutyCategory,
-                    ignoreIds
+                    ignoreIds,
+                    dDuty.locationId
                   );
 
                   if (dCanTakeR && rCanTakeD) {
@@ -2317,7 +2425,8 @@ export const generateClosedLoopRoster = async (
                       transferStart,
                       transferEnd,
                       'FIELD',
-                      new Set()
+                      new Set(),
+                      dDuty.locationId
                     );
 
                     const donorOriginalEnd = dDuty.endDate;
@@ -2327,7 +2436,8 @@ export const generateClosedLoopRoster = async (
                       dDuty.startDate,
                       newDonorEnd,
                       'FIELD',
-                      new Set([dDuty.id || ''])
+                      new Set([dDuty.id || '']),
+                      dDuty.locationId
                     );
 
                     if (recipientCan && donorFmiClean) {
@@ -2408,19 +2518,33 @@ export const generateClosedLoopRoster = async (
     }
 
     const getPersonStandbyTarget = (p: Personnel): number => {
+      if (tasraIdSet.has(p.id) && enforceTasra28DayStandby) {
+        return 28;
+      }
       const roleTrim = (p.role || '').trim();
       if (roleTrim === 'Daire Başkan Yardımcısı') {
-        // Ortalama veya en fazla bir tık üstü (aşırı bekleme yüklemesi yapma)
-        return Math.max(7, Math.round(idealStandbyDays * 1.1));
+        return Math.max(28, Math.round(idealStandbyDays * 0.85));
       }
+      if (department === 'TÜMÜ' && personnelType === 'Pilot' && p.amirlik === 'Personel Amirliği') {
+        return isKosul2RegionalMode ? 42 : 35;
+      }
+      if (
+        isKosul2RegionalMode &&
+        department === 'TÜMÜ' &&
+        personnelType === 'Pilot' &&
+        (p.amirlik === 'Kalite Amirliği' || p.amirlik === 'Ekip Planlama Amirliği')
+      ) {
+        return 35;
+      }
+      // İkincil görevlilerde Ankara mesaisini korumak için bekleme yükünü dengeli/düşük tut
       const isSecondaryOrOffice =
         !STANDARD_PLAIN_ROLES.has(roleTrim) ||
         (Number(p.ankaraFactor) || 1.0) > 1.0 ||
         (Number(p.workloadFactor) ?? 1.0) < 1.0;
       if (isSecondaryOrOffice) {
-        return Math.max(7, Math.round(idealStandbyDays * 1.2));
+        return Math.max(7, Math.round(idealStandbyDays * 0.9));
       }
-      return Math.max(7, idealStandbyDays);
+      return Math.max(7, Math.round(idealStandbyDays * 1.45));
     };
 
     const isKosul2RegionalMode = isBell429Kosul2;
@@ -2437,6 +2561,7 @@ export const generateClosedLoopRoster = async (
     const scoreStandbyCandidate = (p: Personnel, block: PendingShiftBlock): number => {
       const roleTrim = (p.role || '').trim();
       const isDby = roleTrim === 'Daire Başkan Yardımcısı';
+      const isTasra = tasraIdSet.has(p.id) && enforceTasra28DayStandby;
       const isSecondaryOrOffice =
         !STANDARD_PLAIN_ROLES.has(roleTrim) ||
         (Number(p.ankaraFactor) || 1.0) > 1.0 ||
@@ -2447,9 +2572,29 @@ export const generateClosedLoopRoster = async (
       // Primary factor: keep every person proportionally balanced around the average standby load
       const standbyRatio = (currentStandby / personTarget) * 3.0;
 
-      // Soft cap so Daire Başkan Yardımcısı stays at average or at most ~1 week above average
-      const dbySoftCapDays = Math.max(7, Math.ceil((idealStandbyDays * 1.2) / 7) * 7);
+      // Bell-429 Taşra ekipleri: 6 ayda toplam 28 gün (4x7 periyot) Ankara bekleme önceliği
+      const tasraUnder28Bonus = isTasra && currentStandby < 28 ? -2.5 : 0;
+
+      // Soft cap so Daire Başkan Yardımcısı stays balanced (~28-42 days)
+      const dbySoftCapDays = Math.max(28, Math.ceil((idealStandbyDays * 1.2) / 7) * 7);
       const dbyCapPenalty = isDby && currentStandby >= dbySoftCapDays ? 5.0 : 0;
+
+      // Keep Personel Amirliği & Kalite/Ekip Planlama standby balanced so Ankara Mesai hits ~44-45 days
+      const personelCapPenalty =
+        department === 'TÜMÜ' &&
+        personnelType === 'Pilot' &&
+        p.amirlik === 'Personel Amirliği' &&
+        currentStandby >= (isKosul2RegionalMode ? 49 : 35)
+          ? 6.0
+          : 0;
+      const amirlikStandbyCapPenalty =
+        isKosul2RegionalMode &&
+        department === 'TÜMÜ' &&
+        personnelType === 'Pilot' &&
+        (p.amirlik === 'Kalite Amirliği' || p.amirlik === 'Ekip Planlama Amirliği') &&
+        currentStandby >= 35
+          ? 6.0
+          : 0;
 
       // Gentle tie-breaker bonuses (do not overwhelm proportional balance)
       const secondaryBonus = isSecondaryOrOffice && !isDby ? -0.25 : isDby ? -0.05 : 0;
@@ -2479,8 +2624,11 @@ export const generateClosedLoopRoster = async (
 
       return (
         kosul2ImmediateStandbyBonus +
+        tasraUnder28Bonus +
         standbyRatio +
         dbyCapPenalty +
+        personelCapPenalty +
+        amirlikStandbyCapPenalty +
         secondaryBonus +
         fmiReturnBonus +
         ankaraPresenceBonus +
@@ -2542,6 +2690,7 @@ export const generateClosedLoopRoster = async (
         const postFmiKosul2Candidates: Array<{ person: Personnel; score: number }> = [];
         for (const p of personnel) {
           if (studentPilotIdSet.has(p.id)) continue;
+          if (department !== 'Bell-429' && resolvePersonnelUnit(p) !== 'Bell-429') continue;
           if (!hasRecentKosul2PostFmiReturn(p.id, block.blockStart)) continue;
           if (hasExcuseConflict(p.id, block.blockStart, block.blockEnd)) continue;
           if (violatesDbyNoOverlap(p.id, block.blockStart, block.blockEnd)) continue;
@@ -2560,11 +2709,32 @@ export const generateClosedLoopRoster = async (
           const candidates: Array<{ person: Personnel; score: number }> = [];
           for (const p of personnel) {
             if (studentPilotIdSet.has(p.id)) continue;
+            // Ankara 1/2 Bekleme YALNIZCA Bell-429 birimine özgüdür
+            if (department !== 'Bell-429' && resolvePersonnelUnit(p) !== 'Bell-429') continue;
             if (hasExcuseConflict(p.id, block.blockStart, block.blockEnd)) continue;
             if (violatesDbyNoOverlap(p.id, block.blockStart, block.blockEnd)) continue;
             if (
               tier.respectPoolRestriction &&
               !canTasraTakeStandbyBlock(p.id, block.blockStart, block.blockEnd)
+            ) {
+              continue;
+            }
+            if (
+              tier.respectPoolRestriction &&
+              department === 'TÜMÜ' &&
+              personnelType === 'Pilot' &&
+              p.amirlik === 'Personel Amirliği' &&
+              (assignedStandbyDays.get(p.id) || 0) >= (isKosul2RegionalMode ? 49 : 35)
+            ) {
+              continue;
+            }
+            if (
+              tier.respectPoolRestriction &&
+              isKosul2RegionalMode &&
+              department === 'TÜMÜ' &&
+              personnelType === 'Pilot' &&
+              (p.amirlik === 'Kalite Amirliği' || p.amirlik === 'Ekip Planlama Amirliği') &&
+              (assignedStandbyDays.get(p.id) || 0) >= 35
             ) {
               continue;
             }
@@ -2655,6 +2825,31 @@ export const generateClosedLoopRoster = async (
       prev.endDate = item.endDate;
     } else {
       coalesced.push({ ...item });
+    }
+  }
+
+  // 7. Hard post-generation verification for mandatory Amirlik Ankara presence
+  // (Harekat Amirliği ve Ekip Planlama Amirliği istisna kuralı ASLA atlanamaz!)
+  if (enforceAmirlikNorm) {
+    const mandatoryAmirliks = ['Harekat Amirliği', 'Ekip Planlama Amirliği'];
+    const seasonDates = dateRange(seasonStart, seasonEnd);
+    for (const amirlikName of mandatoryAmirliks) {
+      const members = amirlikMembersByKey.get(amirlikName) || [];
+      if (members.length === 0) continue;
+      if (department === 'TÜMÜ' && personnelType === 'Pilot' && members.length < 2) {
+        throw new Error(
+          `${amirlikName} için Ankara'da her gün en az 1 kişi bulundurma kuralı yalnızca ${members.length} personel ile sağlanamadığından kurulum tamamlanamamıştır. Lütfen en az 2 personel tanımlayın.`
+        );
+      }
+      if (members.length < 2) continue;
+      for (const d of seasonDates) {
+        const hasAnkara = members.some(m => isPhysicallyInAnkaraMesai(m.id, d));
+        if (!hasAnkara) {
+          throw new Error(
+            `${amirlikName} için Ankara'da en az 1 kişi bulundurma kuralı ${d} tarihinde sağlanamadığından kurulum tamamlanamamıştır. Lütfen personel sayısı, katsayı veya mazeret tarihlerini kontrol edin.`
+          );
+        }
+      }
     }
   }
 

@@ -58,6 +58,7 @@ export interface Location {
   requiredNew: number;
   requiredMixed?: number; // N/F (Bilgi Yok / Karma) günlük ihtiyaç
   rotationDays?: number; // Bölgeye özel görev süresi (örn. Ankara 1/2 Bekleme için 7 gün)
+  fleetUnit?: FleetDepartment; // Bölgenin bağlı olduğu hava aracı birimi (Bell-429 / T-70 / AT-802)
 }
 
 export type Bell429PilotConditionMode = 'KOSUL_1' | 'KOSUL_2';

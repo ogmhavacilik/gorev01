@@ -18,10 +18,12 @@ import {
   isBell429StandbyRegion,
   isBell429TasraPerson,
   isBirimAmiriOrSecondary,
+  resolveLocationFleetUnit,
   resolvePersonnelUnit,
   sortPersonnelMasterPool,
 } from '../constants/planningConfig';
 import { buildWeeklyPlanRows } from './weeklyPlanBuilder';
+import { buildAnnualLeavePlans } from './annualLeavePlanner';
 import {
   buildDateList,
   buildPersonDayStatusMap,
@@ -2660,7 +2662,8 @@ export const buildStatisticsWorkbookBuffer = async ({
     bannerTitle: string,
     unitPersonnel: typeof sortedForExcel,
     unitFieldLocs: Location[],
-    unitHasStandby: boolean
+    unitHasStandby: boolean,
+    currentUnit?: string
   ) => {
     if (allDates.length === 0 || unitPersonnel.length === 0) return;
     const ws5 = wb.addWorksheet(tabName, {
@@ -2669,10 +2672,14 @@ export const buildStatisticsWorkbookBuffer = async ({
 
     const weeklyRows = buildWeeklyPlanRows({
       allDates,
-      personnel: unitPersonnel,
+      personnel: unitPersonnel.map(p => ({ ...p, unitLabel: p.resolvedUnit })),
       locations,
       fieldLocations: unitFieldLocs,
       dutyStartDayOfWeek,
+      secondaryRolePersonnelPool: isAllUnits
+        ? sortedForExcel.map(p => ({ ...p, unitLabel: p.resolvedUnit }))
+        : undefined,
+      currentUnit,
     });
 
     const secondaryRoles =
@@ -2983,21 +2990,11 @@ export const buildStatisticsWorkbookBuffer = async ({
                 .map(l => l.id)
             : []
         );
-        const assignedIds = new Set(
-          unitPersonnel
-            .flatMap(p => p.assignments)
-            .filter(
-              a =>
-                a.type === 'GOREV' &&
-                !a.isSupportDuty &&
-                a.locationId &&
-                !isBell429StandbyRegion({ id: a.locationId })
-            )
-            .map(a => a.locationId!)
-        );
-        const unitFieldLocs = fieldLocations.filter(
-          l => nativeIds.has(l.id) || assignedIds.has(l.id)
-        );
+        const unitFieldLocs = fieldLocations.filter(l => {
+          if (unit === 'Diğer') return false;
+          if (l.fleetUnit) return l.fleetUnit === unit;
+          return resolveLocationFleetUnit(l, department) === unit || nativeIds.has(l.id);
+        });
         const unitHasStandby = hasStandbyLocations && unit === 'Bell-429';
         const unitHasSupport = hasSupportDuties && unit === 'Bell-429';
         return { unitPersonnel, unitFieldLocs, unitHasStandby, unitHasSupport };
@@ -3025,7 +3022,8 @@ export const buildStatisticsWorkbookBuffer = async ({
           `${s.unit} · ${personnelType} — YANGIN SEZONU HAFTALIK PLANLAR`,
           s.unitPersonnel,
           s.unitFieldLocs,
-          s.unitHasStandby
+          s.unitHasStandby,
+          s.unit
         );
       });
     } else {
@@ -3312,6 +3310,186 @@ export const buildStatisticsWorkbookBuffer = async ({
       wsAmirlik.getRow(curRow).height = 20;
       curRow++;
     });
+
+    // Dedicated "Yıllık İzin Kullanım" Worksheet (appended AFTER Birim Amirlikleri so sheet3 live chart index never shifts)
+    {
+      const wsLeave = wb.addWorksheet('Yıllık İzin Kullanım', {
+        properties: { tabColor: { argb: 'FF059669' } },
+        views: [{ state: 'frozen', ySplit: 4, showGridLines: true }],
+      });
+
+      const leaveResult = buildAnnualLeavePlans({
+        personnel: effectiveRawPersonnel,
+        assignments: effectiveRawAssignments,
+        locations,
+        seasonStartDate: seasonStartDate || '2026-05-07',
+        seasonEndDate: seasonEndDate || '2026-11-11',
+      });
+
+      const periodColCount = Math.max(1, leaveResult.maxPeriodCount);
+      const totalLeaveCols = 7 + periodColCount;
+
+      const leaveColWidths = [6, 12, 27, 27, 15, 16];
+      for (let i = 0; i < periodColCount; i++) {
+        leaveColWidths.push(30);
+      }
+      leaveColWidths.push(54);
+      leaveColWidths.forEach((w, idx) => {
+        wsLeave.getColumn(idx + 1).width = w;
+      });
+
+      // Banner Row 1
+      wsLeave.mergeCells(1, 1, 1, totalLeaveCols);
+      const lTitle = wsLeave.getCell(1, 1);
+      lTitle.value = `KİŞİ BAZLI PERSONEL YILLIK İZİN KULLANILABİLİR LİSTESİ (TAHMİNİ İZİN PERİYOTLARI) — ${deptDisplayLabel} · ${personnelType}`;
+      lTitle.font = { name: 'Calibri', bold: true, size: 13, color: { argb: 'FFFFFFFF' } };
+      lTitle.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF064E3B' } };
+      lTitle.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+      wsLeave.getRow(1).height = 28;
+
+      // Subtitle Row 2
+      wsLeave.mergeCells(2, 1, 2, totalLeaveCols);
+      const lSub = wsLeave.getCell(2, 1);
+      lSub.value = `Dönem: ${seasonRangeLabel}  |  Kural: Görev planlaması tamamlandıktan sonra haftada ardışık 4 günden az (1–3 gün) Ankara mesaisinin kaldığı Pazartesi–Pazar haftaları tahmini yıllık izin kullanılabilir periyotlar olarak listelenmiştir.`;
+      lSub.font = { name: 'Calibri', italic: true, size: 9.5, color: { argb: 'FF334155' } };
+      lSub.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFECFDF5' } };
+      lSub.alignment = { vertical: 'middle', horizontal: 'left', indent: 1, wrapText: true };
+      wsLeave.getRow(2).height = 22;
+
+      // Table Header Row 4
+      const leaveHeaders: string[] = [
+        'Sıra',
+        'Birim',
+        'Personel Adı',
+        'Görevi / Birim Amirliği',
+        'Ankara Mesai (G)',
+        'Periyot Sayısı',
+      ];
+      for (let i = 0; i < periodColCount; i++) {
+        leaveHeaders.push(`${i + 1}. Periyot (İzin Kullanılabilir Tarih)`);
+      }
+      leaveHeaders.push('Tüm İzin Kullanılabilir Periyotlar (Özet)');
+
+      const leaveHdrRow = wsLeave.getRow(4);
+      leaveHdrRow.height = 28;
+      leaveHeaders.forEach((h, cIdx) => {
+        const cell = leaveHdrRow.getCell(cIdx + 1);
+        cell.value = h;
+        cell.font = { name: 'Calibri', bold: true, size: 9.5, color: { argb: 'FFFFFFFF' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
+        cell.alignment = {
+          vertical: 'middle',
+          horizontal: cIdx === 2 || cIdx === 3 || cIdx >= 6 ? 'left' : 'center',
+          wrapText: true,
+        };
+        cell.border = headerBorder;
+      });
+
+      let totalMesaiSum = 0;
+      let totalPeriodSum = 0;
+
+      leaveResult.plans.forEach((plan, pIdx) => {
+        const rNum = 5 + pIdx;
+        const row = wsLeave.getRow(rNum);
+        const zebra = pIdx % 2 === 0 ? 'FFFFFFFF' : 'FFF8FAFC';
+
+        totalMesaiSum += plan.ankaraMesaiDays;
+        totalPeriodSum += plan.estimatedLeavePeriods.length;
+
+        const roleAmirlik = plan.person.amirlik
+          ? `${plan.person.role} · ${plan.person.amirlik}`
+          : plan.person.role;
+
+        const summaryText =
+          plan.estimatedLeavePeriods.length > 0
+            ? plan.estimatedLeavePeriods
+                .map(per => `${per.periodNo}. Periyot: ${per.statementText}`)
+                .join(' | ')
+            : 'Ardışık 4 günden az mesai haftası yok';
+
+        const fixedVals: Array<string | number> = [
+          pIdx + 1,
+          plan.unit,
+          plan.person.name,
+          roleAmirlik,
+          plan.ankaraMesaiDays,
+          plan.estimatedLeavePeriods.length,
+        ];
+
+        fixedVals.forEach((val, cIdx) => {
+          const cell = row.getCell(cIdx + 1);
+          cell.value = val;
+          cell.font = {
+            name: 'Calibri',
+            size: 9.5,
+            bold: cIdx === 2 || cIdx === 5,
+            color: { argb: cIdx === 5 ? 'FF065F46' : 'FF1E293B' },
+          };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: zebra } };
+          cell.alignment = {
+            vertical: 'middle',
+            horizontal: cIdx === 2 || cIdx === 3 ? 'left' : 'center',
+            wrapText: cIdx === 2 || cIdx === 3,
+          };
+          if (cIdx === 4 || cIdx === 5) cell.numFmt = '#,##0';
+          cell.border = thinBorder;
+        });
+
+        for (let k = 0; k < periodColCount; k++) {
+          const cell = row.getCell(7 + k);
+          const per = plan.estimatedLeavePeriods[k];
+          cell.border = thinBorder;
+          if (per) {
+            cell.value = `${per.statementText}\n(${per.mesaiDaysCount}G Mesai: ${per.mesaiDateRangeText})`;
+            cell.font = { name: 'Calibri', size: 8.5, bold: true, color: { argb: 'FF1E293B' } };
+            cell.fill = {
+              type: 'pattern',
+              pattern: 'solid',
+              fgColor: { argb: per.amirlikSafe ? 'FFECFDF5' : 'FFFFFBEB' },
+            };
+            cell.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+          } else {
+            cell.value = '—';
+            cell.font = { name: 'Calibri', size: 9, color: { argb: 'FF94A3B8' } };
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: zebra } };
+            cell.alignment = { vertical: 'middle', horizontal: 'center' };
+          }
+        }
+
+        const sumCell = row.getCell(totalLeaveCols);
+        sumCell.value = summaryText;
+        sumCell.font = { name: 'Calibri', size: 8.5, color: { argb: 'FF334155' } };
+        sumCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: zebra } };
+        sumCell.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+        sumCell.border = thinBorder;
+
+        const summaryLines = Math.max(2, Math.ceil(summaryText.length / 54));
+        row.height = Math.max(28, summaryLines * 13 + 6);
+      });
+
+      const leaveFootRow = wsLeave.getRow(5 + leaveResult.plans.length);
+      leaveFootRow.height = 24;
+      for (let c = 1; c <= totalLeaveCols; c++) {
+        const cell = leaveFootRow.getCell(c);
+        cell.border = headerBorder;
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
+        cell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: 'FF0F172A' } };
+        cell.alignment = { vertical: 'middle', horizontal: c === 3 ? 'left' : 'center' };
+        if (c === 3) {
+          cell.value = `Toplam ${leaveResult.plans.length} Personel`;
+        } else if (c === 5) {
+          cell.value = totalMesaiSum;
+          cell.numFmt = '#,##0';
+        } else if (c === 6) {
+          cell.value = totalPeriodSum;
+          cell.numFmt = '#,##0';
+        } else if (c === totalLeaveCols) {
+          cell.value = `Ort. ${(totalPeriodSum / Math.max(1, leaveResult.plans.length)).toFixed(1)} periyot/kişi`;
+        } else {
+          cell.value = '';
+        }
+      }
+    }
   }
 
   const excelJsBuffer = await wb.xlsx.writeBuffer();
@@ -3448,6 +3626,153 @@ export const buildStatisticsWorkbookBuffer = async ({
     type: 'uint8array',
     mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   });
+};
+
+export const buildExportStatisticsParams = ({
+  department,
+  personnelType,
+  locations,
+  conditions,
+  assignments,
+  personnel,
+}: {
+  department: DepartmentType;
+  personnelType: PersonnelType;
+  locations: Location[];
+  conditions: PlanningConditions;
+  assignments: RosterAssignment[];
+  personnel: Personnel[];
+}): ExportStatisticsParams => {
+  const hasBell429Context = department === 'Bell-429' || department === 'TÜMÜ';
+  const fieldLocations = locations.filter(
+    loc => !(hasBell429Context && isBell429StandbyRegion(loc))
+  );
+  const hasStandbyLocations = hasBell429Context && locations.some(isBell429StandbyRegion);
+  const hasSupportDuties =
+    assignments.some(a => a.isSupportDuty) ||
+    ((department === 'Bell-429' || department === 'TÜMÜ') &&
+      personnelType === 'Uçuş Teknisyeni');
+  const sbLoc = locations.find(isBell429StandbyRegion);
+  const standbyPeriodDays = Math.max(1, sbLoc?.rotationDays || 7);
+
+  const getDaysDiff = (start: string, end: string) => {
+    const s = new Date(start + 'T00:00:00Z');
+    const e = new Date(end + 'T00:00:00Z');
+    return Math.ceil(Math.abs(e.getTime() - s.getTime()) / 86400000) + 1;
+  };
+  const formatDateRange = (startStr: string, endStr: string) => {
+    try {
+      const s = new Date(startStr + 'T00:00:00Z');
+      const e = new Date(endStr + 'T00:00:00Z');
+      const sFmt = s.toLocaleDateString('tr-TR', { day: 'numeric', month: 'long', timeZone: 'UTC' });
+      const eFmt = e.toLocaleDateString('tr-TR', { day: 'numeric', month: 'long', timeZone: 'UTC' });
+      return sFmt === eFmt ? sFmt : `${sFmt} - ${eFmt}`;
+    } catch {
+      return `${startStr} / ${endStr}`;
+    }
+  };
+
+  let minDate = new Date((conditions.startDate || '2026-05-07') + 'T00:00:00Z');
+  let maxDate = new Date((conditions.endDate || '2026-11-11') + 'T00:00:00Z');
+  assignments.forEach(a => {
+    const s = new Date(a.startDate + 'T00:00:00Z');
+    const e = new Date(a.endDate + 'T00:00:00Z');
+    if (!isNaN(s.getTime()) && s < minDate) minDate = s;
+    if (!isNaN(e.getTime()) && e > maxDate) maxDate = e;
+  });
+  const totalSeasonDays =
+    Math.ceil(Math.abs(maxDate.getTime() - minDate.getTime()) / 86400000) + 1;
+  const seasonStartStr = minDate.toLocaleDateString('tr-TR', {
+    day: 'numeric',
+    month: 'long',
+    timeZone: 'UTC',
+  });
+  const seasonEndStr = maxDate.toLocaleDateString('tr-TR', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+
+  const personnelStats: ExcelPersonStat[] = sortPersonnelMasterPool(personnel).map(p => {
+    const personAssignments = assignments
+      .filter(a => a.personnelId === p.id)
+      .sort((a, b) => a.startDate.localeCompare(b.startDate));
+    const fieldAssignments = personAssignments.filter(
+      a =>
+        a.type === 'GOREV' &&
+        !a.isSupportDuty &&
+        !(hasBell429Context && a.locationId && isBell429StandbyRegion({ id: a.locationId }))
+    );
+    const supportAssignments = personAssignments.filter(
+      a => a.type === 'GOREV' && Boolean(a.isSupportDuty)
+    );
+    const ankaraStandbyAssignments = personAssignments.filter(
+      a =>
+        a.type === 'GOREV' &&
+        hasBell429Context &&
+        (department === 'Bell-429' || resolvePersonnelUnit(p) === 'Bell-429') &&
+        a.locationId &&
+        isBell429StandbyRegion({ id: a.locationId })
+    );
+    const fmiAssignments = personAssignments.filter(a => a.type === 'FMI');
+    const dutyDays = fieldAssignments.reduce((acc, c) => acc + getDaysDiff(c.startDate, c.endDate), 0);
+    const supportDutyDays = supportAssignments.reduce((acc, c) => acc + getDaysDiff(c.startDate, c.endDate), 0);
+    const ankaraStandbyDays = ankaraStandbyAssignments.reduce((acc, c) => acc + getDaysDiff(c.startDate, c.endDate), 0);
+    const ankaraStandbyPeriods = ankaraStandbyAssignments.reduce(
+      (acc, c) => acc + Math.max(1, Math.ceil(getDaysDiff(c.startDate, c.endDate) / standbyPeriodDays)),
+      0
+    );
+    const fmiDays = fmiAssignments.reduce((acc, c) => acc + getDaysDiff(c.startDate, c.endDate), 0);
+    const ankaraDays = Math.max(
+      0,
+      totalSeasonDays - dutyDays - supportDutyDays - fmiDays - (hasStandbyLocations ? ankaraStandbyDays : 0)
+    );
+
+    return {
+      id: p.id,
+      orderNo: p.orderNo,
+      fullName: p.name,
+      role: p.role,
+      unit: resolvePersonnelUnit(p),
+      dutyDays,
+      dutyPeriods: fieldAssignments.length,
+      supportDutyDays,
+      supportDutyPeriods: supportAssignments.length,
+      ankaraStandbyDays,
+      ankaraStandbyPeriods,
+      fmiDays,
+      fmiPeriods: fmiAssignments.length,
+      ankaraDays,
+      totalDays: dutyDays + supportDutyDays + ankaraDays + fmiDays + ankaraStandbyDays,
+      assignments: personAssignments,
+    };
+  });
+
+  return {
+    department,
+    personnelType,
+    locations,
+    fieldLocations,
+    hasStandbyLocations,
+    hasSupportDuties,
+    ankaraLabel: 'Ankara Mesai',
+    standbyBarLabel: 'Ankara 1/2 Bekleme',
+    supportBarLabel: 'Bell-429 Dış Görev Destekleme',
+    seasonStartDate: conditions.startDate,
+    seasonEndDate: conditions.endDate,
+    seasonRangeLabel: `${seasonStartStr} – ${seasonEndStr}`,
+    totalSeasonDays,
+    rotationDays: conditions.rotationDays || 14,
+    fmiDays: conditions.fmiDays ?? 5,
+    dutyStartDayOfWeek: conditions.dutyStartDayOfWeek ?? 4,
+    personnelStats,
+    getDaysDiff,
+    formatDateRange,
+    rawPersonnel: personnel,
+    rawAssignments: assignments,
+    conditions,
+  };
 };
 
 export const downloadStatisticsReportExcel = async (

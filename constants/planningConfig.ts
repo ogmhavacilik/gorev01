@@ -202,6 +202,7 @@ export const getBell429StandbyRegions = (personnelType?: PersonnelType): Locatio
     requiredNew: 0,
     requiredMixed: dailyCount,
     rotationDays: 7,
+    fleetUnit: 'Bell-429' as FleetDepartment,
   }));
 };
 
@@ -209,6 +210,32 @@ export const isBell429StandbyRegion = (loc: { id: string; name?: string }): bool
   if (loc.id === 'reg-ankara-1-bekleme' || loc.id === 'reg-ankara-2-bekleme') return true;
   const lower = (loc.name || '').toLocaleLowerCase('tr');
   return lower.includes('ankara') && lower.includes('bekleme');
+};
+
+export const resolveLocationFleetUnit = (
+  loc: { id?: string; name?: string; fleetUnit?: FleetDepartment },
+  fallbackDept?: DepartmentType
+): FleetDepartment => {
+  if (loc.fleetUnit && FLEET_DEPARTMENTS.includes(loc.fleetUnit)) {
+    return loc.fleetUnit;
+  }
+  const idLower = (loc.id || '').toLocaleLowerCase('tr');
+  if (idLower.includes('bell429') || idLower.includes('bell-429') || isBell429StandbyRegion({ id: loc.id || '', name: loc.name })) {
+    return 'Bell-429';
+  }
+  if (idLower.includes('t70') || idLower.includes('t-70') || idLower.includes('guvercinlik') || idLower.includes('yaniklar') || idLower.includes('yatagan')) {
+    return 'T-70';
+  }
+  if (idLower.includes('at802') || idLower.includes('at-802') || idLower.includes('milas')) {
+    return 'AT-802';
+  }
+  if (idLower.includes('izmir') || idLower.includes('ula')) {
+    return 'Bell-429';
+  }
+  if (fallbackDept && fallbackDept !== 'TÜMÜ') {
+    return fallbackDept;
+  }
+  return 'Bell-429';
 };
 
 export const getShortLocationCode = (locName: string): string => {
@@ -226,73 +253,80 @@ export const getRegionsForDepartment = (
   if (dept === 'AT-802') {
     if (isPilot) {
       return [
-        { id: 'reg-antalya', name: 'Antalya', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
-        { id: 'reg-mugla-milas', name: 'Muğla - Milas', requiredExperienced: 0, requiredNew: 0, requiredMixed: 3 },
-        { id: 'reg-canakkale', name: 'Çanakkale', requiredExperienced: 0, requiredNew: 0, requiredMixed: 3 },
+        { id: 'reg-antalya', name: 'Antalya', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'AT-802' },
+        { id: 'reg-mugla-milas', name: 'Muğla - Milas', requiredExperienced: 0, requiredNew: 0, requiredMixed: 3, fleetUnit: 'AT-802' },
+        { id: 'reg-canakkale', name: 'Çanakkale', requiredExperienced: 0, requiredNew: 0, requiredMixed: 3, fleetUnit: 'AT-802' },
       ];
     }
     return [
-      { id: 'reg-antalya', name: 'Antalya', requiredExperienced: 1, requiredNew: 1, requiredMixed: 0 },
-      { id: 'reg-mugla-milas', name: 'Muğla - Milas', requiredExperienced: 1, requiredNew: 1, requiredMixed: 0 },
-      { id: 'reg-canakkale', name: 'Çanakkale', requiredExperienced: 1, requiredNew: 1, requiredMixed: 0 },
+      { id: 'reg-antalya', name: 'Antalya', requiredExperienced: 1, requiredNew: 1, requiredMixed: 0, fleetUnit: 'AT-802' },
+      { id: 'reg-mugla-milas', name: 'Muğla - Milas', requiredExperienced: 1, requiredNew: 1, requiredMixed: 0, fleetUnit: 'AT-802' },
+      { id: 'reg-canakkale', name: 'Çanakkale', requiredExperienced: 1, requiredNew: 1, requiredMixed: 0, fleetUnit: 'AT-802' },
     ];
   }
   if (dept === 'T-70') {
     if (isPilot) {
       return [
-        { id: 'reg-mugla-guvercinlik', name: 'Muğla - Güvercinlik', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
-        { id: 'reg-mugla-guvercinlik-2', name: 'Muğla - Güvercinlik Ekip 2', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
-        { id: 'reg-mugla-yatagan', name: 'Muğla - Yanıklar', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
+        { id: 'reg-mugla-guvercinlik', name: 'Muğla - Güvercinlik', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'T-70' },
+        { id: 'reg-mugla-guvercinlik-2', name: 'Muğla - Güvercinlik Ekip 2', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'T-70' },
+        { id: 'reg-mugla-yatagan', name: 'Muğla - Yanıklar', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'T-70' },
       ];
     }
     return [
-      { id: 'reg-mugla-guvercinlik', name: 'Muğla - Güvercinlik', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0 },
-      { id: 'reg-mugla-guvercinlik-2', name: 'Muğla - Güvercinlik Ekip 2', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0 },
-      { id: 'reg-mugla-yatagan', name: 'Muğla - Yanıklar', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0 },
+      { id: 'reg-mugla-guvercinlik', name: 'Muğla - Güvercinlik', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0, fleetUnit: 'T-70' },
+      { id: 'reg-mugla-guvercinlik-2', name: 'Muğla - Güvercinlik Ekip 2', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0, fleetUnit: 'T-70' },
+      { id: 'reg-mugla-yatagan', name: 'Muğla - Yanıklar', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0, fleetUnit: 'T-70' },
     ];
   }
   if (dept === 'Bell-429') {
     if (isPilot) {
       return [
-        { id: 'reg-antalya', name: 'Antalya', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
-        { id: 'reg-canakkale', name: 'Çanakkale', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
-        { id: 'reg-izmir', name: 'İzmir', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
-        { id: 'reg-mugla-ula', name: 'Muğla - Ula', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
+        { id: 'reg-antalya', name: 'Antalya', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'Bell-429' },
+        { id: 'reg-canakkale', name: 'Çanakkale', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'Bell-429' },
+        { id: 'reg-izmir', name: 'İzmir', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'Bell-429' },
+        { id: 'reg-mugla-ula', name: 'Muğla - Ula', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'Bell-429' },
         ...getBell429StandbyRegions('Pilot'),
       ];
     }
     return [
-      { id: 'reg-antalya', name: 'Antalya', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0 },
-      { id: 'reg-canakkale', name: 'Çanakkale', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0 },
-      { id: 'reg-izmir', name: 'İzmir', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0 },
-      { id: 'reg-mugla-ula', name: 'Muğla - Ula', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0 },
+      { id: 'reg-antalya', name: 'Antalya', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0, fleetUnit: 'Bell-429' },
+      { id: 'reg-canakkale', name: 'Çanakkale', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0, fleetUnit: 'Bell-429' },
+      { id: 'reg-izmir', name: 'İzmir', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0, fleetUnit: 'Bell-429' },
+      { id: 'reg-mugla-ula', name: 'Muğla - Ula', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0, fleetUnit: 'Bell-429' },
       ...getBell429StandbyRegions('Uçuş Teknisyeni'),
     ];
   }
   if (dept === 'TÜMÜ') {
     if (isPilot) {
       return [
-        { id: 'reg-antalya', name: 'Antalya', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
-        { id: 'reg-izmir', name: 'İzmir', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
-        { id: 'reg-mugla-guvercinlik', name: 'Muğla - Güvercinlik', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
-        { id: 'reg-mugla-guvercinlik-2', name: 'Muğla - Güvercinlik Ekip 2', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
-        { id: 'reg-mugla-milas', name: 'Muğla - Milas', requiredExperienced: 0, requiredNew: 0, requiredMixed: 3 },
-        { id: 'reg-mugla-yatagan', name: 'Muğla - Yanıklar', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
-        { id: 'reg-mugla-ula', name: 'Muğla - Ula', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2 },
-        { id: 'reg-canakkale', name: 'Çanakkale', requiredExperienced: 0, requiredNew: 0, requiredMixed: 3 },
+        // Bell-429 (12 Pilot / gün)
+        { id: 'reg-bell429-antalya', name: 'Antalya', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'Bell-429' },
+        { id: 'reg-bell429-canakkale', name: 'Çanakkale', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'Bell-429' },
+        { id: 'reg-bell429-izmir', name: 'İzmir', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'Bell-429' },
+        { id: 'reg-bell429-mugla-ula', name: 'Muğla - Ula', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'Bell-429' },
         ...getBell429StandbyRegions('Pilot'),
+        // T-70 (6 Pilot / gün)
+        { id: 'reg-t70-mugla-guvercinlik', name: 'Muğla - Güvercinlik', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'T-70' },
+        { id: 'reg-t70-mugla-guvercinlik-2', name: 'Muğla - Güvercinlik Ekip 2', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'T-70' },
+        { id: 'reg-t70-mugla-yaniklar', name: 'Muğla - Yanıklar', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'T-70' },
+        // AT-802 (8 Pilot / gün)
+        { id: 'reg-at802-antalya', name: 'Antalya', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'AT-802' },
+        { id: 'reg-at802-mugla-milas', name: 'Muğla - Milas', requiredExperienced: 0, requiredNew: 0, requiredMixed: 3, fleetUnit: 'AT-802' },
+        { id: 'reg-at802-canakkale', name: 'Çanakkale', requiredExperienced: 0, requiredNew: 0, requiredMixed: 3, fleetUnit: 'AT-802' },
       ];
     }
     return [
-      { id: 'reg-antalya', name: 'Antalya', requiredExperienced: 1, requiredNew: 1, requiredMixed: 0 },
-      { id: 'reg-izmir', name: 'İzmir', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0 },
-      { id: 'reg-mugla-guvercinlik', name: 'Muğla - Güvercinlik', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0 },
-      { id: 'reg-mugla-guvercinlik-2', name: 'Muğla - Güvercinlik Ekip 2', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0 },
-      { id: 'reg-mugla-milas', name: 'Muğla - Milas', requiredExperienced: 1, requiredNew: 1, requiredMixed: 0 },
-      { id: 'reg-mugla-yatagan', name: 'Muğla - Yanıklar', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0 },
-      { id: 'reg-mugla-ula', name: 'Muğla - Ula', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0 },
-      { id: 'reg-canakkale', name: 'Çanakkale', requiredExperienced: 1, requiredNew: 1, requiredMixed: 0 },
+      { id: 'reg-bell429-antalya', name: 'Antalya', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0, fleetUnit: 'Bell-429' },
+      { id: 'reg-bell429-canakkale', name: 'Çanakkale', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0, fleetUnit: 'Bell-429' },
+      { id: 'reg-bell429-izmir', name: 'İzmir', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0, fleetUnit: 'Bell-429' },
+      { id: 'reg-bell429-mugla-ula', name: 'Muğla - Ula', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0, fleetUnit: 'Bell-429' },
       ...getBell429StandbyRegions('Uçuş Teknisyeni'),
+      { id: 'reg-t70-mugla-guvercinlik', name: 'Muğla - Güvercinlik', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0, fleetUnit: 'T-70' },
+      { id: 'reg-t70-mugla-guvercinlik-2', name: 'Muğla - Güvercinlik Ekip 2', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0, fleetUnit: 'T-70' },
+      { id: 'reg-t70-mugla-yaniklar', name: 'Muğla - Yanıklar', requiredExperienced: 1, requiredNew: 0, requiredMixed: 0, fleetUnit: 'T-70' },
+      { id: 'reg-at802-antalya', name: 'Antalya', requiredExperienced: 1, requiredNew: 1, requiredMixed: 0, fleetUnit: 'AT-802' },
+      { id: 'reg-at802-mugla-milas', name: 'Muğla - Milas', requiredExperienced: 1, requiredNew: 1, requiredMixed: 0, fleetUnit: 'AT-802' },
+      { id: 'reg-at802-canakkale', name: 'Çanakkale', requiredExperienced: 1, requiredNew: 1, requiredMixed: 0, fleetUnit: 'AT-802' },
     ];
   }
   return STANDARD_REGIONS.map(r => ({ ...r }));
@@ -322,7 +356,7 @@ export const DEFAULT_CONDITIONS: PlanningConditions = {
   includePreviousDutyBalance: false,
   requireSecondaryRoleAnkaraPresence: true,
   requireTechMaintenanceAnkaraRotation: true,
-  bell429PilotConditionMode: 'KOSUL_1',
+  bell429PilotConditionMode: 'KOSUL_2',
   bell429StandbyPersonnelIds: [],
   bell429TechSupport4DayFmi: true,
   enforceAmirlikAnkaraNorm: true,

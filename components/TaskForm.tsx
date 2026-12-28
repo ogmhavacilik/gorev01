@@ -592,7 +592,7 @@ const TaskForm: React.FC<ConfigurationFormProps> = ({
                         setConditions(prev => ({ ...prev, bell429PilotConditionMode: mode }))
                       }
                       className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors ${
-                        (conditions.bell429PilotConditionMode || 'KOSUL_1') === mode
+                        (conditions.bell429PilotConditionMode || 'KOSUL_2') === mode
                           ? 'bg-indigo-600 text-white'
                           : 'text-slate-600 hover:text-slate-900'
                       }`}

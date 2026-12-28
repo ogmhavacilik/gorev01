@@ -34,6 +34,7 @@ import {
   Grid3X3,
   Building2,
   ShieldCheck,
+  CalendarCheck2,
 } from 'lucide-react';
 import {
   STANDARD_PLAIN_ROLES,
@@ -44,6 +45,7 @@ import {
   getShortLocationCode,
   isBell429StandbyRegion,
   isBell429TasraPerson,
+  resolveLocationFleetUnit,
   resolvePersonnelUnit,
 } from '../constants/planningConfig';
 import {
@@ -64,6 +66,7 @@ interface DashboardProps {
   personnel: Personnel[];
   fmiPostponements?: FMIPostponement[];
   effectiveBell429Mode?: 'KOSUL_1' | 'KOSUL_2';
+  onOpenLeaveModal?: () => void;
 }
 
 type ReportTab = 'ALL' | 'SHEET1' | 'SHEET2' | 'SHEET3' | 'SHEET4' | 'SHEET5' | 'AMIRLIK' | 'RULES';
@@ -117,6 +120,7 @@ const Dashboard: React.FC<DashboardProps> = ({
   personnel,
   fmiPostponements = [],
   effectiveBell429Mode,
+  onOpenLeaveModal,
 }) => {
   const [selectedPersonnelId, setSelectedPersonnelId] = useState<string | null>(null);
   const [activeReportTab, setActiveReportTab] = useState<ReportTab>('ALL');
@@ -431,28 +435,20 @@ const Dashboard: React.FC<DashboardProps> = ({
               .map(l => l.id)
           : []
       );
-      const assignedIds = new Set(
-        unitPersonnel
-          .flatMap(p => p.assignments)
-          .filter(
-            a =>
-              a.type === 'GOREV' &&
-              !a.isSupportDuty &&
-              a.locationId &&
-              !isBell429StandbyRegion({ id: a.locationId })
-          )
-          .map(a => a.locationId!)
-      );
-      const unitFieldLocations = fieldLocations.filter(
-        l => nativeIds.has(l.id) || assignedIds.has(l.id)
-      );
+      const unitFieldLocations = fieldLocations.filter(l => {
+        if (g.unit === 'Diğer') return false;
+        if (l.fleetUnit) return l.fleetUnit === g.unit;
+        return resolveLocationFleetUnit(l, department) === g.unit || nativeIds.has(l.id);
+      });
       const unitHasStandby = hasStandbyLocations && g.unit === 'Bell-429';
       const unitWeeklyPlanRows = buildWeeklyPlanRows({
         allDates,
-        personnel: unitPersonnel,
+        personnel: unitPersonnel.map(p => ({ ...p, unitLabel: p.unit })),
         locations,
         fieldLocations: unitFieldLocations,
         dutyStartDayOfWeek: conditions.dutyStartDayOfWeek ?? 4,
+        secondaryRolePersonnelPool: personnelRowsOrdered.map(p => ({ ...p, unitLabel: p.unit })),
+        currentUnit: g.unit,
       });
       return {
         unit: g.unit,
@@ -465,6 +461,7 @@ const Dashboard: React.FC<DashboardProps> = ({
   }, [
     isAllUnits,
     unitGroups,
+    personnelRowsOrdered,
     personnelType,
     fieldLocations,
     hasStandbyLocations,
@@ -673,6 +670,16 @@ const Dashboard: React.FC<DashboardProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            {onOpenLeaveModal && (
+              <button
+                type="button"
+                onClick={onOpenLeaveModal}
+                className="px-3.5 py-2.5 bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+              >
+                <CalendarCheck2 className="w-4 h-4" />
+                Yıllık İzin Listesi
+              </button>
+            )}
             <button
               type="button"
               disabled={isExporting}
@@ -2517,7 +2524,7 @@ const Dashboard: React.FC<DashboardProps> = ({
                                         key={`${keyPrefix}-${wk.weekKey}-role-${roleName}-${mIdx}`}
                                         className="text-teal-950 font-medium leading-snug"
                                       >
-                                        <span>{m.fullName}</span>
+                                        <span>{m.displayName || m.fullName}</span>
                                         {!m.isFullWeek && (
                                           <span className="ml-1 text-[10px] font-mono text-slate-600">
                                             [{m.rangeText}]

@@ -3,6 +3,7 @@ import {
   getRegionsForDepartment,
   getShortLocationCode,
   isBell429StandbyRegion,
+  resolveLocationFleetUnit,
   resolvePersonnelUnit,
 } from '../constants/planningConfig';
 import { ExcelPersonStat, ExportStatisticsParams } from './excelStatisticsExport';
@@ -359,21 +360,15 @@ export const downloadStatisticsReportHtml = ({
           unitName === 'Diğer'
             ? new Set<string>()
             : new Set(getRegionsForDepartment(unitName, personnelType).map(l => l.id));
-        const assignedIds = new Set<string>();
-        rows.forEach(r =>
-          r.assignments.forEach(a => {
-            if (a.type === 'GOREV' && a.locationId) assignedIds.add(a.locationId);
-          })
-        );
-        const sliceFieldLocs = fieldLocations.filter(
-          l => nativeIds.has(l.id) || assignedIds.has(l.id)
-        );
+        const sliceFieldLocs = fieldLocations.filter(l => {
+          if (unitName === 'Diğer') return false;
+          if (l.fleetUnit) return l.fleetUnit === unitName;
+          return resolveLocationFleetUnit(l, department) === unitName || nativeIds.has(l.id);
+        });
         const sliceStandbyLocs = locations.filter(
-          l =>
-            isBell429StandbyRegion(l) &&
-            (nativeIds.has(l.id) || assignedIds.has(l.id))
+          l => isBell429StandbyRegion(l) && unitName === 'Bell-429'
         );
-        const finalFieldLocs = sliceFieldLocs.length > 0 ? sliceFieldLocs : fieldLocations;
+        const finalFieldLocs = sliceFieldLocs;
         return {
           unitLabel: unitName,
           rows,
@@ -489,10 +484,14 @@ export const downloadStatisticsReportHtml = ({
           .map(slice => {
             const sliceWeeklyRows = buildWeeklyPlanRows({
               allDates,
-              personnel: slice.rows,
-              locations: slice.sliceLocations,
+              personnel: slice.rows.map(r => ({ ...r, unitLabel: r.resolvedUnit })),
+              locations,
               fieldLocations: slice.sliceFieldLocations,
               dutyStartDayOfWeek,
+              secondaryRolePersonnelPool: isAllUnits
+                ? ordered.map(r => ({ ...r, unitLabel: r.resolvedUnit }))
+                : undefined,
+              currentUnit: isAllUnits ? slice.unitLabel : undefined,
             });
             if (sliceWeeklyRows.length === 0) return '';
             const sliceSecondaryRoles =
@@ -582,7 +581,7 @@ export const downloadStatisticsReportHtml = ({
                       ${grp.members
                         .map(
                           m =>
-                            `<div><strong>${escapeHtml(m.fullName)}</strong>${!m.isFullWeek ? ` <span style="color:#475569;font-size:10px">[${escapeHtml(m.rangeText)}]</span>` : ''}${m.hasStandby ? ` <span style="color:#b45309;font-size:10px">(AB)</span>` : ''}</div>`
+                            `<div><strong>${escapeHtml(m.displayName || m.fullName)}</strong>${!m.isFullWeek ? ` <span style="color:#475569;font-size:10px">[${escapeHtml(m.rangeText)}]</span>` : ''}${m.hasStandby ? ` <span style="color:#b45309;font-size:10px">(AB)</span>` : ''}</div>`
                         )
                         .join('')}
                     </td>`;
