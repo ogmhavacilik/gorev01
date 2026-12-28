@@ -552,7 +552,7 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
                       className="py-1.5 px-3"
                       title={
                         approx.isKosul2Tasra
-                          ? `Koşul 2 Taşra takribi ${approx.totalSeasonDays} gün dağılımı (kesin değildir): 28G Ankara Bekleme + 14G (2×7G) Ankara Mesai + FMİ dönüşleri; kalan süre kendi taşra görevinde (≈${approx.dutyDays}G Görev + ≈${approx.ankaraMesaiDays}G Ankara Mesai + ≈${approx.standbyDays}G Bekleme + ≈${approx.fmiDays}G FMI)`
+                          ? `Koşul 2 Taşra takribi ${approx.totalSeasonDays} gün dağılımı (kesin değildir): 28G Ankara Bekleme + Maks. 14G (2×7G) Ankara Mesai; kalan tüm süre kendi taşra görevinde ve FMİ dönüşlerinde (≈${approx.dutyDays}G Görev + ≈${approx.ankaraMesaiDays}G Ankara Mesai + ≈${approx.standbyDays}G Bekleme + ≈${approx.fmiDays}G FMI)`
                           : `Görev katsayısına göre takribi ${approx.totalSeasonDays} gün dağılımı (kesin değildir): ≈${approx.dutyDays}G Görev + ≈${approx.ankaraMesaiDays}G Ankara Mesai + ≈${approx.standbyDays}G Bekleme + ≈${approx.fmiDays}G FMI`
                       }
                     >
@@ -583,7 +583,7 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
                         </div>
                         {approx.isKosul2Tasra && (
                           <div className="col-span-2 text-[9.5px] font-sans font-semibold text-amber-800 border-t border-amber-200/70 pt-0.5 mt-0.5 text-center">
-                            Koşul 2 · 28G Bekleme + 14G Mesai + Taşra
+                            Koşul 2 · 28G Bekleme + Maks. 14G Mesai
                           </div>
                         )}
                       </div>

@@ -1957,10 +1957,10 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                       {
                         mode: 'KOSUL_2' as Bell429PilotConditionMode,
                         title: isPilot
-                          ? 'Koşul 2 — Bölge Yerleşik Pilot (28+14G Ankara · Değişmeli / Beraber)'
+                          ? 'Koşul 2 — Bölge Yerleşik Pilot (28G Bekleme + Maks. 14G Mesai)'
                           : 'Koşul 2 — Bölge Yerleşik Teknisyen + 14 Gün Görev Değişimi',
                         desc: isPilot
-                          ? 'Muğla-Ula (Hakan Kozlu, Bilge Erdoğan), İzmir (Gürhan Aydın, Serhat İvecan) ve Antalya (Yücel Kıvrak, Adem Bilgin) pilotları yalnızca bindirmeli/değişimli olmak zorunda değildir; gerektiğinde aynı görev yerinde birbirleriyle beraber de görev yapabilirler. Ankara’da toplam 28 gün (4×7G, ardışık olmayan) Bekleme + 14 gün (2×7G ayrı haftalar) Ankara Mesai tutarlar; bu 28+14 gün dışındaki (FMİ hariç) tüm süreçte Ankara’da tutulmadan kendi taşra görev yerlerinde birbirleriyle değişmeli veya beraber görevde kalırlar. Bekleme haftalarında ikincil sorumlulukları varsa ilgili birimin haftalık Ankara kadrosuna da sayılırlar.'
+                          ? 'Muğla-Ula (Hakan Kozlu, Bilge Erdoğan), İzmir (Gürhan Aydın, Serhat İvecan) ve Antalya (Yücel Kıvrak, Adem Bilgin) pilotları yalnızca bindirmeli/değişimli olmak zorunda değildir; gerektiğinde aynı görev yerinde birbirleriyle beraber de görev yapabilirler. Ankara’da toplam 28 gün (4×7G, ardışık olmayan) Bekleme + en fazla 14 gün (maks. 14G, 2×7G ayrı haftalar) Ankara Mesai tutarlar; bu 28 + maks. 14 gün dışındaki (FMİ hariç) tüm süreçte Ankara’da tutulmadan kendi taşra görev yerlerinde birbirleriyle değişmeli veya beraber görevde kalırlar. Bekleme haftalarında ikincil sorumlulukları varsa ilgili birimin haftalık Ankara kadrosuna da sayılırlar.'
                           : 'Dursun Şimşek (Antalya) ve Ümit Naillioğlu (İzmir) görev sonrası FMI → Salı/Çarşamba Ankara Mesai → Perşembe başlayan 1 hafta Ankara Bekleme yapar; o 2 haftalık süreçte Ankara’dan giden Bell-429 teknisyeni tam 14 günlük normal görev yaparak haftalık düzeni bozmaz.',
                       },
                     ]

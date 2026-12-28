@@ -389,35 +389,19 @@ export const generateClosedLoopRoster = async (
             : Math.max(0, (matchedLocObj.requiredExperienced || 0) + (matchedLocObj.requiredNew || 0))
           : 2;
         const useStaggeredAlt = Boolean(conditions.staggeredStart) && locSlots >= 2;
-        const evenMesaiPairs: number[][] = [
-          [3, 15],
-          [7, 19],
-          [11, 23],
-        ];
-        const oddMesaiPairs: number[][] = [
-          [2, 14],
-          [6, 18],
-          [10, 22],
-        ];
+        const evenOffWeeks = [3, 7, 11, 15, 19, 23];
+        const oddOffWeeks = [2, 6, 10, 14, 18, 22];
         locPilots.forEach((p, idxInCity) => {
-          let chosenMesaiWeeks: number[] = [];
+          const chosenMesaiWeeks: number[] = [];
           let chosenOffWeeks: number[] = [];
           if (totalWeeks >= 22) {
-            if (useStaggeredAlt && idxInCity % 2 === 1) {
-              chosenMesaiWeeks = oddMesaiPairs[cityIdx % oddMesaiPairs.length];
-              chosenOffWeeks = [2, 6, 10, 14, 18, 22];
-            } else {
-              chosenMesaiWeeks = evenMesaiPairs[cityIdx % evenMesaiPairs.length];
-              chosenOffWeeks = [3, 7, 11, 15, 19, 23];
-            }
+            chosenOffWeeks = useStaggeredAlt && idxInCity % 2 === 1 ? oddOffWeeks : evenOffWeeks;
           } else if (totalWeeks >= 12) {
-            const w1 = Math.max(3, Math.floor(totalWeeks * 0.3) + (cityIdx % 2));
-            const w2 = Math.min(totalWeeks - 2, Math.max(w1 + 4, Math.floor(totalWeeks * 0.72) + (idxInCity % 2)));
-            chosenMesaiWeeks = [w1, w2];
+            const w1 = Math.max(3, Math.floor(totalWeeks * 0.25) + (cityIdx % 2));
+            const w2 = Math.min(totalWeeks - 2, Math.max(w1 + 4, Math.floor(totalWeeks * 0.65) + (idxInCity % 2)));
             chosenOffWeeks = [w1, w2];
           } else if (totalWeeks >= 6) {
-            chosenMesaiWeeks = [Math.min(totalWeeks - 1, Math.floor(totalWeeks / 2) + (cityIdx % 2))];
-            chosenOffWeeks = [...chosenMesaiWeeks];
+            chosenOffWeeks = [Math.min(totalWeeks - 1, Math.floor(totalWeeks / 2) + (cityIdx % 2))];
           }
           const mesaiSet = new Set<string>();
           for (const w of chosenMesaiWeeks) {
@@ -1303,7 +1287,7 @@ export const generateClosedLoopRoster = async (
     rotationDays,
     Math.round(
       ((Math.max(14, totalSeasonWindowDays - 42)) * rotationDays) /
-        Math.max(1, rotationDays + fmiDays + 2)
+        Math.max(1, rotationDays + fmiDays)
     )
   );
 
@@ -1583,13 +1567,13 @@ export const generateClosedLoopRoster = async (
       personnelType === 'Pilot' &&
       homeLocIdByRegionalId.get(p.id) === block.locationId;
 
-    // Koşul 2 Taşra pilotları: 28G Ankara Bekleme + 14G (2×7G) Ankara Mesai (toplam 42G)
-    // dışındaki tüm müsait haftalarda tamamen kendi taşra illerinde (beraber veya değişmeli) görev yapar.
+    // Koşul 2 Taşra pilotları: 28G Ankara Bekleme (4×7G) dışındaki tüm müsait haftalarda
+    // kendi taşra illerinde görev yapar (FMİ dönüşleri dahil toplam Ankara Mesai <= 14G).
     let tasraPriorityBonus = 0;
     if (isRegionalHomeDuty) {
       const offDaysSoFar = getTasraOffDaysBefore(p.id, block.blockStart);
-      if (offDaysSoFar >= 42 || currentAssigned + blockLen <= tasraSoftDutyCapDays) {
-        tasraPriorityBonus = mesaiInfo.freeStreakDays >= 7 || offDaysSoFar >= 42 ? -40.0 : -25.0;
+      if (offDaysSoFar >= 28 || currentAssigned + blockLen <= tasraSoftDutyCapDays) {
+        tasraPriorityBonus = mesaiInfo.freeStreakDays >= 7 || offDaysSoFar >= 28 ? -40.0 : -25.0;
       } else if (
         block.blockEnd >= seasonEnd &&
         (currentAssigned < tasraSoftDutyCapDays || blockLen <= 6) &&
@@ -1944,7 +1928,7 @@ export const generateClosedLoopRoster = async (
             return !hasFirstHalf && hasSecondHalf;
           })();
         const tasraQuotaAlreadyUsed =
-          Boolean(regionalHomeLocId) && getTasraOffDaysBefore(p.id, block.blockStart) >= 42;
+          Boolean(regionalHomeLocId) && getTasraOffDaysBefore(p.id, block.blockStart) >= 28;
         const tasraAlreadyRested7 =
           Boolean(regionalHomeLocId) &&
           (tasraQuotaAlreadyUsed ||

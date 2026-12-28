@@ -587,7 +587,7 @@ export const getAllRulesAndInstructions = (conditions?: PlanningConditions): Rul
         'Görevler arasında Ankara’da kalış süresi en fazla 1 hafta (7 gün) olacak şekilde bölünür.',
         'Bu bekleme haftaları 6 aylık döneme dengeli dağıtılır ve arka arkaya (ardışık haftalar olarak) gelmez.',
         `Bell-429 aktif çalışma koşulu: ${modeLabel}.`,
-        'Bell-429 Koşul 2 (Taşra Pilotları): Taşra pilotları yalnızca bindirmeli/değişimli çalışmak zorunda değildir; gerektiğinde aynı görev yerinde birbirleriyle beraber de görev yapabilirler. 6 aylık dönemde 28 gün (4×7G, ardışık olmayan) Ankara Bekleme + 14 gün (2×7G ayrı haftalar) Ankara Mesai yaparlar; bu 28+14 gün dışındaki (FMİ hariç) tüm süreçte Ankara’da tutulmadan kendi taşralarında görevde kalırlar.',
+        'Bell-429 Koşul 2 (Taşra Pilotları): Taşra pilotları yalnızca bindirmeli/değişimli çalışmak zorunda değildir; gerektiğinde aynı görev yerinde birbirleriyle beraber de görev yapabilirler. 6 aylık dönemde 28 gün (4×7G, ardışık olmayan) Ankara Bekleme + en fazla 14 gün (maks. 14G, 2×7G ayrı haftalar) Ankara Mesai yaparlar; bu 28 + maks. 14 gün dışındaki (FMİ hariç) tüm süreçte Ankara’da tutulmadan kendi taşralarında görevde kalırlar.',
         'Taşra pilotlarının Ankara Bekleme haftaları, varsa ikincil sorumluluk/birim amirliği haftalık Ankara kadrosuna da "(Bekleme)" etiketiyle dahil edilir.',
         'Bell-429 Teknisyen Koşul 2: Taşra teknisyenleri de FMİ arkası Ankara’da 1 hafta bekleme tutar; desteklemeye giden teknisyen 14 gün tam görev yapar.',
       ],

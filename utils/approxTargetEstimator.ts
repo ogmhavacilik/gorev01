@@ -147,11 +147,7 @@ export const estimateApproxMasterPoolBreakdown = ({
     const tasraStandbyTarget = Math.min(totalSeasonDays, 28);
     const tasraBaseMesaiQuota = Math.min(Math.max(0, totalSeasonDays - tasraStandbyTarget), 14);
     const tasraCyclePool = Math.max(0, totalSeasonDays - tasraStandbyTarget - tasraBaseMesaiQuota);
-    const postFmiGap =
-      conditions.requireAnkaraAfterFmi !== false
-        ? Math.max(2, Number(conditions.minAnkaraDaysAfterFmi) || 1)
-        : 0;
-    const tasraCycleLen = Math.max(1, rotationDays + fmiPerRotation + postFmiGap);
+    const tasraCycleLen = Math.max(1, rotationDays + fmiPerRotation);
 
     groupPersonnel.forEach(p => {
       const factor = Math.max(0, Number(p.workloadFactor) || 0);
@@ -167,15 +163,20 @@ export const estimateApproxMasterPoolBreakdown = ({
 
       if (isTasraKosul2) {
         kosul2TasraIds.add(p.id);
-        const dutyDays = Math.min(
+        let dutyDays = Math.min(
           tasraCyclePool,
           Math.max(0, Math.round(tasraCyclePool * (rotationDays / tasraCycleLen)))
         );
-        const rawFmi =
+        let rawFmi =
           dutyDays > 0 && fmiPerRotation > 0
             ? Math.round((dutyDays / rotationDays) * fmiPerRotation)
             : 0;
-        const fmiDays = Math.min(Math.max(0, tasraCyclePool - dutyDays), rawFmi);
+        let fmiDays = Math.min(Math.max(0, tasraCyclePool - dutyDays), rawFmi);
+        // Ankara Mesai maksimum 14G olacak şekilde kalan yuvarlama gününü göreve aktar
+        const leftover = tasraCyclePool - dutyDays - fmiDays;
+        if (leftover > 0) {
+          dutyDays += leftover;
+        }
         const spareDays = Math.max(0, totalSeasonDays - dutyDays - fmiDays);
         totalKosul2TasraDuty += dutyDays;
         preliminary.set(p.id, { dutyDays, fmiDays, spareDays, factor, isKosul2Tasra: true });
