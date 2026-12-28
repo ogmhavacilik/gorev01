@@ -8,14 +8,14 @@ import {
   buildDateList,
   buildPersonDayStatusMap,
   DayStatusKind,
-  detectAutoLeaveWeeks,
+  detectAnkaraMesaiLeavePeriods,
 } from './rosterAnalytics';
 
 export interface EstimatedLeavePeriod {
   periodNo: number;
   weekKey: string;
-  weekStart: string; // YYYY-MM-DD (Pazartesi)
-  weekEnd: string;   // YYYY-MM-DD (Pazar)
+  weekStart: string; // YYYY-MM-DD (Aralık başlangıcı)
+  weekEnd: string;   // YYYY-MM-DD (Aralık bitişi)
   dotRangeText: string; // DD.MM.YYYY - DD.MM.YYYY
   statementText: string; // DD.MM.YYYY - DD.MM.YYYY tarihleri arası izin kullanabilir
   mesaiDaysCount: number;
@@ -126,13 +126,14 @@ export const buildAnnualLeavePlans = ({
       ? (amirlikMembersMap.get(p.amirlik) || []).filter(other => other.id !== p.id)
       : [];
 
-    // Ardışık olarak 4 günden az (1, 2 veya 3 gün) Ankara mesaisinin bulunduğu haftalar
-    const autoWeeks: AutoLeaveWeek[] = detectAutoLeaveWeeks(
+    // Görev, Ankara Bekleme ve FMİ haricindeki tüm kesintisiz Ankara mesai boşlukları (2, 3, 4, 5, 6, 7+ gün)
+    // (Koşul 2'deki taşra personelinin 2×7G = 14G Ankara mesai haftaları dahil)
+    const autoWeeks: AutoLeaveWeek[] = detectAnkaraMesaiLeavePeriods(
       p.id,
       assignments,
       locations,
       allDates,
-      1 // Pazartesi–Pazar haftası
+      2
     );
 
     const estimatedLeavePeriods: EstimatedLeavePeriod[] = autoWeeks.map((wk, idx) => {

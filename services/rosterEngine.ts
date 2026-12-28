@@ -180,11 +180,19 @@ export const generateClosedLoopRoster = async (
   const personnel = rawPersonnel.map(p => {
     const normalized = normalizeBell429Pilot(p, personnelType, department);
     if (isDaireBaskanYardimcisi(normalized)) {
+      const hasCustomWorkload =
+        typeof normalized.workloadFactor === 'number' && !isNaN(normalized.workloadFactor);
+      const hasCustomAnkara =
+        typeof normalized.ankaraFactor === 'number' && !isNaN(normalized.ankaraFactor);
+      const safeWorkload = hasCustomWorkload ? Math.max(0, Number(normalized.workloadFactor)) : 0.5;
+      const safeAnkara = hasCustomAnkara
+        ? Math.max(0, Number(normalized.ankaraFactor))
+        : Number(Math.max(0, 2.0 - safeWorkload).toFixed(1));
       return {
         ...normalized,
         isDaireBaskanYrd: true,
-        workloadFactor: 0.5,
-        ankaraFactor: 1.5,
+        workloadFactor: safeWorkload,
+        ankaraFactor: safeAnkara,
       };
     }
     return normalized;
@@ -349,6 +357,9 @@ export const generateClosedLoopRoster = async (
   // Koşul 2 Regional Base Personnel (Bell-429)
   const kosul2PilotsByLocId = new Map<string, Personnel[]>();
   const kosul2RegionalPilotIds = new Set<string>();
+  const homeLocIdByRegionalId = new Map<string, string>();
+  const tasraMesaiReserveByPerson = new Map<string, Set<string>>();
+  const tasraOffReserveByPerson = new Map<string, Set<string>>();
   if (isBell429Kosul2) {
     const sorted = [...personnel].sort((a, b) => a.orderNo - b.orderNo);
     for (const p of sorted) {
@@ -358,9 +369,84 @@ export const generateClosedLoopRoster = async (
         list.push(p);
         kosul2PilotsByLocId.set(matchedLoc.id, list);
         kosul2RegionalPilotIds.add(p.id);
+        homeLocIdByRegionalId.set(p.id, matchedLoc.id);
       } else if (isBell429RegionalBaseName(p)) {
         kosul2RegionalPilotIds.add(p.id);
       }
+    }
+
+    // Relaxed Koşul 2 (Pilot): Her Taşra personeli için sezon içine dağılmış 6 boş hafta (4×7G Ankara Bekleme + 2×7G ayrik Ankara Mesai) ayır;
+    // kalan tüm haftalarda kendi taşra illerinde (beraber de gidebilecek şekilde) görev yaparlar.
+    if (personnelType === 'Pilot') {
+      const totalDutySpanDays = diffDaysInclusive(firstDutyStart, seasonEnd);
+      const totalWeeks = Math.floor(totalDutySpanDays / 7);
+      let cityIdx = 0;
+      kosul2PilotsByLocId.forEach((locPilots, locId) => {
+        const matchedLocObj = locations.find(l => l.id === locId);
+        const locSlots = matchedLocObj
+          ? (matchedLocObj.requiredMixed || 0) > 0
+            ? matchedLocObj.requiredMixed!
+            : Math.max(0, (matchedLocObj.requiredExperienced || 0) + (matchedLocObj.requiredNew || 0))
+          : 2;
+        const useStaggeredAlt = Boolean(conditions.staggeredStart) && locSlots >= 2;
+        const evenMesaiPairs: number[][] = [
+          [3, 15],
+          [7, 19],
+          [11, 23],
+        ];
+        const oddMesaiPairs: number[][] = [
+          [2, 14],
+          [6, 18],
+          [10, 22],
+        ];
+        locPilots.forEach((p, idxInCity) => {
+          let chosenMesaiWeeks: number[] = [];
+          let chosenOffWeeks: number[] = [];
+          if (totalWeeks >= 22) {
+            if (useStaggeredAlt && idxInCity % 2 === 1) {
+              chosenMesaiWeeks = oddMesaiPairs[cityIdx % oddMesaiPairs.length];
+              chosenOffWeeks = [2, 6, 10, 14, 18, 22];
+            } else {
+              chosenMesaiWeeks = evenMesaiPairs[cityIdx % evenMesaiPairs.length];
+              chosenOffWeeks = [3, 7, 11, 15, 19, 23];
+            }
+          } else if (totalWeeks >= 12) {
+            const w1 = Math.max(3, Math.floor(totalWeeks * 0.3) + (cityIdx % 2));
+            const w2 = Math.min(totalWeeks - 2, Math.max(w1 + 4, Math.floor(totalWeeks * 0.72) + (idxInCity % 2)));
+            chosenMesaiWeeks = [w1, w2];
+            chosenOffWeeks = [w1, w2];
+          } else if (totalWeeks >= 6) {
+            chosenMesaiWeeks = [Math.min(totalWeeks - 1, Math.floor(totalWeeks / 2) + (cityIdx % 2))];
+            chosenOffWeeks = [...chosenMesaiWeeks];
+          }
+          const mesaiSet = new Set<string>();
+          for (const w of chosenMesaiWeeks) {
+            if (w < 0 || w >= totalWeeks) continue;
+            const wStart = addDays(firstDutyStart, w * 7);
+            const wEnd = minDateStr(addDays(wStart, 6), seasonEnd);
+            for (const day of dateRange(wStart, wEnd)) {
+              mesaiSet.add(day);
+            }
+          }
+          if (mesaiSet.size > 0) {
+            tasraMesaiReserveByPerson.set(p.id, mesaiSet);
+          }
+
+          const offSet = new Set<string>();
+          for (const w of chosenOffWeeks) {
+            if (w < 0 || w >= totalWeeks) continue;
+            const wStart = addDays(firstDutyStart, w * 7);
+            const wEnd = minDateStr(addDays(wStart, 6), seasonEnd);
+            for (const day of dateRange(wStart, wEnd)) {
+              offSet.add(day);
+            }
+          }
+          if (offSet.size > 0) {
+            tasraOffReserveByPerson.set(p.id, offSet);
+          }
+        });
+        cityIdx += 1;
+      });
     }
   }
 
@@ -856,111 +942,29 @@ export const generateClosedLoopRoster = async (
 
       const localPilots = isBell429Kosul2 && !isStandby ? kosul2PilotsByLocId.get(loc.id) || [] : [];
 
-      if (isBell429Kosul2 && localPilots.length >= 2 && count >= 1) {
-        const p1 = localPilots[0];
-        const p2 = localPilots[1];
-        const firstShortDays = Math.min(locRotDays, halfRotationDays); // İlk kişi (p1) 1 hafta (7 gün)
-
-        const getNextPostStandbyDutyStart = (dutyEnd: string): string => {
-          const fmiEnd = addDays(dutyEnd, Math.max(0, fmiDays));
-          const afterFmi = addDays(fmiEnd, 1);
-          // FMI sonrası Salı/Çarşamba Ankara Mesai, ardından Perşembe günü 7G Ankara Bekleme başlar
-          const nextStandbyStart = getFirstWeekdayOnOrAfter(
-            afterFmi,
-            addDays(afterFmi, 14),
-            dutyStartDayOfWeek
-          );
-          return addDays(nextStandbyStart, 7);
-        };
-
-        if (count >= 2) {
-          // Taşradaki iki pilottan her zaman en az 1'i bölgede olmak zorundadır (birbirlerinden teslim alırlar):
-          // - 1. Hafta: p1 (1 hafta) + p2 (2 haftalık açılışın 1. haftası)
-          // - 2. Hafta: p2 görevde; p1 FMI -> Sal/Çar Ankara Mesai
-          // - 3–4. Hafta: p1 (2 hafta) p2'den devralır; p2 FMI -> Sal/Çar Mesai -> Perşembe 7G Ankara Bekleme
-          // - 5–6. Hafta: p2 (2 hafta) p1'den devralır; p1 FMI -> Sal/Çar Mesai -> Perşembe 7G Ankara Bekleme
-          // - 2. koltuk (2. haftadan itibaren): Ankara pilotları kesintisiz 14 günlük nöbetlerle tamamlar
-          const seat1OpeningEnd = minDateStr(addDays(firstDutyStart, locRotDays - 1), seasonEnd);
-          assignFixedLocalSegmentOrFallback(p2, loc, locIdx, firstDutyStart, seat1OpeningEnd);
-
-          let seat1Cursor = addDays(seat1OpeningEnd, 1);
-          let turn = 1;
-          while (seat1Cursor <= seasonEnd) {
-            const currentLocal = turn % 2 === 1 ? p1 : p2;
-            const segEnd = minDateStr(addDays(seat1Cursor, locRotDays - 1), seasonEnd);
-            assignFixedLocalSegmentOrFallback(currentLocal, loc, locIdx, seat1Cursor, segEnd);
-            seat1Cursor = addDays(segEnd, 1);
-            turn += 1;
-          }
-
-          const seat2OpeningEnd = minDateStr(addDays(firstDutyStart, firstShortDays - 1), seasonEnd);
-          assignFixedLocalSegmentOrFallback(p1, loc, locIdx, firstDutyStart, seat2OpeningEnd);
-
-          const ankaraStart = addDays(seat2OpeningEnd, 1);
-          if (ankaraStart <= seasonEnd) {
-            pushLocWavesToQueue(loc, locIdx, 'MIXED', ankaraStart, locRotDays, locRotDays, 1, 'ANKARA_ONLY');
-          }
-        } else {
-          // Tek hatlı durumda: İlk kişi (p1) 1 hafta, diğer kişi (p2) 2 hafta, ardından sırayla 2'şer hafta birbirini değiştirir
-          const firstEnd = minDateStr(addDays(firstDutyStart, firstShortDays - 1), seasonEnd);
-          assignFixedLocalSegmentOrFallback(p1, loc, locIdx, firstDutyStart, firstEnd);
-
-          let seat1Cursor = addDays(firstEnd, 1);
-          let turn = 1;
-          while (seat1Cursor <= seasonEnd) {
-            const currentLocal = turn % 2 === 1 ? p2 : p1;
-            const segEnd = minDateStr(addDays(seat1Cursor, locRotDays - 1), seasonEnd);
-            assignFixedLocalSegmentOrFallback(currentLocal, loc, locIdx, seat1Cursor, segEnd);
-            seat1Cursor = addDays(segEnd, 1);
-            turn += 1;
-          }
-        }
-
-        // 2'den fazla günlük ihtiyaç tanımlanmışsa kalan hatlar Ankara pilotlarından tamamlanır
-        for (let extraSeat = 2; extraSeat < count; extraSeat++) {
+      if (isBell429Kosul2 && localPilots.length >= 1 && count >= 1) {
+        // Rahatlatılmış Koşul 2 (Pilot): Taşra personeli birbirine bindirme zorunluluğu olmadan
+        // aynı şehre birlikte ('beraber') de atanabilir; kendi şehirleri dışındaki illere yazılmaz,
+        // Ankara havuzu kalan hatları tamamlar.
+        for (let i = 0; i < count; i++) {
+          const initialDuration =
+            !isStandby && conditions.staggeredStart
+              ? i % 2 === 0
+                ? locRotDays
+                : Math.min(locRotDays, halfRotationDays)
+              : locRotDays;
           pushLocWavesWithCoverage(
             loc,
             locIdx,
             'MIXED',
             firstDutyStart,
-            locRotDays,
-            locRotDays,
-            0,
-            'ANKARA_ONLY',
-            extraSeat
-          );
-        }
-      } else if (isBell429Kosul2 && localPilots.length === 1 && count >= 1) {
-        const pOnly = localPilots[0];
-        const openingEnd = minDateStr(addDays(firstDutyStart, locRotDays - 1), seasonEnd);
-        assignFixedLocalSegmentOrFallback(pOnly, loc, locIdx, firstDutyStart, openingEnd);
-
-        const afterOpening = addDays(openingEnd, 1);
-        if (afterOpening <= seasonEnd) {
-          pushLocWavesWithCoverage(
-            loc,
-            locIdx,
-            'MIXED',
-            afterOpening,
-            locRotDays,
-            locRotDays,
-            1,
-            'ANKARA_ONLY',
-            0
-          );
-        }
-        for (let extraSeat = 1; extraSeat < count; extraSeat++) {
-          pushLocWavesWithCoverage(
-            loc,
-            locIdx,
-            'MIXED',
-            firstDutyStart,
-            locRotDays,
+            initialDuration,
             locRotDays,
             0,
-            'ANKARA_ONLY',
-            extraSeat
+            'ALL',
+            i
           );
+          if (!isStandby) globalIdx += 1;
         }
       } else if (studentPilots.length > 0 && antalyaLoc && loc.id === antalyaLoc.id) {
         const poolMode: AllowedPool = isBell429Kosul2 ? 'ANKARA_ONLY' : 'ALL';
@@ -1176,6 +1180,11 @@ export const generateClosedLoopRoster = async (
       if (a.blockStart !== b.blockStart) return a.blockStart.localeCompare(b.blockStart);
       if (a.isAnkaraStandby !== b.isAnkaraStandby) return a.isAnkaraStandby ? 1 : -1;
       if (Boolean(a.isSupportDuty) !== Boolean(b.isSupportDuty)) return a.isSupportDuty ? -1 : 1;
+      if (isBell429Kosul2 && personnelType === 'Pilot') {
+        const aHasLocal = kosul2PilotsByLocId.has(a.locationId) ? 0 : 1;
+        const bHasLocal = kosul2PilotsByLocId.has(b.locationId) ? 0 : 1;
+        if (aHasLocal !== bHasLocal) return aHasLocal - bHasLocal;
+      }
       const cp = categoryPriority(a.category) - categoryPriority(b.category);
       if (cp !== 0) return cp;
       return a.locationOrder - b.locationOrder;
@@ -1194,16 +1203,22 @@ export const generateClosedLoopRoster = async (
     start: string,
     end: string,
     respectAnkaraReserve: boolean,
-    respectSupportReserve: boolean
+    respectSupportReserve: boolean,
+    respectTasraReserve = true,
+    includeTasraOffReserve = false
   ): boolean => {
     const map = occupancy.get(personId);
     const reserve = ankaraReserve.get(personId);
     const supReserve = supportMondayReserve.get(personId);
+    const tasraReserve = tasraMesaiReserveByPerson.get(personId);
+    const tasraOffReserve = tasraOffReserveByPerson.get(personId);
     if (!map) return false;
     for (const day of dateRange(start, end)) {
       if (map.has(day)) return false;
       if (respectAnkaraReserve && reserve?.has(day)) return false;
       if (respectSupportReserve && supReserve?.has(day)) return false;
+      if (respectTasraReserve && tasraReserve?.has(day)) return false;
+      if (includeTasraOffReserve && tasraOffReserve?.has(day)) return false;
     }
     return true;
   };
@@ -1213,21 +1228,84 @@ export const generateClosedLoopRoster = async (
     start: string,
     maxEnd: string,
     respectAnkaraReserve: boolean,
-    respectSupportReserve: boolean
+    respectSupportReserve: boolean,
+    respectTasraReserve = true,
+    includeTasraOffReserve = false
   ): string | null => {
     const map = occupancy.get(personId);
     const reserve = ankaraReserve.get(personId);
     const supReserve = supportMondayReserve.get(personId);
+    const tasraReserve = tasraMesaiReserveByPerson.get(personId);
+    const tasraOffReserve = tasraOffReserveByPerson.get(personId);
     if (!map) return null;
     let lastFree: string | null = null;
     for (const day of dateRange(start, maxEnd)) {
       if (map.has(day)) break;
       if (respectAnkaraReserve && reserve?.has(day)) break;
       if (respectSupportReserve && supReserve?.has(day)) break;
+      if (respectTasraReserve && tasraReserve?.has(day)) break;
+      if (includeTasraOffReserve && tasraOffReserve?.has(day)) break;
       lastFree = day;
     }
     return lastFree;
   };
+
+  const getPostFmiMesaiInfo = (
+    personId: string,
+    blockStart: string
+  ): { freeStreakDays: number; endedWith: OccupancyKind | 'START' } => {
+    const map = occupancy.get(personId);
+    if (!map) return { freeStreakDays: 0, endedWith: 'START' };
+    let streak = 0;
+    for (let i = 1; i <= 28; i++) {
+      const d = addDays(blockStart, -i);
+      if (d < seasonStart) {
+        return { freeStreakDays: streak, endedWith: 'START' };
+      }
+      const kind = map.get(d);
+      if (kind) {
+        return { freeStreakDays: streak, endedWith: kind };
+      }
+      streak += 1;
+    }
+    return { freeStreakDays: streak, endedWith: 'START' };
+  };
+
+  // Count non-post-FMI free days accumulated before `upToDate` (i.e. each free streak minus the 2G post-FMI gap)
+  // so once a Koşul 2 Taşra pilot has spent 42G (4×7G AB + 2×7G Mesai) off-duty, they stay at their home base.
+  const getTasraOffDaysBefore = (personId: string, upToDate: string): number => {
+    const map = occupancy.get(personId);
+    if (!map) return 0;
+    let totalOff = 0;
+    let curStreak = 0;
+    let streakAfterFmi = false;
+    const days = dateRange(firstDutyStart, addDays(upToDate, -1));
+    for (const d of days) {
+      const kind = map.get(d);
+      if (!kind) {
+        curStreak += 1;
+      } else {
+        if (curStreak > 0) {
+          totalOff += streakAfterFmi ? Math.max(0, curStreak - 2) : curStreak;
+          curStreak = 0;
+        }
+        streakAfterFmi = kind === 'FMI';
+      }
+    }
+    if (curStreak > 0) {
+      totalOff += streakAfterFmi ? Math.max(0, curStreak - 2) : curStreak;
+    }
+    return totalOff;
+  };
+
+  const totalSeasonWindowDays = Math.max(1, diffDaysInclusive(firstDutyStart, seasonEnd));
+  const tasraSoftDutyCapDays = Math.max(
+    rotationDays,
+    Math.round(
+      ((Math.max(14, totalSeasonWindowDays - 42)) * rotationDays) /
+        Math.max(1, rotationDays + fmiDays + 2)
+    )
+  );
 
   const isPhysicallyInAnkaraMesai = (personId: string, day: string): boolean => {
     const kind = occupancy.get(personId)?.get(day);
@@ -1499,8 +1577,87 @@ export const generateClosedLoopRoster = async (
         : 0;
     const locationVarietyScore =
       spreadExcess * 0.52 + visits * 0.1 + repeatedLastLocPenalty;
+    const mesaiInfo = getPostFmiMesaiInfo(p.id, block.blockStart);
+    const isRegionalHomeDuty =
+      isBell429Kosul2 &&
+      personnelType === 'Pilot' &&
+      homeLocIdByRegionalId.get(p.id) === block.locationId;
 
-    return completionRatio + overshootPenalty + factorBonus + restScore + locationVarietyScore + orderScore;
+    // Koşul 2 Taşra pilotları: 28G Ankara Bekleme + 14G (2×7G) Ankara Mesai (toplam 42G)
+    // dışındaki tüm müsait haftalarda tamamen kendi taşra illerinde (beraber veya değişmeli) görev yapar.
+    let tasraPriorityBonus = 0;
+    if (isRegionalHomeDuty) {
+      const offDaysSoFar = getTasraOffDaysBefore(p.id, block.blockStart);
+      if (offDaysSoFar >= 42 || currentAssigned + blockLen <= tasraSoftDutyCapDays) {
+        tasraPriorityBonus = mesaiInfo.freeStreakDays >= 7 || offDaysSoFar >= 42 ? -40.0 : -25.0;
+      } else if (
+        block.blockEnd >= seasonEnd &&
+        (currentAssigned < tasraSoftDutyCapDays || blockLen <= 6) &&
+        currentAssigned + blockLen <= tasraSoftDutyCapDays + 7
+      ) {
+        // Sezon sonu artık bloğunda Ankara'da boş tutma, kendi taşrasında görevde tut
+        tasraPriorityBonus = -30.0;
+      } else {
+        // 28G Bekleme + 2×7G Mesai kotasını bozacak aşırı görev alımını önle (son çare gerekirse devreye girer)
+        tasraPriorityBonus = 8.0;
+      }
+    }
+
+    // Tüm pilotlar için kapasiteye duyarlı yumuşak 1 haftalık (7 gün) Ankara Mesai boşluğu tercihi
+    // (Sıkı filolarda örn. AT-802'de asla zorlayıcı değildir; boşluk varsa 7 günlük mesai dinlenmesi verir)
+    let softMesaiSpacingScore = 0;
+    if (personnelType === 'Pilot' && !isRegionalHomeDuty) {
+      if (mesaiInfo.endedWith === 'FMI' && mesaiInfo.freeStreakDays < 7) {
+        softMesaiSpacingScore = 0.42 * ((7 - mesaiInfo.freeStreakDays) / 7);
+      } else if (mesaiInfo.freeStreakDays >= 14) {
+        softMesaiSpacingScore = -0.35;
+      } else if (mesaiInfo.freeStreakDays >= 7) {
+        softMesaiSpacingScore = -0.18;
+      }
+    }
+
+    // Merkez Amirlik/ikincil rol pilotları Çanakkale gibi saha görevlerine seçilirken aynı amirlikteki
+    // Taşra pilotlarının kotasını kilitlememek için amirlik marjı daraldığında yumuşak öncelik geri çekilir
+    let amirlikMarginPenalty = 0;
+    if (
+      isBell429Kosul2 &&
+      personnelType === 'Pilot' &&
+      !isRegionalHomeDuty &&
+      !homeLocIdByRegionalId.has(p.id) &&
+      p.amirlik
+    ) {
+      const sameAmirlik = amirlikMembersByKey.get(p.amirlik) || [];
+      const hasUnderCapTasraColleague = sameAmirlik.some(
+        other =>
+          homeLocIdByRegionalId.has(other.id) &&
+          (assignedFieldDays.get(other.id) || 0) < tasraSoftDutyCapDays
+      );
+      if (hasUnderCapTasraColleague) {
+        const effFmi = fmiDays > 0 ? minDateStr(addDays(block.blockEnd, fmiDays), seasonEnd) : block.blockEnd;
+        let minRemainingInAnkara = sameAmirlik.length;
+        for (const d of dateRange(block.blockStart, effFmi)) {
+          const othersInAnkara = sameAmirlik.filter(
+            other => other.id !== p.id && isPhysicallyInAnkaraMesai(other.id, d)
+          ).length;
+          if (othersInAnkara < minRemainingInAnkara) minRemainingInAnkara = othersInAnkara;
+        }
+        if (minRemainingInAnkara <= 1) {
+          amirlikMarginPenalty = 0.85;
+        }
+      }
+    }
+
+    return (
+      tasraPriorityBonus +
+      softMesaiSpacingScore +
+      amirlikMarginPenalty +
+      completionRatio +
+      overshootPenalty +
+      factorBonus +
+      restScore +
+      locationVarietyScore +
+      orderScore
+    );
   };
 
   interface FilterTier {
@@ -1508,6 +1665,7 @@ export const generateClosedLoopRoster = async (
     respectFirstWaveProtection: boolean;
     respectAnkaraReserve: boolean;
     respectSupportReserve: boolean;
+    respectTasraReserve: boolean;
     respectSecondaryRoleAnkara: boolean;
     respectGroupAnkaraPresence: boolean;
     respectStandbyTeam: boolean;
@@ -1538,6 +1696,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: true,
         respectAnkaraReserve: true,
         respectSupportReserve: true,
+        respectTasraReserve: true,
         respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
@@ -1549,6 +1708,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: true,
         respectAnkaraReserve: true,
         respectSupportReserve: true,
+        respectTasraReserve: true,
         respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
@@ -1560,6 +1720,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: true,
         respectSupportReserve: true,
+        respectTasraReserve: true,
         respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
@@ -1571,6 +1732,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: true,
         respectAnkaraReserve: true,
         respectSupportReserve: true,
+        respectTasraReserve: true,
         respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
@@ -1582,6 +1744,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: true,
         respectSupportReserve: true,
+        respectTasraReserve: true,
         respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
@@ -1594,6 +1757,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: false,
         respectSupportReserve: true,
+        respectTasraReserve: true,
         respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
@@ -1605,6 +1769,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: false,
         respectSupportReserve: true,
+        respectTasraReserve: true,
         respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
@@ -1617,6 +1782,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: false,
         respectSupportReserve: false,
+        respectTasraReserve: true,
         respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
@@ -1628,6 +1794,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: true,
         respectSupportReserve: true,
+        respectTasraReserve: true,
         respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
@@ -1639,6 +1806,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: true,
         respectSupportReserve: true,
+        respectTasraReserve: true,
         respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
@@ -1650,6 +1818,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: false,
         respectSupportReserve: true,
+        respectTasraReserve: true,
         respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: true,
@@ -1662,6 +1831,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: false,
         respectSupportReserve: false,
+        respectTasraReserve: true,
         respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: true,
         respectStandbyTeam: false,
@@ -1674,6 +1844,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: false,
         respectSupportReserve: false,
+        respectTasraReserve: false,
         respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: false,
         respectStandbyTeam: false,
@@ -1685,6 +1856,7 @@ export const generateClosedLoopRoster = async (
         respectFirstWaveProtection: false,
         respectAnkaraReserve: false,
         respectSupportReserve: false,
+        respectTasraReserve: false,
         respectSecondaryRoleAnkara: true,
         respectGroupAnkaraPresence: false,
         respectStandbyTeam: false,
@@ -1699,7 +1871,7 @@ export const generateClosedLoopRoster = async (
       if (block.isAnkaraStandby && tier.allowPartial) {
         continue;
       }
-      // In Koşul 2, regional base pilots/techs must NEVER be placed on Ankara 1/2 Bekleme
+      // In Koşul 2, regional base pilots/techs must NEVER be placed on Ankara 1/2 Bekleme in blockQueue
       if (!tier.respectPoolRestriction && block.isAnkaraStandby && isBell429Kosul2) {
         continue;
       }
@@ -1715,6 +1887,20 @@ export const generateClosedLoopRoster = async (
           }
         }
         if (!tier.allowExperience(p, block.category)) continue;
+
+        const regionalHomeLocId =
+          isBell429Kosul2 && personnelType === 'Pilot'
+            ? homeLocIdByRegionalId.get(p.id)
+            : undefined;
+        if (
+          regionalHomeLocId &&
+          !block.isAnkaraStandby &&
+          !block.isSupportDuty &&
+          block.locationId !== regionalHomeLocId &&
+          tier.respectPoolRestriction
+        ) {
+          continue;
+        }
 
         if (
           (tier.respectPoolRestriction || (block.isAnkaraStandby && isBell429Kosul2)) &&
@@ -1738,11 +1924,33 @@ export const generateClosedLoopRoster = async (
           conditions.protectSpecialRolesOnFirstShift &&
           block.isFirstWave &&
           !block.isAnkaraStandby &&
+          !homeLocIdByRegionalId.has(p.id) &&
           !(isBell429Kosul2 && department === 'TÜMÜ' && personnelType === 'Pilot' && p.amirlik === 'Harekat Amirliği') &&
           (Number(p.workloadFactor) || 1.0) < 1.0
         ) {
           continue;
         }
+
+        const blockHitsTasraMesaiInSecondHalf =
+          Boolean(regionalHomeLocId) &&
+          !block.isAnkaraStandby &&
+          diffDaysInclusive(block.blockStart, block.blockEnd) >= 12 &&
+          (() => {
+            const tSet = tasraMesaiReserveByPerson.get(p.id);
+            if (!tSet || tSet.size === 0) return false;
+            const midDay = addDays(block.blockStart, 6);
+            const hasFirstHalf = dateRange(block.blockStart, midDay).some(d => tSet.has(d));
+            const hasSecondHalf = dateRange(addDays(midDay, 1), block.blockEnd).some(d => tSet.has(d));
+            return !hasFirstHalf && hasSecondHalf;
+          })();
+        const tasraQuotaAlreadyUsed =
+          Boolean(regionalHomeLocId) && getTasraOffDaysBefore(p.id, block.blockStart) >= 42;
+        const tasraAlreadyRested7 =
+          Boolean(regionalHomeLocId) &&
+          (tasraQuotaAlreadyUsed ||
+            getPostFmiMesaiInfo(p.id, block.blockStart).freeStreakDays >= 7 ||
+            blockHitsTasraMesaiInSecondHalf);
+        const effectiveRespectTasra = tier.respectTasraReserve && !tasraAlreadyRested7;
 
         if (!tier.allowPartial) {
           if (hasExcuseConflict(p.id, block.blockStart, block.blockEnd)) {
@@ -1757,7 +1965,9 @@ export const generateClosedLoopRoster = async (
               block.blockStart,
               block.blockEnd,
               tier.respectAnkaraReserve,
-              tier.respectSupportReserve
+              tier.respectSupportReserve,
+              effectiveRespectTasra,
+              effectiveRespectTasra && !block.isAnkaraStandby
             )
           ) {
             continue;
@@ -1785,7 +1995,9 @@ export const generateClosedLoopRoster = async (
             block.blockStart,
             block.blockEnd,
             tier.respectAnkaraReserve,
-            tier.respectSupportReserve
+            tier.respectSupportReserve,
+            effectiveRespectTasra,
+            effectiveRespectTasra && !block.isAnkaraStandby
           );
           if (!maxFreeEnd) continue;
           if (hasExcuseConflict(p.id, block.blockStart, maxFreeEnd)) {
@@ -2052,6 +2264,25 @@ export const generateClosedLoopRoster = async (
       }
       if ((isStandbyDuty || isSupportDuty) && isBell429Kosul2 && kosul2RegionalPilotIds.has(personId)) {
         return false;
+      }
+      const regionalHomeLocId =
+        isBell429Kosul2 && personnelType === 'Pilot'
+          ? homeLocIdByRegionalId.get(personId)
+          : undefined;
+      if (
+        regionalHomeLocId &&
+        !isStandbyDuty &&
+        !isSupportDuty &&
+        targetLocationId &&
+        targetLocationId !== regionalHomeLocId
+      ) {
+        return false;
+      }
+      const tasraReserve = tasraMesaiReserveByPerson.get(personId);
+      if (tasraReserve) {
+        for (const day of dateRange(dutyStart, dutyEnd)) {
+          if (tasraReserve.has(day)) return false;
+        }
       }
       const otherAssignments = assignments.filter(
         a => a.personnelId === personId && !ignoreAssignmentIds.has(a.id || '')
@@ -2558,6 +2789,24 @@ export const generateClosedLoopRoster = async (
       });
     };
 
+    const hasAdjacentFreeWeekBeforeOrAfter = (personId: string, blockStart: string, blockEnd: string): boolean => {
+      const pMap = occupancy.get(personId);
+      if (!pMap) return false;
+      const prevWeekStart = addDays(blockStart, -7);
+      const prevWeekEnd = addDays(blockStart, -1);
+      const nextWeekStart = addDays(blockEnd, 1);
+      const nextWeekEnd = addDays(blockEnd, 7);
+      const prevFreeCount =
+        prevWeekStart >= firstDutyStart
+          ? dateRange(prevWeekStart, prevWeekEnd).filter(d => !pMap.has(d)).length
+          : 0;
+      const nextFreeCount =
+        nextWeekEnd <= seasonEnd
+          ? dateRange(nextWeekStart, nextWeekEnd).filter(d => !pMap.has(d)).length
+          : 0;
+      return prevFreeCount >= 6 || nextFreeCount >= 6;
+    };
+
     const scoreStandbyCandidate = (p: Personnel, block: PendingShiftBlock): number => {
       const roleTrim = (p.role || '').trim();
       const isDby = roleTrim === 'Daire Başkan Yardımcısı';
@@ -2573,7 +2822,14 @@ export const generateClosedLoopRoster = async (
       const standbyRatio = (currentStandby / personTarget) * 3.0;
 
       // Bell-429 Taşra ekipleri: 6 ayda toplam 28 gün (4x7 periyot) Ankara bekleme önceliği
-      const tasraUnder28Bonus = isTasra && currentStandby < 28 ? -2.5 : 0;
+      // Eğer bu bekleme haftası ardışık 2 haftalık (>14G) boşluğu bölecekse ekstra güçlü öncelik ver
+      const tasraBreaks14DayMesai =
+        isTasra &&
+        currentStandby < 28 &&
+        hasAdjacentFreeWeekBeforeOrAfter(p.id, block.blockStart, block.blockEnd)
+          ? -35.0
+          : 0;
+      const tasraUnder28Bonus = isTasra && currentStandby < 28 ? -12.0 : 0;
 
       // Soft cap so Daire Başkan Yardımcısı stays balanced (~28-42 days)
       const dbySoftCapDays = Math.max(28, Math.ceil((idealStandbyDays * 1.2) / 7) * 7);
@@ -2599,10 +2855,31 @@ export const generateClosedLoopRoster = async (
       // Gentle tie-breaker bonuses (do not overwhelm proportional balance)
       const secondaryBonus = isSecondaryOrOffice && !isDby ? -0.25 : isDby ? -0.05 : 0;
 
-      // Koşul 2 regional base pilots: right after FMI (+ ~2 days Ankara mesai gap), start Thursday Ankara 1/2 Bekleme
+      // Koşul 2 regional base pilots: right after FMI (+ ~2 days Ankara mesai gap), gently prefer Thursday Ankara 1/2 Bekleme
+      // while pacing their 4×7G standby weeks evenly across the season (so late-season 14G+ mesai gaps can still be split).
+      const seasonProgress = Math.min(1, Math.max(0, diffDaysInclusive(firstDutyStart, block.blockStart) / totalDutyWindowDays));
+      const expectedStandbySoFar = Math.min(28, Math.floor(seasonProgress * 4) * 7 + 7);
+      const tasraPacingPenalty =
+        isTasra && personnelType === 'Pilot' && currentStandby >= expectedStandbySoFar && currentStandby < 28
+          ? 14.0
+          : 0;
       const kosul2ImmediateStandbyBonus = hasRecentKosul2PostFmiReturn(p.id, block.blockStart)
-        ? -20.0
+        ? isTasra && currentStandby >= 28
+          ? 0
+          : isTasra && personnelType === 'Pilot'
+          ? -4.0
+          : -18.0
         : 0;
+
+      // Merkez pilotları için kapasiteye duyarlı yumuşak 7 günlük Ankara Mesai koruması:
+      // FMI'den yeni dönmüş ve 7 günden az mesai yapmış Merkez pilotuna bekleme yazmayı mümkünse geciktir
+      let merkezMesaiSpacingPenalty = 0;
+      if (personnelType === 'Pilot' && !isTasra) {
+        const sbMesaiInfo = getPostFmiMesaiInfo(p.id, block.blockStart);
+        if (sbMesaiInfo.endedWith === 'FMI' && sbMesaiInfo.freeStreakDays < 7) {
+          merkezMesaiSpacingPenalty = 0.45 * ((7 - sbMesaiInfo.freeStreakDays) / 7);
+        }
+      }
 
       // Post-FMI Ankara returnee bonus (person who returned from FMI within 28 days before this standby week)
       const returns = lastFieldReturnDayByPerson.get(p.id) || [];
@@ -2623,8 +2900,11 @@ export const generateClosedLoopRoster = async (
       const orderScore = (p.orderNo || 999) * 0.00001;
 
       return (
+        tasraBreaks14DayMesai +
+        tasraPacingPenalty +
         kosul2ImmediateStandbyBonus +
         tasraUnder28Bonus +
+        merkezMesaiSpacingPenalty +
         standbyRatio +
         dbyCapPenalty +
         personelCapPenalty +
@@ -2642,12 +2922,16 @@ export const generateClosedLoopRoster = async (
       respectAnkaraReserve: boolean;
       respectSupportReserve: boolean;
       respectPoolRestriction: boolean;
+      respectAmirlikStandbyCap: boolean;
+      respectTasraMesaiReserve: boolean;
     }> = [
-      { respectStandbyTeam: true, respectAnkaraReserve: true, respectSupportReserve: true, respectPoolRestriction: true },
-      { respectStandbyTeam: true, respectAnkaraReserve: false, respectSupportReserve: true, respectPoolRestriction: true },
-      { respectStandbyTeam: true, respectAnkaraReserve: false, respectSupportReserve: false, respectPoolRestriction: true },
-      { respectStandbyTeam: false, respectAnkaraReserve: false, respectSupportReserve: true, respectPoolRestriction: true },
-      { respectStandbyTeam: false, respectAnkaraReserve: false, respectSupportReserve: false, respectPoolRestriction: true },
+      { respectStandbyTeam: true, respectAnkaraReserve: true, respectSupportReserve: true, respectPoolRestriction: true, respectAmirlikStandbyCap: true, respectTasraMesaiReserve: true },
+      { respectStandbyTeam: true, respectAnkaraReserve: false, respectSupportReserve: true, respectPoolRestriction: true, respectAmirlikStandbyCap: true, respectTasraMesaiReserve: true },
+      { respectStandbyTeam: true, respectAnkaraReserve: false, respectSupportReserve: false, respectPoolRestriction: true, respectAmirlikStandbyCap: true, respectTasraMesaiReserve: true },
+      { respectStandbyTeam: false, respectAnkaraReserve: false, respectSupportReserve: true, respectPoolRestriction: true, respectAmirlikStandbyCap: true, respectTasraMesaiReserve: true },
+      { respectStandbyTeam: false, respectAnkaraReserve: false, respectSupportReserve: false, respectPoolRestriction: true, respectAmirlikStandbyCap: true, respectTasraMesaiReserve: true },
+      { respectStandbyTeam: false, respectAnkaraReserve: false, respectSupportReserve: false, respectPoolRestriction: true, respectAmirlikStandbyCap: false, respectTasraMesaiReserve: true },
+      { respectStandbyTeam: false, respectAnkaraReserve: false, respectSupportReserve: false, respectPoolRestriction: true, respectAmirlikStandbyCap: false, respectTasraMesaiReserve: false },
     ];
 
     standbyBlockQueue.sort((a, b) => {
@@ -2677,6 +2961,8 @@ export const generateClosedLoopRoster = async (
       return true;
     };
 
+    const unfilledStandbyBlocks: PendingShiftBlock[] = [];
+
     for (const block of standbyBlockQueue) {
       if (block.blockEnd < block.blockStart) continue;
       if (diffDaysInclusive(block.blockStart, block.blockEnd) < 2 && block.blockEnd < seasonEnd) {
@@ -2684,9 +2970,10 @@ export const generateClosedLoopRoster = async (
       }
 
       let chosen: Personnel | null = null;
-      // Koşul 2 bölge personeli (pilot ve teknisyen) önceliği: FMI'si bu Perşembe'den hemen önce bitenler
-      // (aradaki Sal/Çar Ankara Mesai olan) doğrudan bu Perşembe başlayan Ankara 1/2 Bekleme haftasına yerleşir.
-      if (isKosul2RegionalMode) {
+      // Koşul 2 bölge personeli önceliği:
+      // - Pilotlar için: ayrılmış 2×7G Ankara Mesai haftaları dışında kalan müsait haftalarda 28G (4×7) tamamlanır
+      // - Teknisyenler için: FMI dönüşü sonrası ilk Perşembe bekleme haftasına yerleşir
+      if (isKosul2RegionalMode && personnelType !== 'Pilot') {
         const postFmiKosul2Candidates: Array<{ person: Personnel; score: number }> = [];
         for (const p of personnel) {
           if (studentPilotIdSet.has(p.id)) continue;
@@ -2695,7 +2982,7 @@ export const generateClosedLoopRoster = async (
           if (hasExcuseConflict(p.id, block.blockStart, block.blockEnd)) continue;
           if (violatesDbyNoOverlap(p.id, block.blockStart, block.blockEnd)) continue;
           if (!canTasraTakeStandbyBlock(p.id, block.blockStart, block.blockEnd)) continue;
-          if (!isFreeForRange(p.id, block.blockStart, block.blockEnd, false, false)) continue;
+          if (!isFreeForRange(p.id, block.blockStart, block.blockEnd, false, false, true)) continue;
           postFmiKosul2Candidates.push({ person: p, score: scoreStandbyCandidate(p, block) });
         }
         if (postFmiKosul2Candidates.length > 0) {
@@ -2720,7 +3007,7 @@ export const generateClosedLoopRoster = async (
               continue;
             }
             if (
-              tier.respectPoolRestriction &&
+              tier.respectAmirlikStandbyCap &&
               department === 'TÜMÜ' &&
               personnelType === 'Pilot' &&
               p.amirlik === 'Personel Amirliği' &&
@@ -2729,7 +3016,7 @@ export const generateClosedLoopRoster = async (
               continue;
             }
             if (
-              tier.respectPoolRestriction &&
+              tier.respectAmirlikStandbyCap &&
               isKosul2RegionalMode &&
               department === 'TÜMÜ' &&
               personnelType === 'Pilot' &&
@@ -2740,10 +3027,11 @@ export const generateClosedLoopRoster = async (
             }
             if (
               isKosul2RegionalMode &&
+              personnelType !== 'Pilot' &&
               tier.respectPoolRestriction &&
               kosul2RegionalPilotIds.has(p.id)
             ) {
-              // Koşul 2 bölge personeli yalnızca FMI dönüşü sonrası ilk Perşembe bekleme haftasına girer
+              // Koşul 2 bölge teknisyeni yalnızca FMI dönüşü sonrası ilk Perşembe bekleme haftasına girer
               continue;
             }
             if (
@@ -2759,7 +3047,8 @@ export const generateClosedLoopRoster = async (
                 block.blockStart,
                 block.blockEnd,
                 tier.respectAnkaraReserve,
-                tier.respectSupportReserve
+                tier.respectSupportReserve,
+                tier.respectTasraMesaiReserve
               )
             ) {
               continue;
@@ -2774,7 +3063,10 @@ export const generateClosedLoopRoster = async (
         }
       }
 
-      if (!chosen) continue;
+      if (!chosen) {
+        unfilledStandbyBlocks.push(block);
+        continue;
+      }
 
       markRange(chosen.id, block.blockStart, block.blockEnd, 'STANDBY_ANKARA');
       assignments.push({
@@ -2792,6 +3084,573 @@ export const generateClosedLoopRoster = async (
       const pVisits = locationVisits.get(chosen.id);
       if (pVisits) {
         pVisits.set(block.locationId, (pVisits.get(block.locationId) || 0) + 1);
+      }
+    }
+
+    // Pass A: Boşta kalan AB1/AB2 haftalarını 2 adımlı takas veya DBY/mazeret uyumlu son çare ile doldur
+    const isPersonFreeExcept = (personId: string, start: string, end: string): boolean => {
+      const pMap = occupancy.get(personId);
+      if (!pMap) return false;
+      return dateRange(start, end).every(d => !pMap.has(d));
+    };
+    const clearRangeOccupancy = (personId: string, start: string, end: string) => {
+      const pMap = occupancy.get(personId);
+      if (!pMap) return;
+      for (const d of dateRange(start, end)) {
+        if (pMap.get(d) === 'STANDBY_ANKARA') pMap.delete(d);
+      }
+    };
+    const tasraHasAdjacentStandby = (
+      personId: string,
+      blockStart: string,
+      blockEnd: string,
+      ignoreAssignmentId?: string
+    ): boolean => {
+      if (!enforceTasra28DayStandby || !tasraIdSet.has(personId)) return false;
+      const bStartMs = parseDateUTC(blockStart).getTime();
+      const bEndMs = parseDateUTC(blockEnd).getTime();
+      const blockLen = diffDaysInclusive(blockStart, blockEnd);
+      for (const a of assignments) {
+        if (a.id === ignoreAssignmentId) continue;
+        if (a.personnelId !== personId || a.type !== 'GOREV') continue;
+        if (!a.locationId || !standbyLocationIds.has(a.locationId)) continue;
+        const aStartMs = parseDateUTC(a.startDate).getTime();
+        const aEndMs = parseDateUTC(a.endDate).getTime();
+        const gapAfter = Math.round((bStartMs - aEndMs) / 86400000) - 1;
+        const gapBefore = Math.round((aStartMs - bEndMs) / 86400000) - 1;
+        if (gapAfter >= -blockLen && gapAfter < 7 && bStartMs >= aStartMs) return true;
+        if (gapBefore >= -blockLen && gapBefore < 7 && aStartMs >= bStartMs) return true;
+      }
+      return false;
+    };
+
+    const bell429StandbyPool = personnel.filter(
+      p => !studentPilotIdSet.has(p.id) && (department === 'Bell-429' || resolvePersonnelUnit(p) === 'Bell-429')
+    );
+
+    if (isKosul2RegionalMode && personnelType === 'Pilot' && unfilledStandbyBlocks.length > 0) {
+      for (const block of unfilledStandbyBlocks) {
+        let filled = false;
+        // 1) 2-adımlı takas: existingA sahibi X'i block'a taşı, existingA'ya müsait Q koy
+        const standbyAssignments = assignments.filter(
+          a => a.type === 'GOREV' && a.locationId && standbyLocationIds.has(a.locationId)
+        );
+        outerSwap: for (const ex of standbyAssignments) {
+          if (ex.startDate === block.blockStart && ex.endDate === block.blockEnd) continue;
+          const xPerson = bell429StandbyPool.find(p => p.id === ex.personnelId);
+          if (!xPerson) continue;
+          if (!isPersonFreeExcept(xPerson.id, block.blockStart, block.blockEnd)) continue;
+          if (hasExcuseConflict(xPerson.id, block.blockStart, block.blockEnd)) continue;
+          if (violatesDbyNoOverlap(xPerson.id, block.blockStart, block.blockEnd)) continue;
+          if (tasraHasAdjacentStandby(xPerson.id, block.blockStart, block.blockEnd, ex.id)) continue;
+
+          // ex'i X'ten temizleyip Q adayını ara
+          const qCandidates = bell429StandbyPool
+            .filter(q => q.id !== xPerson.id)
+            .filter(q => isPersonFreeExcept(q.id, ex.startDate, ex.endDate))
+            .filter(q => !hasExcuseConflict(q.id, ex.startDate, ex.endDate))
+            .filter(q => !violatesDbyNoOverlap(q.id, ex.startDate, ex.endDate))
+            .filter(q => canTasraTakeStandbyBlock(q.id, ex.startDate, ex.endDate))
+            .sort((a, b) => {
+              const aTasraNeed = tasraIdSet.has(a.id) && (assignedStandbyDays.get(a.id) || 0) < 28 ? -100 : 0;
+              const bTasraNeed = tasraIdSet.has(b.id) && (assignedStandbyDays.get(b.id) || 0) < 28 ? -100 : 0;
+              if (aTasraNeed !== bTasraNeed) return aTasraNeed - bTasraNeed;
+              return (assignedStandbyDays.get(a.id) || 0) - (assignedStandbyDays.get(b.id) || 0);
+            });
+
+          if (qCandidates.length > 0) {
+            const qPerson = qCandidates[0];
+            clearRangeOccupancy(xPerson.id, ex.startDate, ex.endDate);
+            markRange(qPerson.id, ex.startDate, ex.endDate, 'STANDBY_ANKARA');
+            const exLen = diffDaysInclusive(ex.startDate, ex.endDate);
+            assignedStandbyDays.set(xPerson.id, Math.max(0, (assignedStandbyDays.get(xPerson.id) || 0) - exLen));
+            assignedStandbyDays.set(qPerson.id, (assignedStandbyDays.get(qPerson.id) || 0) + exLen);
+            ex.personnelId = qPerson.id;
+
+            markRange(xPerson.id, block.blockStart, block.blockEnd, 'STANDBY_ANKARA');
+            assignments.push({
+              id: crypto.randomUUID(),
+              personnelId: xPerson.id,
+              locationId: block.locationId,
+              startDate: block.blockStart,
+              endDate: block.blockEnd,
+              type: 'GOREV',
+              note: `${block.locationName} (Ankara İçi 7 Gün)`,
+            });
+            const sbLen = diffDaysInclusive(block.blockStart, block.blockEnd);
+            assignedStandbyDays.set(xPerson.id, (assignedStandbyDays.get(xPerson.id) || 0) + sbLen);
+            filled = true;
+            break outerSwap;
+          }
+        }
+
+        // 2) Son çare: 28G/ardışıklık sınırını aşmadan DBY/mazeret uyumlu başka biri yoksa boşta kalan müsait Taşra adayını ata (asla 1/2 bırakma)
+        if (!filled) {
+          const fallback = bell429StandbyPool
+            .filter(p => isPersonFreeExcept(p.id, block.blockStart, block.blockEnd))
+            .filter(p => !hasExcuseConflict(p.id, block.blockStart, block.blockEnd))
+            .filter(p => !violatesDbyNoOverlap(p.id, block.blockStart, block.blockEnd))
+            .sort((a, b) => {
+              const aUnder = tasraIdSet.has(a.id) && (assignedStandbyDays.get(a.id) || 0) < 28 ? -50 : 0;
+              const bUnder = tasraIdSet.has(b.id) && (assignedStandbyDays.get(b.id) || 0) < 28 ? -50 : 0;
+              if (aUnder !== bUnder) return aUnder - bUnder;
+              return (assignedStandbyDays.get(a.id) || 0) - (assignedStandbyDays.get(b.id) || 0);
+            })[0];
+          if (fallback) {
+            markRange(fallback.id, block.blockStart, block.blockEnd, 'STANDBY_ANKARA');
+            assignments.push({
+              id: crypto.randomUUID(),
+              personnelId: fallback.id,
+              locationId: block.locationId,
+              startDate: block.blockStart,
+              endDate: block.blockEnd,
+              type: 'GOREV',
+              note: `${block.locationName} (Ankara İçi 7 Gün)`,
+            });
+            const sbLen = diffDaysInclusive(block.blockStart, block.blockEnd);
+            assignedStandbyDays.set(fallback.id, (assignedStandbyDays.get(fallback.id) || 0) + sbLen);
+          }
+        }
+      }
+    }
+
+    // Pass B: Koşul 2 Taşra pilotlarında >=12 günlük ardışık Ankara Mesai bloklarını
+    // mevcut bir bekleme haftasını merkez pilotla takas ederek 7G'lik parçalara böl
+    if (isKosul2RegionalMode && personnelType === 'Pilot') {
+      const getFreeStreaks = (personId: string): Array<{ start: string; end: string; len: number }> => {
+        const pMap = occupancy.get(personId);
+        const streaks: Array<{ start: string; end: string; len: number }> = [];
+        let curStart: string | null = null;
+        let curEnd: string | null = null;
+        let curLen = 0;
+        for (const d of seasonDutyDaysList) {
+          if (!pMap?.has(d)) {
+            if (!curStart) curStart = d;
+            curEnd = d;
+            curLen += 1;
+          } else {
+            if (curStart && curEnd && curLen > 0) streaks.push({ start: curStart, end: curEnd, len: curLen });
+            curStart = null;
+            curEnd = null;
+            curLen = 0;
+          }
+        }
+        if (curStart && curEnd && curLen > 0) streaks.push({ start: curStart, end: curEnd, len: curLen });
+        return streaks;
+      };
+      const localFreeStreakAround = (
+        personId: string,
+        targetStart: string,
+        targetEnd: string,
+        alsoClearStart?: string,
+        alsoClearEnd?: string
+      ): number => {
+        const pMap = occupancy.get(personId);
+        let len = diffDaysInclusive(targetStart, targetEnd);
+        for (let i = 1; i <= 30; i++) {
+          const d = addDays(targetStart, -i);
+          if (d < firstDutyStart) break;
+          const cleared = alsoClearStart && alsoClearEnd && d >= alsoClearStart && d <= alsoClearEnd;
+          if (!pMap?.has(d) || cleared) len += 1;
+          else break;
+        }
+        for (let i = 1; i <= 30; i++) {
+          const d = addDays(targetEnd, i);
+          if (d > seasonEnd) break;
+          const cleared = alsoClearStart && alsoClearEnd && d >= alsoClearStart && d <= alsoClearEnd;
+          if (!pMap?.has(d) || cleared) len += 1;
+          else break;
+        }
+        return len;
+      };
+
+      for (const tPerson of bell429StandbyPool.filter(p => tasraIdSet.has(p.id))) {
+        for (let iter = 0; iter < 4; iter++) {
+          const longStreak = getFreeStreaks(tPerson.id).find(s => s.len >= 12);
+          if (!longStreak) break;
+
+          const tStandbys = assignments.filter(
+            a => a.personnelId === tPerson.id && a.type === 'GOREV' && a.locationId && standbyLocationIds.has(a.locationId)
+          );
+          const candidateGapAssignments = assignments
+            .filter(
+              a =>
+                a.type === 'GOREV' &&
+                a.locationId &&
+                standbyLocationIds.has(a.locationId) &&
+                a.personnelId !== tPerson.id &&
+                a.startDate >= longStreak.start &&
+                a.endDate <= longStreak.end
+            )
+            // Prefer swapping with non-Taşra pilots first
+            .sort((a, b) => Number(tasraIdSet.has(a.personnelId)) - Number(tasraIdSet.has(b.personnelId)));
+
+          let swapped = false;
+          for (const aGap of candidateGapAssignments) {
+            if (hasExcuseConflict(tPerson.id, aGap.startDate, aGap.endDate)) continue;
+            if (violatesDbyNoOverlap(tPerson.id, aGap.startDate, aGap.endDate)) continue;
+            const mPerson = bell429StandbyPool.find(p => p.id === aGap.personnelId);
+            if (!mPerson) continue;
+            const mIsTasra = tasraIdSet.has(mPerson.id);
+
+            for (const aOld of tStandbys) {
+              if (tasraHasAdjacentStandby(tPerson.id, aGap.startDate, aGap.endDate, aOld.id)) continue;
+              if (localFreeStreakAround(tPerson.id, aOld.startDate, aOld.endDate, aOld.startDate, aOld.endDate) >= 12) continue;
+              if (!isPersonFreeExcept(mPerson.id, aOld.startDate, aOld.endDate)) continue;
+              if (hasExcuseConflict(mPerson.id, aOld.startDate, aOld.endDate)) continue;
+              if (violatesDbyNoOverlap(mPerson.id, aOld.startDate, aOld.endDate)) continue;
+              if (mIsTasra) {
+                if (tasraHasAdjacentStandby(mPerson.id, aOld.startDate, aOld.endDate, aGap.id)) continue;
+                if (localFreeStreakAround(mPerson.id, aGap.startDate, aGap.endDate, aGap.startDate, aGap.endDate) >= 12) continue;
+              }
+
+              // Perform swap cleanly
+              clearRangeOccupancy(tPerson.id, aOld.startDate, aOld.endDate);
+              clearRangeOccupancy(mPerson.id, aGap.startDate, aGap.endDate);
+              markRange(tPerson.id, aGap.startDate, aGap.endDate, 'STANDBY_ANKARA');
+              markRange(mPerson.id, aOld.startDate, aOld.endDate, 'STANDBY_ANKARA');
+              aOld.personnelId = mPerson.id;
+              aGap.personnelId = tPerson.id;
+              swapped = true;
+              break;
+            }
+            if (swapped) break;
+          }
+          if (!swapped) break;
+        }
+      }
+
+      // Pass C: 28G altında kalan Taşra pilotu varsa, en yüksek beklemeli merkez pilotundan müsait ve ardışık olmayan 1 hafta devral
+      for (const tPerson of bell429StandbyPool.filter(p => tasraIdSet.has(p.id))) {
+        for (let iter = 0; iter < 4; iter++) {
+          const curSb = assignedStandbyDays.get(tPerson.id) || 0;
+          if (curSb >= 28) break;
+          const donorAssignments = assignments
+            .filter(
+              a =>
+                a.type === 'GOREV' &&
+                a.locationId &&
+                standbyLocationIds.has(a.locationId) &&
+                !tasraIdSet.has(a.personnelId)
+            )
+            .sort((a, b) => (assignedStandbyDays.get(b.personnelId) || 0) - (assignedStandbyDays.get(a.personnelId) || 0));
+
+          let took = false;
+          for (const aDon of donorAssignments) {
+            const len = diffDaysInclusive(aDon.startDate, aDon.endDate);
+            if (curSb + len > 28) continue;
+            if (!isPersonFreeExcept(tPerson.id, aDon.startDate, aDon.endDate)) continue;
+            if (hasExcuseConflict(tPerson.id, aDon.startDate, aDon.endDate)) continue;
+            if (violatesDbyNoOverlap(tPerson.id, aDon.startDate, aDon.endDate)) continue;
+            if (tasraHasAdjacentStandby(tPerson.id, aDon.startDate, aDon.endDate)) continue;
+            const dPersonId = aDon.personnelId;
+            if ((assignedStandbyDays.get(dPersonId) || 0) - len < 21) continue;
+
+            clearRangeOccupancy(dPersonId, aDon.startDate, aDon.endDate);
+            markRange(tPerson.id, aDon.startDate, aDon.endDate, 'STANDBY_ANKARA');
+            aDon.personnelId = tPerson.id;
+            assignedStandbyDays.set(dPersonId, Math.max(0, (assignedStandbyDays.get(dPersonId) || 0) - len));
+            assignedStandbyDays.set(tPerson.id, curSb + len);
+            took = true;
+            break;
+          }
+          if (!took) {
+            // If a free week is blocked by an adjacent own standby week, try sliding that adjacent standby week by 1 week via a swap
+            const tStandbys = assignments.filter(
+              a =>
+                a.personnelId === tPerson.id &&
+                a.type === 'GOREV' &&
+                a.locationId &&
+                standbyLocationIds.has(a.locationId)
+            );
+            slideLoop: for (const aDon of donorAssignments) {
+              const len = diffDaysInclusive(aDon.startDate, aDon.endDate);
+              if (curSb + len > 28) continue;
+              if (!isPersonFreeExcept(tPerson.id, aDon.startDate, aDon.endDate)) continue;
+              if (hasExcuseConflict(tPerson.id, aDon.startDate, aDon.endDate)) continue;
+              if (violatesDbyNoOverlap(tPerson.id, aDon.startDate, aDon.endDate)) continue;
+              const dPersonId = aDon.personnelId;
+              if ((assignedStandbyDays.get(dPersonId) || 0) - len < 21) continue;
+
+              // Find the single own standby week adjacent to aDon
+              const adjacentOwn = tStandbys.filter(ts => {
+                const gapAfter = Math.round((parseDateUTC(aDon.startDate).getTime() - parseDateUTC(ts.endDate).getTime()) / 86400000) - 1;
+                const gapBefore = Math.round((parseDateUTC(ts.startDate).getTime() - parseDateUTC(aDon.endDate).getTime()) / 86400000) - 1;
+                return (gapAfter >= 0 && gapAfter < 7) || (gapBefore >= 0 && gapBefore < 7);
+              });
+              if (adjacentOwn.length !== 1) continue;
+              const aOwn = adjacentOwn[0];
+              if (tasraHasAdjacentStandby(tPerson.id, aDon.startDate, aDon.endDate, aOwn.id)) continue;
+
+              // Try swapping aOwn with another non-Taşra pilot's week aSlide where tPerson is free
+              const slideTargets = assignments.filter(
+                a =>
+                  a.type === 'GOREV' &&
+                  a.locationId &&
+                  standbyLocationIds.has(a.locationId) &&
+                  !tasraIdSet.has(a.personnelId) &&
+                  a.id !== aDon.id &&
+                  isPersonFreeExcept(tPerson.id, a.startDate, a.endDate) &&
+                  !hasExcuseConflict(tPerson.id, a.startDate, a.endDate) &&
+                  !violatesDbyNoOverlap(tPerson.id, a.startDate, a.endDate) &&
+                  isPersonFreeExcept(a.personnelId, aOwn.startDate, aOwn.endDate) &&
+                  !hasExcuseConflict(a.personnelId, aOwn.startDate, aOwn.endDate) &&
+                  !violatesDbyNoOverlap(a.personnelId, aOwn.startDate, aOwn.endDate)
+              );
+              for (const aSlide of slideTargets) {
+                // Verify aSlide is non-adjacent to both aDon and all other tStandbys (excluding aOwn)
+                const gapToDon1 = Math.round((parseDateUTC(aSlide.startDate).getTime() - parseDateUTC(aDon.endDate).getTime()) / 86400000) - 1;
+                const gapToDon2 = Math.round((parseDateUTC(aDon.startDate).getTime() - parseDateUTC(aSlide.endDate).getTime()) / 86400000) - 1;
+                if ((gapToDon1 >= -len && gapToDon1 < 7 && aSlide.startDate >= aDon.startDate) ||
+                    (gapToDon2 >= -len && gapToDon2 < 7 && aDon.startDate >= aSlide.startDate)) {
+                  continue;
+                }
+                if (tasraHasAdjacentStandby(tPerson.id, aSlide.startDate, aSlide.endDate, aOwn.id)) continue;
+
+                const sPersonId = aSlide.personnelId;
+                clearRangeOccupancy(tPerson.id, aOwn.startDate, aOwn.endDate);
+                clearRangeOccupancy(sPersonId, aSlide.startDate, aSlide.endDate);
+                markRange(sPersonId, aOwn.startDate, aOwn.endDate, 'STANDBY_ANKARA');
+                markRange(tPerson.id, aSlide.startDate, aSlide.endDate, 'STANDBY_ANKARA');
+                aOwn.personnelId = sPersonId;
+                aSlide.personnelId = tPerson.id;
+
+                clearRangeOccupancy(dPersonId, aDon.startDate, aDon.endDate);
+                markRange(tPerson.id, aDon.startDate, aDon.endDate, 'STANDBY_ANKARA');
+                aDon.personnelId = tPerson.id;
+                assignedStandbyDays.set(dPersonId, Math.max(0, (assignedStandbyDays.get(dPersonId) || 0) - len));
+                assignedStandbyDays.set(tPerson.id, curSb + len);
+                took = true;
+                break slideLoop;
+              }
+            }
+          }
+          if (!took) break;
+        }
+      }
+    }
+
+    // Pass D: Fair 7-day Ankara Mesai break equalization across non-Taşra personnel within each fleet unit.
+    // Ensures nobody is stuck with 0 breaks of >=7G while same-unit colleagues have multiple >=7G breaks,
+    // by reassigning a 7G Ankara Bekleme week to a free colleague who retains >=1 break of >=7G.
+    {
+      const allSeasonDates = dateRange(seasonStart, seasonEnd);
+      const countLongMesaiStreaks = (
+        personId: string,
+        minLen = 7
+      ): { count: number; totalDays: number; maxLen: number } => {
+        const pMap = occupancy.get(personId);
+        let run = 0;
+        let count = 0;
+        let totalDays = 0;
+        let maxLen = 0;
+        for (const d of allSeasonDates) {
+          if (!pMap?.has(d)) {
+            run += 1;
+          } else {
+            if (run >= minLen) {
+              count += 1;
+              totalDays += run;
+              if (run > maxLen) maxLen = run;
+            }
+            run = 0;
+          }
+        }
+        if (run >= minLen) {
+          count += 1;
+          totalDays += run;
+          if (run > maxLen) maxLen = run;
+        }
+        return { count, totalDays, maxLen };
+      };
+
+      const isFairnessTransferSafe = (
+        fromId: string,
+        toId: string,
+        start: string,
+        end: string
+      ): boolean => {
+        const fromP = personById.get(fromId);
+        const toP = personById.get(toId);
+        if (!fromP || !toP) return false;
+        if (tasraIdSet.has(fromId) || tasraIdSet.has(toId)) return false;
+        if (studentPilotIdSet.has(toId)) return false;
+        if (department === 'TÜMÜ' && resolvePersonnelUnit(fromP) !== resolvePersonnelUnit(toP)) {
+          return false;
+        }
+        if (!isPersonFreeExcept(toId, start, end)) return false;
+        if (hasExcuseConflict(toId, start, end)) return false;
+        if (violatesDbyNoOverlap(toId, start, end)) return false;
+        return true;
+      };
+
+      // Stage 1: Eliminate zero-7G non-Taşra personnel whenever a same-unit non-Taşra colleague
+      // with >=2 breaks (or >=14G mesai streak) can absorb 1 standby week.
+      for (let iter = 0; iter < 40; iter++) {
+        let moved = false;
+        const zeroList = personnel
+          .filter(
+            p =>
+              !tasraIdSet.has(p.id) &&
+              !studentPilotIdSet.has(p.id) &&
+              (assignedStandbyDays.get(p.id) || 0) >= 7
+          )
+          .map(p => ({
+            p,
+            st: countLongMesaiStreaks(p.id, 7),
+            sb: assignedStandbyDays.get(p.id) || 0,
+          }))
+          .filter(x => x.st.count === 0)
+          .sort((a, b) => b.sb - a.sb);
+
+        if (zeroList.length === 0) break;
+
+        for (const needy of zeroList) {
+          const needyStandbys = assignments
+            .filter(
+              a =>
+                a.personnelId === needy.p.id &&
+                a.type === 'GOREV' &&
+                !a.isFixed &&
+                a.locationId &&
+                standbyLocationIds.has(a.locationId)
+            )
+            .sort(
+              (a, b) =>
+                diffDaysInclusive(b.startDate, b.endDate) -
+                diffDaysInclusive(a.startDate, a.endDate)
+            );
+
+          const recipients = personnel
+            .filter(
+              p =>
+                p.id !== needy.p.id &&
+                !tasraIdSet.has(p.id) &&
+                !studentPilotIdSet.has(p.id) &&
+                (department !== 'TÜMÜ' || resolvePersonnelUnit(p) === resolvePersonnelUnit(needy.p))
+            )
+            .map(p => ({
+              p,
+              st: countLongMesaiStreaks(p.id, 7),
+              sb: assignedStandbyDays.get(p.id) || 0,
+              isDby: dbyIdSet.has(p.id),
+            }))
+            .filter(x => x.st.count >= 2 || x.st.maxLen >= 14)
+            .sort((a, b) => {
+              const aDbyOver = a.isDby && a.sb >= 42 ? 1 : 0;
+              const bDbyOver = b.isDby && b.sb >= 42 ? 1 : 0;
+              if (aDbyOver !== bDbyOver) return aDbyOver - bDbyOver;
+              if (b.st.count !== a.st.count) return b.st.count - a.st.count;
+              if (b.st.totalDays !== a.st.totalDays) return b.st.totalDays - a.st.totalDays;
+              return a.sb - b.sb;
+            });
+
+          for (const rec of recipients) {
+            if (moved) break;
+            for (const sbWeek of needyStandbys) {
+              const len = diffDaysInclusive(sbWeek.startDate, sbWeek.endDate);
+              if (len < 7) continue;
+              if (!isFairnessTransferSafe(needy.p.id, rec.p.id, sbWeek.startDate, sbWeek.endDate)) {
+                continue;
+              }
+              clearRangeOccupancy(needy.p.id, sbWeek.startDate, sbWeek.endDate);
+              markRange(rec.p.id, sbWeek.startDate, sbWeek.endDate, 'STANDBY_ANKARA');
+
+              const needyAfter = countLongMesaiStreaks(needy.p.id, 7);
+              const recAfter = countLongMesaiStreaks(rec.p.id, 7);
+
+              if (needyAfter.count >= 1 && recAfter.count >= 1) {
+                sbWeek.personnelId = rec.p.id;
+                assignedStandbyDays.set(
+                  needy.p.id,
+                  Math.max(0, (assignedStandbyDays.get(needy.p.id) || 0) - len)
+                );
+                assignedStandbyDays.set(rec.p.id, (assignedStandbyDays.get(rec.p.id) || 0) + len);
+                moved = true;
+                break;
+              }
+              clearRangeOccupancy(rec.p.id, sbWeek.startDate, sbWeek.endDate);
+              markRange(needy.p.id, sbWeek.startDate, sbWeek.endDate, 'STANDBY_ANKARA');
+            }
+          }
+          if (moved) break;
+        }
+        if (!moved) break;
+      }
+
+      // Stage 2: Smooth extreme >=7G break disparities among non-Taşra same-unit personnel
+      // (difference >= 3 breaks and recipient stays >= low's new count).
+      for (let iter = 0; iter < 20; iter++) {
+        let moved = false;
+        const unitGroups = new Map<string, Personnel[]>();
+        for (const p of personnel) {
+          if (tasraIdSet.has(p.id) || studentPilotIdSet.has(p.id)) continue;
+          const u = department === 'TÜMÜ' ? resolvePersonnelUnit(p) : department;
+          if (!unitGroups.has(u)) unitGroups.set(u, []);
+          unitGroups.get(u)!.push(p);
+        }
+
+        for (const group of unitGroups.values()) {
+          const stats = group
+            .map(p => ({
+              p,
+              st: countLongMesaiStreaks(p.id, 7),
+              sb: assignedStandbyDays.get(p.id) || 0,
+            }))
+            .sort((a, b) => a.st.count - b.st.count || b.sb - a.sb);
+          if (stats.length < 2) continue;
+
+          const low = stats[0];
+          if (low.sb < 7) continue;
+          const needyStandbys = assignments
+            .filter(
+              a =>
+                a.personnelId === low.p.id &&
+                a.type === 'GOREV' &&
+                !a.isFixed &&
+                a.locationId &&
+                standbyLocationIds.has(a.locationId)
+            )
+            .sort(
+              (a, b) =>
+                diffDaysInclusive(b.startDate, b.endDate) -
+                diffDaysInclusive(a.startDate, a.endDate)
+            );
+
+          for (let hi = stats.length - 1; hi > 0 && !moved; hi--) {
+            const high = stats[hi];
+            if (high.st.count - low.st.count < 3) break;
+            if (dbyIdSet.has(high.p.id) && high.sb >= 42) continue;
+
+            for (const sbWeek of needyStandbys) {
+              const len = diffDaysInclusive(sbWeek.startDate, sbWeek.endDate);
+              if (len < 7) continue;
+              if (!isFairnessTransferSafe(low.p.id, high.p.id, sbWeek.startDate, sbWeek.endDate)) {
+                continue;
+              }
+              clearRangeOccupancy(low.p.id, sbWeek.startDate, sbWeek.endDate);
+              markRange(high.p.id, sbWeek.startDate, sbWeek.endDate, 'STANDBY_ANKARA');
+
+              const lowAfter = countLongMesaiStreaks(low.p.id, 7);
+              const highAfter = countLongMesaiStreaks(high.p.id, 7);
+
+              if (lowAfter.count > low.st.count && highAfter.count >= lowAfter.count) {
+                sbWeek.personnelId = high.p.id;
+                assignedStandbyDays.set(
+                  low.p.id,
+                  Math.max(0, (assignedStandbyDays.get(low.p.id) || 0) - len)
+                );
+                assignedStandbyDays.set(high.p.id, (assignedStandbyDays.get(high.p.id) || 0) + len);
+                moved = true;
+                break;
+              }
+              clearRangeOccupancy(high.p.id, sbWeek.startDate, sbWeek.endDate);
+              markRange(low.p.id, sbWeek.startDate, sbWeek.endDate, 'STANDBY_ANKARA');
+            }
+          }
+          if (moved) break;
+        }
+        if (!moved) break;
       }
     }
   }

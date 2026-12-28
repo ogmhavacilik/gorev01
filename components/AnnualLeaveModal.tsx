@@ -145,9 +145,9 @@ export const AnnualLeaveModal: React.FC<AnnualLeaveModalProps> = ({
               </h2>
               <p className="text-xs text-slate-300 mt-0.5 leading-relaxed">
                 {department === 'TÜMÜ' ? 'Tüm Birimler' : department} · {personnelType} rotasyonu
-                tamamlandı. Haftada ardışık 4 günden az (1–3 gün) Ankara mesaisinin kaldığı
-                haftalar, her personel için periyotlar halinde tahmini yıllık izin kullanılabilir
-                tarih aralıkları olarak çıkarılmıştır.
+                tamamlandı. Görev, Ankara bekleme ve FMİ haricinde takvimde kalan tüm kesintisiz
+                Ankara mesai boşlukları (2, 3, 4, 5, 6, 7+ gün; Koşul 2 taşra personelinin 2×7G Ankara
+                mesaileri dahil) yıllık izin kullanılabilir tarih aralıkları olarak listelenmiştir.
               </p>
             </div>
           </div>
@@ -328,7 +328,7 @@ export const AnnualLeaveModal: React.FC<AnnualLeaveModalProps> = ({
                     <td className="py-2.5 px-3 align-top">
                       {plan.estimatedLeavePeriods.length === 0 ? (
                         <span className="text-slate-400 italic">
-                          Ardışık 4 günden az mesai bulunan hafta tespit edilmedi.
+                          En az 2 günlük kesintisiz Ankara mesai boşluğu tespit edilmedi.
                         </span>
                       ) : (
                         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
@@ -367,8 +367,8 @@ export const AnnualLeaveModal: React.FC<AnnualLeaveModalProps> = ({
         {/* Footer */}
         <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="text-[11px] text-slate-500">
-            Yeşil kutular amirlik normuyla çakışmayan haftaları, sarı kutular aynı amirlikte diğer
-            üyelerle koordineli kullanılması gereken haftaları gösterir. Bu liste indirilen Excel
+            Yeşil kutular amirlik normuyla çakışmayan aralıkları, sarı kutular aynı amirlikte diğer
+            üyelerle koordineli kullanılması gereken aralıkları gösterir. Bu liste indirilen Excel
             raporunda <strong className="text-slate-700">"Yıllık İzin Kullanım"</strong> sayfasına
             eklenir.
           </div>

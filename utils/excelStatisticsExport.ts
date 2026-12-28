@@ -27,7 +27,7 @@ import { buildAnnualLeavePlans } from './annualLeavePlanner';
 import {
   buildDateList,
   buildPersonDayStatusMap,
-  detectAutoLeaveWeeks,
+  detectAnkaraMesaiLeavePeriods,
   evaluateAmirlikCompliance,
   formatTrDateShort,
 } from './rosterAnalytics';
@@ -3215,7 +3215,7 @@ export const buildStatisticsWorkbookBuffer = async ({
       'FMİ (G)',
       'Ankara Mesai (G)',
       'Toplam Ankara (G)',
-      'İzin Varsayılan Hafta',
+      'Yıllık İzin Aralığı',
       'Mazeret Tarihleri',
     ];
     detailHeaders.forEach((h, i) => {
@@ -3253,7 +3253,7 @@ export const buildStatisticsWorkbookBuffer = async ({
       });
       const leaveWeeks =
         conditions?.autoDetectLeaveWeeks !== false
-          ? detectAutoLeaveWeeks(p.id, effectiveRawAssignments, locations, amirlikDateList)
+          ? detectAnkaraMesaiLeavePeriods(p.id, effectiveRawAssignments, locations, amirlikDateList, 2)
           : [];
       const excuses = getPersonExcuses(p);
       const excText =
@@ -3277,7 +3277,7 @@ export const buildStatisticsWorkbookBuffer = async ({
         fmiDaysCount,
         mesaiDays,
         standbyDays + mesaiDays,
-        leaveWeeks.length > 0 ? `${leaveWeeks.length} Hafta` : '—',
+        leaveWeeks.length > 0 ? `${leaveWeeks.length} Aralık` : '—',
         excText,
       ];
       vals.forEach((v, i) => {
@@ -3350,7 +3350,7 @@ export const buildStatisticsWorkbookBuffer = async ({
       // Subtitle Row 2
       wsLeave.mergeCells(2, 1, 2, totalLeaveCols);
       const lSub = wsLeave.getCell(2, 1);
-      lSub.value = `Dönem: ${seasonRangeLabel}  |  Kural: Görev planlaması tamamlandıktan sonra haftada ardışık 4 günden az (1–3 gün) Ankara mesaisinin kaldığı Pazartesi–Pazar haftaları tahmini yıllık izin kullanılabilir periyotlar olarak listelenmiştir.`;
+      lSub.value = `Dönem: ${seasonRangeLabel}  |  Kural: Görev, Ankara bekleme ve FMİ haricinde takvimde kalan tüm kesintisiz Ankara mesai boşlukları (2, 3, 4, 5, 6, 7+ gün; Koşul 2 taşra personelinin 2×7G Ankara mesaileri dahil) yıllık izin kullanılabilir periyotlar olarak listelenmiştir.`;
       lSub.font = { name: 'Calibri', italic: true, size: 9.5, color: { argb: 'FF334155' } };
       lSub.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFECFDF5' } };
       lSub.alignment = { vertical: 'middle', horizontal: 'left', indent: 1, wrapText: true };
@@ -3408,7 +3408,7 @@ export const buildStatisticsWorkbookBuffer = async ({
             ? plan.estimatedLeavePeriods
                 .map(per => `${per.periodNo}. Periyot: ${per.statementText}`)
                 .join(' | ')
-            : 'Ardışık 4 günden az mesai haftası yok';
+            : 'En az 2 günlük kesintisiz Ankara mesai boşluğu yok';
 
         const fixedVals: Array<string | number> = [
           pIdx + 1,

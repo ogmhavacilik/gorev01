@@ -26,6 +26,7 @@ export interface ApproxPersonDayBreakdown {
   standbyDays: number;
   fmiDays: number;
   hasStandby: boolean;
+  isKosul2Tasra?: boolean;
 }
 
 export interface ApproxPoolSummary {
@@ -127,21 +128,97 @@ export const estimateApproxMasterPoolBreakdown = ({
 
     const isBellGroup =
       groupKey === 'Bell-429' || (department === 'Bell-429' && groupKey !== 'AT-802' && groupKey !== 'T-70');
+    const isKosul2Mode = conditions.bell429PilotConditionMode === 'KOSUL_2';
     const dailySbSlots = isBellGroup
       ? standbyLocs.reduce((sum, l) => sum + getLocDailySlots(l), 0)
       : 0;
     const totalSbManDays = dailySbSlots * totalSeasonDays;
     const hasStandby = isBellGroup && totalSbManDays > 0;
 
-    // 1) Görev ve FMI gün tahmini (Katsayıya birebir duyarlı)
+    // 1) Görev ve FMI gün tahmini (Koşul 2 Bell-429 Taşra özel hesabı + diğerleri katsayıya birebir duyarlı)
     const preliminary = new Map<
       string,
-      { dutyDays: number; fmiDays: number; spareDays: number; factor: number }
+      { dutyDays: number; fmiDays: number; spareDays: number; factor: number; isKosul2Tasra: boolean }
     >();
+
+    const kosul2TasraIds = new Set<string>();
+    let totalKosul2TasraDuty = 0;
+
+    const tasraStandbyTarget = Math.min(totalSeasonDays, 28);
+    const tasraBaseMesaiQuota = Math.min(Math.max(0, totalSeasonDays - tasraStandbyTarget), 14);
+    const tasraCyclePool = Math.max(0, totalSeasonDays - tasraStandbyTarget - tasraBaseMesaiQuota);
+    const postFmiGap =
+      conditions.requireAnkaraAfterFmi !== false
+        ? Math.max(2, Number(conditions.minAnkaraDaysAfterFmi) || 1)
+        : 0;
+    const tasraCycleLen = Math.max(1, rotationDays + fmiPerRotation + postFmiGap);
 
     groupPersonnel.forEach(p => {
       const factor = Math.max(0, Number(p.workloadFactor) || 0);
-      const rawDuty = unitStats.targetsByPersonId[p.id] ?? 0;
+      const hasManualTarget =
+        typeof p.targetDutyDays === 'number' && !isNaN(p.targetDutyDays) && p.targetDutyDays >= 0;
+      const isTasraKosul2 =
+        isBellGroup &&
+        isKosul2Mode &&
+        isPersonnelTasra(p) &&
+        p.role !== 'Öğrenci Pilot' &&
+        !hasManualTarget &&
+        factor > 0;
+
+      if (isTasraKosul2) {
+        kosul2TasraIds.add(p.id);
+        const dutyDays = Math.min(
+          tasraCyclePool,
+          Math.max(0, Math.round(tasraCyclePool * (rotationDays / tasraCycleLen)))
+        );
+        const rawFmi =
+          dutyDays > 0 && fmiPerRotation > 0
+            ? Math.round((dutyDays / rotationDays) * fmiPerRotation)
+            : 0;
+        const fmiDays = Math.min(Math.max(0, tasraCyclePool - dutyDays), rawFmi);
+        const spareDays = Math.max(0, totalSeasonDays - dutyDays - fmiDays);
+        totalKosul2TasraDuty += dutyDays;
+        preliminary.set(p.id, { dutyDays, fmiDays, spareDays, factor, isKosul2Tasra: true });
+      }
+    });
+
+    // Koşul 2 Taşra personeli kendi görev günlerini aldıktan sonra kalan saha günlerini Merkez havuza dağıt
+    const totalFieldDailySlots = effectiveFieldLocs.reduce((sum, l) => sum + getLocDailySlots(l), 0);
+    const totalFieldManDays = totalFieldDailySlots * totalSeasonDays;
+    let remainingFieldManDays = Math.max(0, totalFieldManDays - totalKosul2TasraDuty);
+    const merkezDynamicMembers: Personnel[] = [];
+    let merkezDynamicFactorSum = 0;
+
+    if (kosul2TasraIds.size > 0) {
+      groupPersonnel.forEach(p => {
+        if (kosul2TasraIds.has(p.id)) return;
+        const hasManualTarget =
+          typeof p.targetDutyDays === 'number' && !isNaN(p.targetDutyDays) && p.targetDutyDays >= 0;
+        const factor = Math.max(0, Number(p.workloadFactor) || 0);
+        if (hasManualTarget) {
+          remainingFieldManDays = Math.max(0, remainingFieldManDays - Math.max(0, p.targetDutyDays!));
+        } else if (p.role !== 'Öğrenci Pilot' && factor > 0) {
+          merkezDynamicMembers.push(p);
+          merkezDynamicFactorSum += factor;
+        }
+      });
+    }
+
+    groupPersonnel.forEach(p => {
+      if (kosul2TasraIds.has(p.id)) return;
+      const factor = Math.max(0, Number(p.workloadFactor) || 0);
+      const hasManualTarget =
+        typeof p.targetDutyDays === 'number' && !isNaN(p.targetDutyDays) && p.targetDutyDays >= 0;
+      let rawDuty = unitStats.targetsByPersonId[p.id] ?? 0;
+      if (kosul2TasraIds.size > 0) {
+        if (hasManualTarget) {
+          rawDuty = Math.max(0, p.targetDutyDays!);
+        } else if (p.role === 'Öğrenci Pilot' || factor <= 0 || merkezDynamicFactorSum <= 0) {
+          rawDuty = 0;
+        } else {
+          rawDuty = (remainingFieldManDays * factor) / merkezDynamicFactorSum;
+        }
+      }
       const dutyDays = Math.min(totalSeasonDays, Math.max(0, Math.round(rawDuty)));
       const rawFmi =
         dutyDays > 0 && fmiPerRotation > 0
@@ -149,7 +226,7 @@ export const estimateApproxMasterPoolBreakdown = ({
           : 0;
       const fmiDays = Math.min(Math.max(0, totalSeasonDays - dutyDays), rawFmi);
       const spareDays = Math.max(0, totalSeasonDays - dutyDays - fmiDays);
-      preliminary.set(p.id, { dutyDays, fmiDays, spareDays, factor });
+      preliminary.set(p.id, { dutyDays, fmiDays, spareDays, factor, isKosul2Tasra: false });
     });
 
     // 2) Bell-429 Ankara Bekleme dağılımı (Taşra sabit 28G, Merkez kalan bekleme havuzundan)
@@ -182,7 +259,6 @@ export const estimateApproxMasterPoolBreakdown = ({
       merkezEligible.forEach(p => {
         const spare = preliminary.get(p.id)!.spareDays;
         const share = weightSum > 0 ? Math.round((remainingSb * weightOf(p)) / weightSum) : 0;
-        // Ankara mesai için tamamen sıfırlamadan makul bekleme payı uygula
         const alloc = Math.min(spare, Math.max(0, share));
         standbyById.set(p.id, alloc);
       });
@@ -205,6 +281,7 @@ export const estimateApproxMasterPoolBreakdown = ({
         standbyDays,
         fmiDays: pre.fmiDays,
         hasStandby,
+        isKosul2Tasra: pre.isKosul2Tasra,
       };
     });
   });

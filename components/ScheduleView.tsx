@@ -41,7 +41,7 @@ import {
   resolveLocationFleetUnit,
   resolvePersonnelUnit,
 } from '../constants/planningConfig';
-import { detectAutoLeaveWeeks } from '../utils/rosterAnalytics';
+import { detectAnkaraMesaiLeavePeriods } from '../utils/rosterAnalytics';
 import { buildWeeklyPlanRows } from '../utils/weeklyPlanBuilder';
 import DutySwapModal, { SwapPlanPayload } from './DutySwapModal';
 
@@ -254,7 +254,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
     const map = new Map<string, number>();
     if (conditions.autoDetectLeaveWeeks === false) return map;
     personnel.forEach(p => {
-      const wks = detectAutoLeaveWeeks(p.id, assignments, locations, allDates);
+      const wks = detectAnkaraMesaiLeavePeriods(p.id, assignments, locations, allDates, 2);
       if (wks.length > 0) map.set(p.id, wks.length);
     });
     return map;
@@ -936,10 +936,10 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                           )}
                           {leaveCount > 0 && (
                             <span
-                              title={`Ardışık 4 günden az Ankara mesaisi tespit edilen ${leaveCount} hafta (İzin Varsayılan Hafta)`}
+                              title={`Görev, bekleme ve FMİ dışında tespit edilen ${leaveCount} kesintisiz Ankara mesai (izin kullanılabilir) aralığı`}
                               className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200"
                             >
-                              İzin: {leaveCount}H
+                              İzin: {leaveCount}P
                             </span>
                           )}
                           {typeof p.targetDutyDays === 'number' && (

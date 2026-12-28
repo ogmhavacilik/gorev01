@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowUpDown,
   CalendarX,
   Plus,
   Search,
@@ -73,8 +74,52 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
     [personnelType, activeDept]
   );
 
-  // Kesin sıralama: 1) Görev unvanlılar, 2) Bell-429 → T-70 → AT-802
-  const sortedPool = useMemo(() => sortPersonnelMasterPool(personnel), [personnel]);
+  // Sadece liste üyeliği (ilk açılış, ekleme/silme, birim/dosya değişimi) değiştiğinde veya
+  // kullanıcı "Sırala" butonuna bastığında sırala; katsayı/görev/amirlik düzenlerken satır sıçramasın.
+  const [orderedIds, setOrderedIds] = useState<string[]>(() =>
+    sortPersonnelMasterPool(personnel).map(p => p.id)
+  );
+  const personnelIdsSignature = useMemo(
+    () => personnel.map(p => p.id).sort().join('|'),
+    [personnel]
+  );
+  useEffect(() => {
+    setOrderedIds(prev => {
+      const currentIds = new Set(personnel.map(p => p.id));
+      const kept = prev.filter(id => currentIds.has(id));
+      const keptSet = new Set(kept);
+      const added = sortPersonnelMasterPool(personnel.filter(p => !keptSet.has(p.id))).map(
+        p => p.id
+      );
+      if (kept.length === prev.length && added.length === 0) return prev;
+      if (kept.length === 0 || added.length > 1) {
+        return sortPersonnelMasterPool(personnel).map(p => p.id);
+      }
+      return [...kept, ...added];
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [personnelIdsSignature]);
+
+  const handleManualSort = () => {
+    setOrderedIds(sortPersonnelMasterPool(personnel).map(p => p.id));
+  };
+
+  const sortedPool = useMemo(() => {
+    const byId = new Map<string, Personnel>();
+    personnel.forEach(p => byId.set(p.id, p));
+    const ordered: Personnel[] = [];
+    orderedIds.forEach(id => {
+      const p = byId.get(id);
+      if (p) {
+        ordered.push(p);
+        byId.delete(id);
+      }
+    });
+    if (byId.size > 0) {
+      ordered.push(...sortPersonnelMasterPool(Array.from(byId.values())));
+    }
+    return ordered;
+  }, [personnel, orderedIds]);
 
   const filteredPool = useMemo(() => {
     const q = searchQuery.trim().toLocaleLowerCase('tr');
@@ -263,6 +308,15 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
               <option key={a} value={a}>{a}</option>
             ))}
           </select>
+          <button
+            type="button"
+            onClick={handleManualSort}
+            title="Listeyi görev unvanı ve birim sırasına göre yeniden sırala"
+            className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 hover:border-indigo-300 transition-colors flex items-center gap-1"
+          >
+            <ArrowUpDown className="w-3.5 h-3.5 text-slate-500" />
+            Sırala
+          </button>
           {onUpdateSeasonDates && (
             <div className="flex items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2 py-1 text-[11px] text-slate-600">
               <span className="font-semibold text-slate-700">Sezon:</span>
@@ -327,7 +381,12 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
                 <th className="py-2.5 px-3 font-semibold min-w-[175px]">Personel Adı</th>
                 <th className="py-2.5 px-3 font-semibold w-40">Görevi</th>
                 <th className="py-2.5 px-3 font-semibold w-44">Birim Amirliği</th>
-                <th className="py-2.5 px-3 font-semibold w-24 text-center">Katsayı</th>
+                <th className="py-2 px-3 font-semibold min-w-[205px] text-center">
+                  <div>Katsayılar (Düzenlenebilir)</div>
+                  <div className="text-[10px] font-normal text-slate-400">
+                    Görev Katsayısı / Ankara Mesai Katsayısı
+                  </div>
+                </th>
                 <th className="py-2 px-3 font-semibold min-w-[260px] text-center">
                   <div>Hedef Gün (Takribi · {approxSummary.totalSeasonDays}G)</div>
                   <div className="text-[10px] font-normal text-slate-400">
@@ -429,32 +488,81 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
                         ))}
                       </select>
                     </td>
-                    <td className="py-2 px-3 text-center">
-                      <div className="inline-flex items-center gap-1 font-mono text-[11px]">
-                        <input
-                          type="number"
-                          step="0.1"
-                          min="0"
-                          max="2"
-                          disabled={isDby}
-                          value={isDby ? 0.5 : p.workloadFactor}
-                          onChange={e =>
-                            onUpdatePersonField(p.id, 'workloadFactor', Math.max(0, Number(e.target.value) || 0))
-                          }
-                          title="Görev Katsayısı"
-                          className="w-12 px-1 py-0.5 text-center border border-slate-200 rounded bg-white disabled:bg-rose-50 disabled:text-rose-700 disabled:font-bold"
-                        />
-                        <span className="text-slate-300">/</span>
-                        <span className="text-slate-500 font-semibold w-7 text-center">
-                          {(isDby ? 1.5 : p.ankaraFactor).toFixed(1)}
-                        </span>
+                    <td className="py-1.5 px-3">
+                      <div className="flex flex-col gap-1 text-[10.5px]">
+                        <label
+                          className="flex items-center justify-between gap-1.5 cursor-pointer"
+                          title="Görev Katsayısını düzenlemek için tıklayın"
+                        >
+                          <span className="text-slate-600 font-medium whitespace-nowrap">
+                            Görev Katsayısı:
+                          </span>
+                          <input
+                            type="number"
+                            step="0.1"
+                            min="0"
+                            max="2"
+                            value={p.workloadFactor}
+                            onChange={e =>
+                              onUpdatePersonField(
+                                p.id,
+                                'workloadFactor',
+                                e.target.value === '' ? 0 : Math.max(0, Number(e.target.value) || 0)
+                              )
+                            }
+                            aria-label={`${p.name} Görev Katsayısı`}
+                            className={`w-14 px-1.5 py-0.5 text-center font-mono font-semibold border rounded outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500 ${
+                              isDby
+                                ? 'bg-rose-50/70 text-rose-700 border-rose-200'
+                                : 'bg-white text-slate-800 border-slate-200 hover:border-indigo-300'
+                            }`}
+                          />
+                        </label>
+                        <label
+                          className="flex items-center justify-between gap-1.5 cursor-pointer"
+                          title="Ankara Mesai Katsayısını düzenlemek için tıklayın"
+                        >
+                          <span className="text-slate-600 font-medium whitespace-nowrap">
+                            Ankara Mesai Katsayısı:
+                          </span>
+                          <input
+                            type="number"
+                            step="0.1"
+                            min="0"
+                            max="2"
+                            value={p.ankaraFactor}
+                            onChange={e =>
+                              onUpdatePersonField(
+                                p.id,
+                                'ankaraFactor',
+                                e.target.value === '' ? 0 : Math.max(0, Number(e.target.value) || 0)
+                              )
+                            }
+                            aria-label={`${p.name} Ankara Mesai Katsayısı`}
+                            className={`w-14 px-1.5 py-0.5 text-center font-mono font-semibold border rounded outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500 ${
+                              isDby
+                                ? 'bg-rose-50/40 text-rose-700 border-rose-200'
+                                : 'bg-white text-slate-700 border-slate-200 hover:border-sky-300'
+                            }`}
+                          />
+                        </label>
                       </div>
                     </td>
                     <td
                       className="py-1.5 px-3"
-                      title={`Görev katsayısına göre takribi ${approx.totalSeasonDays} gün dağılımı (kesin değildir): ≈${approx.dutyDays}G Görev + ≈${approx.ankaraMesaiDays}G Ankara Mesai + ≈${approx.standbyDays}G Bekleme + ≈${approx.fmiDays}G FMI`}
+                      title={
+                        approx.isKosul2Tasra
+                          ? `Koşul 2 Taşra takribi ${approx.totalSeasonDays} gün dağılımı (kesin değildir): 28G Ankara Bekleme + 14G (2×7G) Ankara Mesai + FMİ dönüşleri; kalan süre kendi taşra görevinde (≈${approx.dutyDays}G Görev + ≈${approx.ankaraMesaiDays}G Ankara Mesai + ≈${approx.standbyDays}G Bekleme + ≈${approx.fmiDays}G FMI)`
+                          : `Görev katsayısına göre takribi ${approx.totalSeasonDays} gün dağılımı (kesin değildir): ≈${approx.dutyDays}G Görev + ≈${approx.ankaraMesaiDays}G Ankara Mesai + ≈${approx.standbyDays}G Bekleme + ≈${approx.fmiDays}G FMI`
+                      }
                     >
-                      <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[10.5px] font-mono tabular-nums bg-slate-50/80 border border-slate-200/80 rounded-md px-2.5 py-1">
+                      <div
+                        className={`grid grid-cols-2 gap-x-3 gap-y-0.5 text-[10.5px] font-mono tabular-nums border rounded-md px-2.5 py-1 ${
+                          approx.isKosul2Tasra
+                            ? 'bg-amber-50/60 border-amber-200/90'
+                            : 'bg-slate-50/80 border-slate-200/80'
+                        }`}
+                      >
                         <div className="flex items-center justify-between gap-1.5">
                           <span className="text-slate-500 font-sans">Görev</span>
                           <strong className="text-indigo-700">≈{approx.dutyDays}G</strong>
@@ -473,6 +581,11 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
                           <span className="text-slate-500 font-sans">FMI</span>
                           <strong className="text-slate-600">≈{approx.fmiDays}G</strong>
                         </div>
+                        {approx.isKosul2Tasra && (
+                          <div className="col-span-2 text-[9.5px] font-sans font-semibold text-amber-800 border-t border-amber-200/70 pt-0.5 mt-0.5 text-center">
+                            Koşul 2 · 28G Bekleme + 14G Mesai + Taşra
+                          </div>
+                        )}
                       </div>
                     </td>
                     <td className="py-2 px-3 text-center">

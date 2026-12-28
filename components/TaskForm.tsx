@@ -236,6 +236,13 @@ const TaskForm: React.FC<ConfigurationFormProps> = ({
             updated.workloadFactor = safeVal;
             updated.ankaraFactor = Number(Math.max(0, Math.min(2, 2.0 - safeVal)).toFixed(1));
           }
+        } else if (field === 'ankaraFactor') {
+          const val = Number(value);
+          if (!isNaN(val)) {
+            const safeVal = Math.max(0, Math.min(2, val));
+            updated.ankaraFactor = safeVal;
+            updated.workloadFactor = Number(Math.max(0, Math.min(2, 2.0 - safeVal)).toFixed(1));
+          }
         }
 
         if (field === 'targetDutyDays') {

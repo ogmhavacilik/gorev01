@@ -27,7 +27,7 @@ import {
 import {
   buildDateList,
   buildPersonDayStatusMap,
-  detectAutoLeaveWeeks,
+  detectAnkaraMesaiLeavePeriods,
   evaluateAmirlikCompliance,
   evaluateDbyNoOverlap,
   evaluateExcuseCompliance,
@@ -108,7 +108,7 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
         totalAnkaraDays: standbyDays + mesaiDays,
         leaveWeeks:
           conditions.autoDetectLeaveWeeks !== false
-            ? detectAutoLeaveWeeks(p.id, assignments, locations, allDates)
+            ? detectAnkaraMesaiLeavePeriods(p.id, assignments, locations, allDates, 2)
             : [],
         excuses: getPersonExcuses(p),
       };
@@ -127,7 +127,7 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
       mesaiDaysCount: number;
     }> = [];
     sortPersonnelMasterPool(personnel).forEach(p => {
-      const wks = detectAutoLeaveWeeks(p.id, assignments, locations, allDates);
+      const wks = detectAnkaraMesaiLeavePeriods(p.id, assignments, locations, allDates, 2);
       wks.forEach(w => {
         entries.push({
           person: p,
@@ -371,20 +371,20 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
           </div>
         )}
 
-        {/* Otomatik İzin Varsayılan Haftalar */}
+        {/* Otomatik Yıllık İzin Aralıkları */}
         <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
           <div className="px-4 py-3 bg-slate-50 border-b border-slate-200">
             <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
               <UserCheck className="w-4 h-4 text-amber-600" />
-              Otomatik Tespit Edilen “İzin Varsayılan Haftalar” ({allAutoLeaveEntries.length})
+              Otomatik Tespit Edilen “Yıllık İzin Kullanılabilir Aralıklar” ({allAutoLeaveEntries.length})
             </h3>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              Bir haftada ardışık olarak 4 günden az (1, 2 veya 3 gün) Ankara mesaisi bulunan haftalar otomatik olarak listelenir.
+              Görev, bekleme ve FMİ haricinde takvimde kalan tüm kesintisiz Ankara mesai boşlukları (2, 3, 4, 5, 6, 7+ gün; Koşul 2 taşra personelinin 2×7G Ankara mesaileri dahil) listelenir.
             </p>
           </div>
           {allAutoLeaveEntries.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500">
-              Ardışık 4 günden az Ankara mesaisi içeren hafta tespit edilmedi.
+              En az 2 günlük kesintisiz Ankara mesai boşluğu tespit edilmedi.
             </div>
           ) : (
             <div className="max-h-72 overflow-y-auto">
@@ -393,7 +393,7 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
                   <tr>
                     <th className="py-2 px-3 font-semibold">Birim</th>
                     <th className="py-2 px-3 font-semibold">Personel</th>
-                    <th className="py-2 px-3 font-semibold">Hafta Aralığı</th>
+                    <th className="py-2 px-3 font-semibold">Mesai Aralığı</th>
                     <th className="py-2 px-3 font-semibold text-center">Ardışık Mesai</th>
                     <th className="py-2 px-3 font-semibold text-center">Etiket</th>
                   </tr>
@@ -411,7 +411,7 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
                       </td>
                       <td className="py-2 px-3 text-center">
                         <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-semibold">
-                          İzin Varsayılan Hafta
+                          Yıllık İzin Aralığı
                         </span>
                       </td>
                     </tr>
@@ -465,7 +465,7 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
           </div>
         </div>
         <div className={`p-3.5 rounded-xl border bg-white ${dbyResult.isCompliant ? 'border-emerald-200' : 'border-red-300'}`}>
-          <div className="text-[11px] font-medium text-slate-500">DBY Çakışma & 0.5 Katsayı</div>
+          <div className="text-[11px] font-medium text-slate-500">DBY Çakışma & Katsayı</div>
           <div className="mt-1 flex items-center gap-1.5 text-sm font-bold text-slate-900">
             {dbyResult.isCompliant ? (
               <><CheckCircle2 className="w-4 h-4 text-emerald-600" /> Çakışma Yok</>
@@ -485,10 +485,10 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
           </div>
         </div>
         <div className="p-3.5 rounded-xl border border-slate-200 bg-white">
-          <div className="text-[11px] font-medium text-slate-500">İzin Varsayılan Haftalar</div>
+          <div className="text-[11px] font-medium text-slate-500">Yıllık İzin Aralıkları</div>
           <div className="mt-1 flex items-center gap-1.5 text-sm font-bold text-slate-900">
             <ShieldCheck className="w-4 h-4 text-indigo-600" />
-            {allAutoLeaveEntries.length} Hafta Tespit Edildi
+            {allAutoLeaveEntries.length} Aralık Tespit Edildi
           </div>
         </div>
       </div>

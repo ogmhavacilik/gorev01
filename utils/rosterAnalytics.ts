@@ -96,9 +96,69 @@ export interface AutoLeaveWeek {
   label: string;
 }
 
+const isNextDayUtc = (prevDate: string, curDate: string): boolean => {
+  const prevMs = Date.parse(`${prevDate}T00:00:00Z`);
+  const curMs = Date.parse(`${curDate}T00:00:00Z`);
+  return Math.round((curMs - prevMs) / 86400000) === 1;
+};
+
 /**
- * Haftada ardışık olarak 4 günden az (1, 2 veya 3 gün) Ankara mesaisinin bulunduğu haftaları
- * otomatik olarak "Personelin İzin Kullandığı Hafta" olarak tespit eder.
+ * Görev, Ankara Bekleme ve FMİ haricinde takvimde personelin Ankara'da geçirdiği
+ * tüm kesintisiz (ardışık) Ankara Mesai boşluklarını (2, 3, 4, 5, 6, 7+ gün fark etmeksizin;
+ * Koşul 2'deki taşra personelinin 2×7G = 14G Ankara mesaileri dahil) yıllık izin kullanılabilir
+ * aralık olarak tespit eder.
+ */
+export const detectAnkaraMesaiLeavePeriods = (
+  personnelId: string,
+  assignments: RosterAssignment[],
+  locations: Location[],
+  allDates: string[],
+  minDays: number = 2
+): AutoLeaveWeek[] => {
+  if (allDates.length === 0) return [];
+  const dayMap = buildPersonDayStatusMap(personnelId, assignments, locations);
+  const sortedDates = [...allDates].sort();
+
+  const periods: AutoLeaveWeek[] = [];
+  let run: string[] = [];
+
+  const flushRun = () => {
+    if (run.length >= minDays) {
+      periods.push({
+        weekStart: run[0],
+        weekEnd: run[run.length - 1],
+        weekIndex: periods.length + 1,
+        mesaiDaysCount: run.length,
+        maxConsecutiveMesai: run.length,
+        dates: [...run],
+        mesaiDates: [...run],
+        label: 'Yıllık İzin Aralığı',
+      });
+    }
+    run = [];
+  };
+
+  for (let i = 0; i < sortedDates.length; i++) {
+    const d = sortedDates[i];
+    const prev = i > 0 ? sortedDates[i - 1] : null;
+    const isConsecutiveDate = prev ? isNextDayUtc(prev, d) : true;
+    const status = dayMap.get(d)?.kind || 'MESAI';
+
+    if (status === 'MESAI') {
+      if (!isConsecutiveDate) flushRun();
+      run.push(d);
+    } else {
+      flushRun();
+    }
+  }
+  flushRun();
+
+  return periods;
+};
+
+/**
+ * Geriye dönük uyumluluk için haftalık tespit yardımcısı.
+ * Birincil mantık olarak tüm kesintisiz Ankara Mesai boşluklarını (2+ gün) döndürür.
  */
 export const detectAutoLeaveWeeks = (
   personnelId: string,
@@ -231,7 +291,7 @@ export const evaluateAmirlikCompliance = (
         fmiDays,
         mesaiDays,
         totalAnkaraDays: standbyDays + mesaiDays,
-        autoLeaveWeeks: detectAutoLeaveWeeks(p.id, assignments, locations, allDates),
+        autoLeaveWeeks: detectAnkaraMesaiLeavePeriods(p.id, assignments, locations, allDates, 2),
         excuses: getPersonExcuses(p),
       };
     });
@@ -280,7 +340,10 @@ export const evaluateDbyNoOverlap = (
 ): DbyOverlapResult => {
   const dbyPersonnel = sortPersonnelMasterPool(personnel.filter(p => isDaireBaskanYardimcisi(p)));
   const factorIssues = dbyPersonnel
-    .filter(p => Math.abs((p.workloadFactor ?? 0) - 0.5) > 0.001)
+    .filter(p => {
+      const f = Number(p.workloadFactor);
+      return isNaN(f) || f < 0 || f > 2;
+    })
     .map(p => ({ personName: p.name, factor: p.workloadFactor }));
 
   const maps = new Map<string, Map<string, { kind: DayStatusKind; assignment?: RosterAssignment }>>();
@@ -461,7 +524,7 @@ export const getAllRulesAndInstructions = (conditions?: PlanningConditions): Rul
   const fmiDays = conditions?.fmiDays ?? 5;
   const modeLabel =
     conditions?.bell429PilotConditionMode === 'KOSUL_2'
-      ? 'Koşul 2 (Taşra Öncelikli / 1W-2W Devir Teslim)'
+      ? 'Koşul 2 (Taşra Öncelikli / 28+14G Ankara · Değişmeli veya Beraber)'
       : 'Koşul 1 (Genel Dengeli Rotasyon)';
 
   return [
@@ -503,10 +566,10 @@ export const getAllRulesAndInstructions = (conditions?: PlanningConditions): Rul
       code: '3',
       title: 'Daire Başkan Yardımcıları (DBY) Kuralı',
       category: 'Kesin Kısıt (Hard)',
-      summary: 'DBY personeli 0.5 görev katsayısıyla planlanır ve aynı anda görevde olamaz.',
+      summary: 'DBY personeli varsayılan 0.5 görev katsayısıyla (düzenlenebilir) planlanır ve aynı anda görevde olamaz.',
       active: conditions?.enforceDbyNoOverlap !== false,
       subRules: [
-        'Daire Başkan Yardımcısı olarak işaretlenen personelin görev katsayısı otomatik olarak 0.5 (Ankara katsayısı 1.5) olarak hesaplanır.',
+        'Daire Başkan Yardımcısı olarak işaretlenen personelin varsayılan görev katsayısı 0.5 (Ankara Mesai katsayısı 1.5) olup Tek Ana Havuz üzerinden düzenlenebilir.',
         'İki Daire Başkan Yardımcısı kesinlikle aynı tarih/günlerde görevde (Dış Görev / Ankara Bekleme) olamaz.',
       ],
     },
@@ -524,21 +587,23 @@ export const getAllRulesAndInstructions = (conditions?: PlanningConditions): Rul
         'Görevler arasında Ankara’da kalış süresi en fazla 1 hafta (7 gün) olacak şekilde bölünür.',
         'Bu bekleme haftaları 6 aylık döneme dengeli dağıtılır ve arka arkaya (ardışık haftalar olarak) gelmez.',
         `Bell-429 aktif çalışma koşulu: ${modeLabel}.`,
-        'Bell-429 Koşul 2 devir teslim: Her taşra bölgesinde iki pilottan 1. pilot 1 hafta, 2. pilot 2 hafta görevle açılır; sonrasında 14 günlük dönüşümlü nöbetle taşrada her gün en az 1 yerel pilot bulundurulur. Görev dönüşü 5G FMİ → Salı/Çarşamba Ankara Mesai → Perşembe 7G Ankara Bekleme şeklinde işler.',
+        'Bell-429 Koşul 2 (Taşra Pilotları): Taşra pilotları yalnızca bindirmeli/değişimli çalışmak zorunda değildir; gerektiğinde aynı görev yerinde birbirleriyle beraber de görev yapabilirler. 6 aylık dönemde 28 gün (4×7G, ardışık olmayan) Ankara Bekleme + 14 gün (2×7G ayrı haftalar) Ankara Mesai yaparlar; bu 28+14 gün dışındaki (FMİ hariç) tüm süreçte Ankara’da tutulmadan kendi taşralarında görevde kalırlar.',
+        'Taşra pilotlarının Ankara Bekleme haftaları, varsa ikincil sorumluluk/birim amirliği haftalık Ankara kadrosuna da "(Bekleme)" etiketiyle dahil edilir.',
         'Bell-429 Teknisyen Koşul 2: Taşra teknisyenleri de FMİ arkası Ankara’da 1 hafta bekleme tutar; desteklemeye giden teknisyen 14 gün tam görev yapar.',
       ],
     },
     {
       id: 'auto-leave',
       code: '5',
-      title: 'Planlama Sonrası Otomatik İzin Varsayımı',
+      title: 'Planlama Sonrası Otomatik Yıllık İzin Aralıkları',
       category: 'Raporlama ve Çıktı',
-      summary: 'Haftalık çizelgede ardışık mesai süresi 4 günden az olan haftalar otomatik işaretlenir.',
+      summary: 'Görev, bekleme ve FMİ dışındaki tüm kesintisiz Ankara mesai boşlukları (2, 3, 4, 5, 6, 7+ gün) otomatik izin aralığı olarak tespit edilir.',
       active: conditions?.autoDetectLeaveWeeks !== false,
       subRules: [
-        'Görev planlaması tamamlandıktan sonra sistem tüm personelin haftalık çizelgesini otomatik kontrol eder.',
-        'Bir haftada ardışık olarak 4 günden az (1, 2 veya 3 gün) Ankara mesaisi bulunan haftalar "Personelin İzin Kullandığı Hafta" (İzin Varsayılan Hafta) olarak varsayılır.',
-        'Tespit edilen haftalar takvim özetlerinde, Birim Amirlikleri ekranında, Analiz sekmesinde ve Excel raporunda etiketlenir.',
+        'Görev planlaması tamamlandıktan sonra sistem her personelin takviminde görev, Ankara bekleme ve FMİ haricinde kalan tüm ardışık Ankara mesai boşluklarını otomatik tespit eder.',
+        'Tespit edilen aralıklar 2, 3, 4, 5, 6, 7 veya daha fazla gün olabilir; başlangıç ve bitiş tarihleri takvimden birebir çıkarılır.',
+        'Bell-429 Koşul 2 kapsamında taşra personelinin 2×7 gün (toplam 14 gün) Ankara mesai haftaları da otomatik olarak bu personellerin yıllık izin kullanılabilir hanelerine eklenir.',
+        'Tespit edilen aralıklar Yıllık İzin Listesi penceresinde, takvim özetlerinde, Birim Amirlikleri ekranında ve Excel raporunda listelenir.',
       ],
     },
     {
@@ -608,7 +673,7 @@ export const summarizeAmirlikAndPool = (
   let totalExcuses = 0;
   personnel.forEach(p => {
     totalExcuses += getPersonExcuses(p).length;
-    totalAutoLeaveWeeks += detectAutoLeaveWeeks(p.id, assignments, locations, allDates).length;
+    totalAutoLeaveWeeks += detectAnkaraMesaiLeavePeriods(p.id, assignments, locations, allDates, 2).length;
   });
   return {
     totalAmirlikPersonnel: amirlikList.length,

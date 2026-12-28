@@ -491,7 +491,9 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
         } else if (field === 'ankaraFactor') {
           const num = Number(value);
           if (!isNaN(num)) {
-            updated.ankaraFactor = Math.max(0, Math.min(2, num));
+            const safeAnkara = Math.max(0, Math.min(2, num));
+            updated.ankaraFactor = safeAnkara;
+            updated.workloadFactor = Number(Math.max(0, Math.min(2, 2.0 - safeAnkara)).toFixed(1));
           }
         } else if (field === 'targetDutyDays') {
           if (value === undefined || value === '') {
@@ -1901,9 +1903,9 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                   />
                   <span>
                     <strong className="block text-slate-900">
-                      Planlama Sonrası Otomatik İzin Varsayımı
+                      Planlama Sonrası Otomatik Yıllık İzin Aralıkları
                     </strong>
-                    Bir haftada ardışık 4 günden az (1–3 gün) Ankara mesaisi olan haftalar otomatik olarak “İzin Varsayılan Hafta” etiketlenir.
+                    Görev, bekleme ve FMİ haricinde takvimde kalan tüm kesintisiz Ankara mesai boşlukları (2, 3, 4, 5, 6, 7+ gün; Koşul 2 taşra personelinin 2×7G Ankara mesaileri dahil) otomatik olarak yıllık izin kullanılabilir aralık etiketlenir.
                   </span>
                 </label>
               </div>
@@ -1938,7 +1940,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                     </h3>
                     <p className="text-xs text-slate-500 mt-0.5">
                       {isPilot
-                        ? 'Bölge yerleşik pilotlarının (Muğla-Ula, İzmir, Antalya) bindirmeli açılış ve devir düzenini seçin.'
+                        ? 'Bölge yerleşik pilotlarının (Muğla-Ula, İzmir, Antalya) görev, 28+14 gün Ankara ve birlikte/değişmeli çalışma düzenini seçin.'
                         : 'Bölge yerleşik teknisyenlerinin (Antalya: Dursun Şimşek, İzmir: Ümit Naillioğlu) görev ve 5 günlük destekleme düzenini seçin.'}
                     </p>
                   </div>
@@ -1955,10 +1957,10 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                       {
                         mode: 'KOSUL_2' as Bell429PilotConditionMode,
                         title: isPilot
-                          ? 'Koşul 2 — Bölge Yerleşik Pilot Bindirme Devri'
+                          ? 'Koşul 2 — Bölge Yerleşik Pilot (28+14G Ankara · Değişmeli / Beraber)'
                           : 'Koşul 2 — Bölge Yerleşik Teknisyen + 14 Gün Görev Değişimi',
                         desc: isPilot
-                          ? 'Muğla-Ula (Hakan Kozlu, Bilge Erdoğan), İzmir (Gürhan Aydın, Serhat İvecan) ve Antalya (Yücel Kıvrak, Adem Bilgin) pilotları bindirmeli açılır: 1. pilot 1 hafta, 2. pilot 2 hafta görev yapar; sonrasında birbirlerinden teslim alarak iki pilottan en az biri her gün taşrada kalır, görev bitiminde FMI → Salı/Çarşamba Ankara Mesai → Perşembe başlayan 7 gün Ankara Bekleme yapılır.'
+                          ? 'Muğla-Ula (Hakan Kozlu, Bilge Erdoğan), İzmir (Gürhan Aydın, Serhat İvecan) ve Antalya (Yücel Kıvrak, Adem Bilgin) pilotları yalnızca bindirmeli/değişimli olmak zorunda değildir; gerektiğinde aynı görev yerinde birbirleriyle beraber de görev yapabilirler. Ankara’da toplam 28 gün (4×7G, ardışık olmayan) Bekleme + 14 gün (2×7G ayrı haftalar) Ankara Mesai tutarlar; bu 28+14 gün dışındaki (FMİ hariç) tüm süreçte Ankara’da tutulmadan kendi taşra görev yerlerinde birbirleriyle değişmeli veya beraber görevde kalırlar. Bekleme haftalarında ikincil sorumlulukları varsa ilgili birimin haftalık Ankara kadrosuna da sayılırlar.'
                           : 'Dursun Şimşek (Antalya) ve Ümit Naillioğlu (İzmir) görev sonrası FMI → Salı/Çarşamba Ankara Mesai → Perşembe başlayan 1 hafta Ankara Bekleme yapar; o 2 haftalık süreçte Ankara’dan giden Bell-429 teknisyeni tam 14 günlük normal görev yaparak haftalık düzeni bozmaz.',
                       },
                     ]
