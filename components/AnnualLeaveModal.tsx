@@ -116,6 +116,11 @@ export const AnnualLeaveModal: React.FC<AnnualLeaveModalProps> = ({
     [filteredPlans]
   );
 
+  const totalUsableLeaveDaysVisible = useMemo(
+    () => filteredPlans.reduce((sum, pl) => sum + pl.totalUsableLeaveDays, 0),
+    [filteredPlans]
+  );
+
   if (!isOpen) return null;
 
   const showUnitTabs = department === 'TÜMÜ' || amirCount > 0;
@@ -217,6 +222,10 @@ export const AnnualLeaveModal: React.FC<AnnualLeaveModalProps> = ({
               <span className="font-semibold text-indigo-700">
                 {totalPeriodsVisible} Tahmini İzin Periyodu (Maks. {maxPeriodCount} periyot/kişi)
               </span>
+              <span className="text-slate-300">|</span>
+              <span className="font-semibold text-emerald-700">
+                Toplam {totalUsableLeaveDaysVisible} Gün Kullanılabilir İzin
+              </span>
             </div>
 
             <div className="relative">
@@ -248,6 +257,9 @@ export const AnnualLeaveModal: React.FC<AnnualLeaveModalProps> = ({
                 <th className="py-2.5 px-3 w-24 text-center border-r border-slate-200">
                   Periyot
                 </th>
+                <th className="py-2.5 px-3 w-36 text-center border-r border-slate-200">
+                  Toplam Yıllık İzin (Gün)
+                </th>
                 <th className="py-2.5 px-3">
                   Tahmini Yıllık İzin Kullanılabilir Periyotlar (Tarih Aralıkları)
                 </th>
@@ -256,7 +268,7 @@ export const AnnualLeaveModal: React.FC<AnnualLeaveModalProps> = ({
             <tbody className="divide-y divide-slate-200 text-xs">
               {filteredPlans.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-12 text-center text-slate-400">
+                  <td colSpan={7} className="py-12 text-center text-slate-400">
                     Arama veya filtreye uygun personel kaydı bulunamadı.
                   </td>
                 </tr>
@@ -294,6 +306,25 @@ export const AnnualLeaveModal: React.FC<AnnualLeaveModalProps> = ({
                         {plan.estimatedLeavePeriods.length} Hafta
                       </span>
                     </td>
+                    <td className="py-3 px-3 text-center border-r border-slate-100 align-top">
+                      <span
+                        className="inline-flex items-center justify-center px-2.5 py-0.5 rounded-md bg-emerald-50 text-emerald-800 font-bold border border-emerald-200 tabular-nums"
+                        title={
+                          plan.estimatedLeavePeriods.length > 0
+                            ? `Periyot günleri toplamı: ${plan.estimatedLeavePeriods
+                                .map(p => `${p.mesaiDaysCount}G`)
+                                .join(' + ')} = ${plan.totalUsableLeaveDays} Gün`
+                            : 'Kullanılabilir izin günü yok'
+                        }
+                      >
+                        {plan.totalUsableLeaveDays} Gün
+                      </span>
+                      {plan.estimatedLeavePeriods.length > 0 && (
+                        <div className="text-[10px] font-mono text-slate-500 mt-1 leading-tight tabular-nums">
+                          {plan.estimatedLeavePeriods.map(p => p.mesaiDaysCount).join(' + ')}
+                        </div>
+                      )}
+                    </td>
                     <td className="py-2.5 px-3 align-top">
                       {plan.estimatedLeavePeriods.length === 0 ? (
                         <span className="text-slate-400 italic">
@@ -315,7 +346,7 @@ export const AnnualLeaveModal: React.FC<AnnualLeaveModalProps> = ({
                                   {period.periodNo}. Periyot
                                 </span>
                                 <span className="text-[10px] font-medium text-slate-600">
-                                  {period.mesaiDaysCount}G Mesai ({period.mesaiDateRangeText})
+                                  {period.mesaiDaysCount}G İzin ({period.mesaiDateRangeText})
                                 </span>
                               </div>
                               <div className="text-indigo-900 font-semibold mt-0.5">

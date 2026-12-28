@@ -3327,9 +3327,9 @@ export const buildStatisticsWorkbookBuffer = async ({
       });
 
       const periodColCount = Math.max(1, leaveResult.maxPeriodCount);
-      const totalLeaveCols = 7 + periodColCount;
+      const totalLeaveCols = 8 + periodColCount;
 
-      const leaveColWidths = [6, 12, 27, 27, 15, 16];
+      const leaveColWidths = [6, 12, 27, 27, 15, 14, 18];
       for (let i = 0; i < periodColCount; i++) {
         leaveColWidths.push(30);
       }
@@ -3364,6 +3364,7 @@ export const buildStatisticsWorkbookBuffer = async ({
         'Görevi / Birim Amirliği',
         'Ankara Mesai (G)',
         'Periyot Sayısı',
+        'Toplam Yıllık İzin (G)',
       ];
       for (let i = 0; i < periodColCount; i++) {
         leaveHeaders.push(`${i + 1}. Periyot (İzin Kullanılabilir Tarih)`);
@@ -3379,7 +3380,7 @@ export const buildStatisticsWorkbookBuffer = async ({
         cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
         cell.alignment = {
           vertical: 'middle',
-          horizontal: cIdx === 2 || cIdx === 3 || cIdx >= 6 ? 'left' : 'center',
+          horizontal: cIdx === 2 || cIdx === 3 || cIdx >= 7 ? 'left' : 'center',
           wrapText: true,
         };
         cell.border = headerBorder;
@@ -3387,6 +3388,7 @@ export const buildStatisticsWorkbookBuffer = async ({
 
       let totalMesaiSum = 0;
       let totalPeriodSum = 0;
+      let totalUsableLeaveDaysSum = 0;
 
       leaveResult.plans.forEach((plan, pIdx) => {
         const rNum = 5 + pIdx;
@@ -3395,6 +3397,7 @@ export const buildStatisticsWorkbookBuffer = async ({
 
         totalMesaiSum += plan.ankaraMesaiDays;
         totalPeriodSum += plan.estimatedLeavePeriods.length;
+        totalUsableLeaveDaysSum += plan.totalUsableLeaveDays;
 
         const roleAmirlik = plan.person.amirlik
           ? `${plan.person.role} · ${plan.person.amirlik}`
@@ -3414,6 +3417,7 @@ export const buildStatisticsWorkbookBuffer = async ({
           roleAmirlik,
           plan.ankaraMesaiDays,
           plan.estimatedLeavePeriods.length,
+          plan.totalUsableLeaveDays,
         ];
 
         fixedVals.forEach((val, cIdx) => {
@@ -3422,8 +3426,8 @@ export const buildStatisticsWorkbookBuffer = async ({
           cell.font = {
             name: 'Calibri',
             size: 9.5,
-            bold: cIdx === 2 || cIdx === 5,
-            color: { argb: cIdx === 5 ? 'FF065F46' : 'FF1E293B' },
+            bold: cIdx === 2 || cIdx === 5 || cIdx === 6,
+            color: { argb: cIdx === 5 || cIdx === 6 ? 'FF065F46' : 'FF1E293B' },
           };
           cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: zebra } };
           cell.alignment = {
@@ -3431,16 +3435,16 @@ export const buildStatisticsWorkbookBuffer = async ({
             horizontal: cIdx === 2 || cIdx === 3 ? 'left' : 'center',
             wrapText: cIdx === 2 || cIdx === 3,
           };
-          if (cIdx === 4 || cIdx === 5) cell.numFmt = '#,##0';
+          if (cIdx === 4 || cIdx === 5 || cIdx === 6) cell.numFmt = '#,##0';
           cell.border = thinBorder;
         });
 
         for (let k = 0; k < periodColCount; k++) {
-          const cell = row.getCell(7 + k);
+          const cell = row.getCell(8 + k);
           const per = plan.estimatedLeavePeriods[k];
           cell.border = thinBorder;
           if (per) {
-            cell.value = `${per.statementText}\n(${per.mesaiDaysCount}G Mesai: ${per.mesaiDateRangeText})`;
+            cell.value = `${per.statementText}\n(${per.mesaiDaysCount}G İzin: ${per.mesaiDateRangeText})`;
             cell.font = { name: 'Calibri', size: 8.5, bold: true, color: { argb: 'FF1E293B' } };
             cell.fill = {
               type: 'pattern',
@@ -3483,8 +3487,11 @@ export const buildStatisticsWorkbookBuffer = async ({
         } else if (c === 6) {
           cell.value = totalPeriodSum;
           cell.numFmt = '#,##0';
+        } else if (c === 7) {
+          cell.value = totalUsableLeaveDaysSum;
+          cell.numFmt = '#,##0';
         } else if (c === totalLeaveCols) {
-          cell.value = `Ort. ${(totalPeriodSum / Math.max(1, leaveResult.plans.length)).toFixed(1)} periyot/kişi`;
+          cell.value = `Ort. ${(totalUsableLeaveDaysSum / Math.max(1, leaveResult.plans.length)).toFixed(1)} gün/kişi (${(totalPeriodSum / Math.max(1, leaveResult.plans.length)).toFixed(1)} periyot/kişi)`;
         } else {
           cell.value = '';
         }

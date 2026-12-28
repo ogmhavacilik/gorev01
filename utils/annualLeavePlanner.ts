@@ -33,6 +33,7 @@ export interface PersonAnnualLeavePlan {
   standbyDays: number;
   fmiDays: number;
   ankaraMesaiDays: number;
+  totalUsableLeaveDays: number;
   estimatedLeavePeriods: EstimatedLeavePeriod[];
 }
 
@@ -164,6 +165,11 @@ export const buildAnnualLeavePlans = ({
       };
     });
 
+    const totalUsableLeaveDays = estimatedLeavePeriods.reduce(
+      (sum, per) => sum + per.mesaiDaysCount,
+      0
+    );
+
     if (estimatedLeavePeriods.length > maxPeriodCount) {
       maxPeriodCount = estimatedLeavePeriods.length;
     }
@@ -176,6 +182,7 @@ export const buildAnnualLeavePlans = ({
       standbyDays,
       fmiDays,
       ankaraMesaiDays,
+      totalUsableLeaveDays,
       estimatedLeavePeriods,
     };
   });
