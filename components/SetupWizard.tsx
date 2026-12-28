@@ -36,9 +36,11 @@ import {
   YoklamaSyncResponse,
 } from '../types';
 import {
+  AMIRLIK_TO_ROLE_MAP,
   BELL429_STANDBY_REGIONS,
   DEPARTMENTS,
   PERSONNEL_TYPES,
+  ROLE_TO_AMIRLIK_MAP,
   STANDARD_REGIONS,
   SYSTEM_PERSONNEL_NAMES,
   ROLE_COLORS,
@@ -53,6 +55,7 @@ import {
   getRoleDefinitions,
   isBell429StandbyRegion,
   isBell429TasraPerson,
+  isDaireBaskanYardimcisi,
   MASTER_UNIT_SORT_ORDER,
   normalizeBell429Pilot,
   parsePersonnelFile,
@@ -412,16 +415,71 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
         if (p.id !== id) return p;
         const updated: Personnel = { ...p, [field]: value };
 
-        if (field === 'role' && roleDefinitions[value as string]) {
-          const personUnit = resolvePersonnelUnit(p);
-          const effectiveDept = personUnit === 'Bell-429' ? 'Bell-429' : activeDept;
-          const def =
-            getRoleDefinitions(activeType, effectiveDept)[value as string] ||
-            roleDefinitions[value as string];
+        const personUnit = resolvePersonnelUnit(p);
+        const effectiveDept = personUnit === 'Bell-429' ? 'Bell-429' : activeDept;
+        const unitRoleDefs = getRoleDefinitions(activeType, effectiveDept);
+
+        if (field === 'role' && (unitRoleDefs[value as string] || roleDefinitions[value as string])) {
+          const nextRole = value as string;
+          const def = unitRoleDefs[nextRole] || roleDefinitions[nextRole];
+          updated.role = nextRole;
           updated.workloadFactor = def.duty;
           updated.ankaraFactor = def.ankara;
           updated.experience = def.exp;
-          updated.isDaireBaskanYrd = value === 'Daire Başkan Yardımcısı';
+          updated.isDaireBaskanYrd = nextRole === 'Daire Başkan Yardımcısı';
+
+          const roleAmirlikMapping = ROLE_TO_AMIRLIK_MAP[nextRole];
+          if (roleAmirlikMapping) {
+            updated.amirlik = roleAmirlikMapping.amirlik;
+            updated.secondaryResponsibilities = [roleAmirlikMapping.title];
+          } else if (nextRole !== 'Daire Başkan Yardımcısı') {
+            updated.amirlik = '';
+            updated.secondaryResponsibilities = [];
+          }
+          return normalizeBell429Pilot(updated, activeType, activeDept);
+        } else if (field === 'amirlik') {
+          const nextAmirlik = (value || '') as '' | keyof typeof AMIRLIK_TO_ROLE_MAP;
+          updated.amirlik = nextAmirlik;
+          const wasDby = isDaireBaskanYardimcisi(p);
+
+          if (nextAmirlik && AMIRLIK_TO_ROLE_MAP[nextAmirlik]) {
+            const amirlikMapping = AMIRLIK_TO_ROLE_MAP[nextAmirlik];
+            if (wasDby) {
+              updated.role = 'Daire Başkan Yardımcısı';
+              updated.workloadFactor = 0.5;
+              updated.ankaraFactor = 1.5;
+              updated.isDaireBaskanYrd = true;
+              updated.secondaryResponsibilities = [
+                nextAmirlik === 'Kalite Amirliği'
+                  ? 'Kalite ve Emniyet Yöneticisi'
+                  : amirlikMapping.title,
+              ];
+            } else {
+              const targetDef =
+                unitRoleDefs[amirlikMapping.role] || roleDefinitions[amirlikMapping.role];
+              if (targetDef) {
+                updated.role = amirlikMapping.role;
+                updated.workloadFactor = targetDef.duty;
+                updated.ankaraFactor = targetDef.ankara;
+                updated.experience = targetDef.exp;
+                updated.isDaireBaskanYrd = false;
+              }
+              updated.secondaryResponsibilities = [amirlikMapping.title];
+            }
+          } else {
+            updated.secondaryResponsibilities = [];
+            if (!wasDby && ROLE_TO_AMIRLIK_MAP[p.role]) {
+              const fallbackRole =
+                activeType === 'Pilot' ? 'Kaptan Pilot (T)' : 'Uçuş Teknisyeni (T)';
+              const fallbackDef = unitRoleDefs[fallbackRole] || roleDefinitions[fallbackRole];
+              if (fallbackDef) {
+                updated.role = fallbackRole;
+                updated.workloadFactor = fallbackDef.duty;
+                updated.ankaraFactor = fallbackDef.ankara;
+                updated.experience = fallbackDef.exp;
+              }
+            }
+          }
           return normalizeBell429Pilot(updated, activeType, activeDept);
         } else if (field === 'workloadFactor') {
           const num = Number(value);

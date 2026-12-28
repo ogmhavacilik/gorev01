@@ -526,6 +526,26 @@ export const findDefaultPilotSecondaryAssignment = (
   return null;
 };
 
+export const AMIRLIK_TO_ROLE_MAP: Record<
+  AmirlikType,
+  { role: 'Kalite' | 'Harekat' | 'Ekip Planlama' | 'Personel'; title: string }
+> = {
+  'Kalite Amirliği': { role: 'Kalite', title: 'Kalite ve Emniyet Personeli' },
+  'Harekat Amirliği': { role: 'Harekat', title: 'Harekat Personeli' },
+  'Ekip Planlama Amirliği': { role: 'Ekip Planlama', title: 'Ekip Planlama Personeli' },
+  'Personel Amirliği': { role: 'Personel', title: 'Personel ve İdari İşler Personeli' },
+};
+
+export const ROLE_TO_AMIRLIK_MAP: Record<
+  string,
+  { amirlik: AmirlikType; title: string }
+> = {
+  Kalite: { amirlik: 'Kalite Amirliği', title: 'Kalite ve Emniyet Personeli' },
+  Harekat: { amirlik: 'Harekat Amirliği', title: 'Harekat Personeli' },
+  'Ekip Planlama': { amirlik: 'Ekip Planlama Amirliği', title: 'Ekip Planlama Personeli' },
+  Personel: { amirlik: 'Personel Amirliği', title: 'Personel ve İdari İşler Personeli' },
+};
+
 export const DEFAULT_PILOT_AMIRLIK_MAP: Record<string, AmirlikType> = {
   'N.GÖKMEN GEÇER': 'Kalite Amirliği',
   'YÜCEL KIVRAK (ANTALYA)': 'Kalite Amirliği',
