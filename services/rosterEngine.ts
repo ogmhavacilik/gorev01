@@ -3639,6 +3639,432 @@ export const generateClosedLoopRoster = async (
     }
   }
 
+  // Pass F: Consolidate fragmented small Ankara Mesai gaps (e.g. 2+2+2+2) into contiguous
+  // annual-leave blocks (preferring 7G, then 6G, 5G, 4G). Prioritizes Koşul 2 Taşra pilots
+  // first, then any remaining personnel in the pool with max contiguous mesai < 7G.
+  // Every move only reassigns exact days at the same locationId so daily slot counts stay exact.
+  {
+    const allSeasonDatesF = dateRange(seasonStart, seasonEnd);
+
+    const rebuildFmiAndOccFor = (personId: string) => {
+      // Remove existing FMI for person
+      for (let i = assignments.length - 1; i >= 0; i--) {
+        if (assignments[i].personnelId === personId && assignments[i].type === 'FMI') {
+          assignments.splice(i, 1);
+        }
+      }
+      const pMap = occupancy.get(personId);
+      if (!pMap) return;
+      pMap.clear();
+      const myDuties = assignments
+        .filter(a => a.personnelId === personId && a.type === 'GOREV')
+        .sort((a, b) => a.startDate.localeCompare(b.startDate));
+      for (const a of myDuties) {
+        const isSb = Boolean(a.locationId && standbyLocationIds.has(a.locationId));
+        markRange(personId, a.startDate, a.endDate, isSb ? 'STANDBY_ANKARA' : 'GOREV');
+      }
+      // Coalesce contiguous field duties mentally when placing FMI after each field shift end
+      const fieldDuties = myDuties.filter(
+        a => !(a.locationId && standbyLocationIds.has(a.locationId))
+      );
+      for (let i = 0; i < fieldDuties.length; i++) {
+        const cur = fieldDuties[i];
+        const next = fieldDuties[i + 1];
+        if (next && addDays(cur.endDate, 1) === next.startDate) {
+          // Contiguous same/merged duty segment: only place FMI at end of merged streak
+          continue;
+        }
+        const dFmi = cur.isSupportDuty && useTechSupport4DayFmi ? 4 : fmiDays;
+        if (dFmi <= 0 || cur.endDate >= seasonEnd) continue;
+        const fStart = addDays(cur.endDate, 1);
+        const fEnd = minDateStr(addDays(fStart, dFmi - 1), seasonEnd);
+        assignments.push({
+          id: crypto.randomUUID(),
+          personnelId: personId,
+          startDate: fStart,
+          endDate: fEnd,
+          type: 'FMI',
+          note: 'FMI Dinlenme',
+        });
+        markRange(personId, fStart, fEnd, 'FMI');
+      }
+    };
+
+    const getMesaiRuns = (personId: string): Array<{ start: string; end: string; len: number }> => {
+      const pMap = occupancy.get(personId);
+      const runs: Array<{ start: string; end: string; len: number }> = [];
+      let s: string | null = null;
+      let prev = '';
+      for (const d of allSeasonDatesF) {
+        if (!pMap?.has(d)) {
+          if (!s) s = d;
+          prev = d;
+        } else if (s) {
+          runs.push({ start: s, end: prev, len: diffDaysInclusive(s, prev) });
+          s = null;
+        }
+      }
+      if (s) runs.push({ start: s, end: prev, len: diffDaysInclusive(s, prev) });
+      return runs;
+    };
+
+    const isPersonScheduleClean = (personId: string): boolean => {
+      const myDuties = assignments
+        .filter(a => a.personnelId === personId && a.type === 'GOREV')
+        .sort((a, b) => a.startDate.localeCompare(b.startDate));
+      // 1) No duty overlap & valid duration (field <= rotationDays, no 1-2G isolated field stub)
+      let prevEnd = '';
+      for (let i = 0; i < myDuties.length; i++) {
+        const a = myDuties[i];
+        if (prevEnd && a.startDate <= prevEnd) return false;
+        if (hasExcuseConflict(personId, a.startDate, a.endDate)) return false;
+        if (violatesDbyNoOverlap(personId, a.startDate, a.endDate)) return false;
+        prevEnd = a.endDate;
+      }
+      // 2) Check merged field duty streaks: <= rotationDays and required FMI gap immediately after
+      const fieldDuties = myDuties.filter(
+        a => !(a.locationId && standbyLocationIds.has(a.locationId))
+      );
+      let sStart = '';
+      let sEnd = '';
+      let sSupport = false;
+      const checkStreak = () => {
+        if (!sStart) return true;
+        const streakLen = diffDaysInclusive(sStart, sEnd);
+        if (streakLen > rotationDays) return false;
+        if (streakLen < 3 && sStart > firstDutyStart && sEnd < seasonEnd) return false;
+        const reqFmi = sSupport && useTechSupport4DayFmi ? 4 : fmiDays;
+        if (reqFmi > 0 && sEnd < seasonEnd) {
+          const fStart = addDays(sEnd, 1);
+          const fEnd = minDateStr(addDays(fStart, reqFmi - 1), seasonEnd);
+          for (const d of myDuties) {
+            if (d.startDate <= fEnd && d.endDate >= fStart) return false;
+          }
+        }
+        return true;
+      };
+      for (const a of fieldDuties) {
+        if (sEnd && addDays(sEnd, 1) === a.startDate) {
+          sEnd = a.endDate;
+          sSupport = sSupport || Boolean(a.isSupportDuty);
+        } else {
+          if (!checkStreak()) return false;
+          sStart = a.startDate;
+          sEnd = a.endDate;
+          sSupport = Boolean(a.isSupportDuty);
+        }
+      }
+      if (!checkStreak()) return false;
+      return true;
+    };
+
+    const preservesMandatoryAmirliksOn = (days: string[]): boolean => {
+      if (!enforceAmirlikNorm) return true;
+      const mandatory = ['Harekat Amirliği', 'Ekip Planlama Amirliği'];
+      for (const amName of mandatory) {
+        const members = amirlikMembersByKey.get(amName) || [];
+        if (members.length < 2) continue;
+        for (const d of days) {
+          if (!members.some(m => isPhysicallyInAnkaraMesai(m.id, d))) return false;
+        }
+      }
+      return true;
+    };
+
+    // Helper: Snapshot assignments for rollback
+    const snapshotPersonAssignments = (idA: string, idB: string) =>
+      assignments
+        .filter(a => a.personnelId === idA || a.personnelId === idB)
+        .map(a => ({ ...a }));
+
+    const restorePersonAssignments = (idA: string, idB: string, snap: RosterAssignment[]) => {
+      for (let i = assignments.length - 1; i >= 0; i--) {
+        if (assignments[i].personnelId === idA || assignments[i].personnelId === idB) {
+          assignments.splice(i, 1);
+        }
+      }
+      assignments.push(...snap);
+      rebuildFmiAndOccFor(idA);
+      rebuildFmiAndOccFor(idB);
+    };
+
+    // Helper: Transfer exact slice [sliceStart..sliceEnd] of assignment `src` from `src.personnelId` to `toId`
+    const applyDutySliceTransfer = (
+      srcId: string,
+      sliceStart: string,
+      sliceEnd: string,
+      toId: string
+    ): boolean => {
+      const idx = assignments.findIndex(a => a.id === srcId);
+      if (idx === -1) return false;
+      const orig = assignments[idx];
+      if (sliceStart < orig.startDate || sliceEnd > orig.endDate || sliceStart > sliceEnd) {
+        return false;
+      }
+      assignments.splice(idx, 1);
+      if (orig.startDate < sliceStart) {
+        assignments.push({
+          ...orig,
+          id: crypto.randomUUID(),
+          endDate: addDays(sliceStart, -1),
+        });
+      }
+      if (sliceEnd < orig.endDate) {
+        assignments.push({
+          ...orig,
+          id: crypto.randomUUID(),
+          startDate: addDays(sliceEnd, 1),
+        });
+      }
+      assignments.push({
+        ...orig,
+        id: crypto.randomUUID(),
+        personnelId: toId,
+        startDate: sliceStart,
+        endDate: sliceEnd,
+      });
+      return true;
+    };
+
+    // Priority order handled below in 3 fair rounds: Taşra 1st block -> Non-Taşra 1st block -> Taşra 2nd block
+    const tryConsolidateOneBlock = (
+      target: Personnel,
+      goalLen: number,
+      maxAllowedMesForTasra: number,
+      excludeStartEnd?: Set<string>
+    ): boolean => {
+      const isTargetTasra = tasraIdSet.has(target.id);
+      const tUnit = resolvePersonnelUnit(target);
+      const curRuns = getMesaiRuns(target.id);
+      const fieldDuties = assignments
+        .filter(
+          a =>
+            a.personnelId === target.id &&
+            a.type === 'GOREV' &&
+            !a.isFixed &&
+            !(a.locationId && standbyLocationIds.has(a.locationId))
+        )
+        .sort((a, b) => a.startDate.localeCompare(b.startDate));
+
+      type CandidateSlice = {
+        a: RosterAssignment;
+        sliceStart: string;
+        sliceEnd: string;
+        k: number;
+        checkEndAfter: string;
+        priority: number; // 0 = expands existing gap, 1 = standalone block inside/of duty
+      };
+
+      const candidateSlices: CandidateSlice[] = [];
+
+      for (const a of fieldDuties) {
+        const dutyLen = diffDaysInclusive(a.startDate, a.endDate);
+        const reqFmi = a.isSupportDuty && useTechSupport4DayFmi ? 4 : fmiDays;
+
+        // Priority 0: expand an existing small MESAI gap adjacent to the duty start or FMI end
+        if (dutyLen >= 5) {
+          const gapBefore = curRuns.find(r => addDays(r.end, 1) === a.startDate);
+          if (gapBefore && gapBefore.len < goalLen && !excludeStartEnd?.has(gapBefore.start)) {
+            const needK = goalLen - gapBefore.len;
+            if (needK >= 1 && needK <= dutyLen - 3) {
+              const sStart = a.startDate;
+              const sEnd = addDays(a.startDate, needK - 1);
+              candidateSlices.push({
+                a,
+                sliceStart: sStart,
+                sliceEnd: sEnd,
+                k: needK,
+                checkEndAfter: addDays(sEnd, reqFmi),
+                priority: 0,
+              });
+            }
+          }
+          const fmiEnd = addDays(a.endDate, reqFmi);
+          const gapAfter = curRuns.find(r => r.start === addDays(fmiEnd, 1));
+          if (gapAfter && gapAfter.len < goalLen && !excludeStartEnd?.has(gapAfter.start)) {
+            const needK = goalLen - gapAfter.len;
+            if (needK >= 1 && needK <= dutyLen - 3) {
+              const sEnd = a.endDate;
+              const sStart = addDays(sEnd, -(needK - 1));
+              candidateSlices.push({
+                a,
+                sliceStart: sStart,
+                sliceEnd: sEnd,
+                k: needK,
+                checkEndAfter: addDays(sEnd, reqFmi),
+                priority: 0,
+              });
+            }
+          }
+        }
+
+        // Priority 1: standalone contiguous block from a duty edge (or whole duty when dutyLen === goalLen)
+        if (dutyLen === goalLen) {
+          candidateSlices.push({
+            a,
+            sliceStart: a.startDate,
+            sliceEnd: a.endDate,
+            k: dutyLen,
+            checkEndAfter: addDays(a.endDate, reqFmi),
+            priority: 1,
+          });
+        } else if (dutyLen >= goalLen + 3) {
+          const fStart = a.startDate;
+          const fEnd = addDays(a.startDate, goalLen - 1);
+          candidateSlices.push({
+            a,
+            sliceStart: fStart,
+            sliceEnd: fEnd,
+            k: goalLen,
+            checkEndAfter: addDays(fEnd, reqFmi),
+            priority: 1,
+          });
+          const lEnd = a.endDate;
+          const lStart = addDays(lEnd, -(goalLen - 1));
+          candidateSlices.push({
+            a,
+            sliceStart: lStart,
+            sliceEnd: lEnd,
+            k: goalLen,
+            checkEndAfter: addDays(lEnd, reqFmi),
+            priority: 1,
+          });
+        }
+      }
+
+      if (candidateSlices.length === 0) return false;
+      candidateSlices.sort((x, y) => x.priority - y.priority || x.k - y.k);
+
+      // Rank donor colleagues: same-unit, highest free mesai days.
+      // For Pilots, never shift Merkez duty onto Koşul 2 Taşra pilots.
+      // For Uçuş Teknisyeni, allow high-surplus (qTotalMes >= 26 && qMax >= 9) same-unit Taşra techs.
+      const donors = personnel
+        .filter(q => {
+          if (q.id === target.id || studentPilotIdSet.has(q.id)) return false;
+          if (department === 'TÜMÜ' && resolvePersonnelUnit(q) !== tUnit) return false;
+          if (tasraIdSet.has(q.id)) {
+            return personnelType === 'Uçuş Teknisyeni' && !isTargetTasra;
+          }
+          return true;
+        })
+        .map(q => {
+          const qRuns = getMesaiRuns(q.id);
+          const qTotalMes = qRuns.reduce((s, r) => s + r.len, 0);
+          const qMax = Math.max(0, ...qRuns.map(r => r.len));
+          const qIsTasra = tasraIdSet.has(q.id);
+          return { q, qTotalMes, qMax, qIsTasra };
+        })
+        .filter(x => (x.qIsTasra ? x.qTotalMes >= 26 && x.qMax >= 9 : x.qTotalMes >= 16 && x.qMax >= 7))
+        .sort((a, b) => Number(a.qIsTasra) - Number(b.qIsTasra) || b.qTotalMes - a.qTotalMes || b.qMax - a.qMax);
+
+      const prevQualCount = curRuns.filter(r => r.len >= goalLen).length;
+
+      for (const sl of candidateSlices) {
+        const sliceDays = dateRange(sl.sliceStart, sl.sliceEnd);
+        for (const dInfo of donors) {
+          const qId = dInfo.q.id;
+          const qMap = occupancy.get(qId);
+          let qFree = true;
+          for (const d of sliceDays) {
+            if (qMap?.has(d)) {
+              qFree = false;
+              break;
+            }
+          }
+          if (!qFree) continue;
+
+          const snap = snapshotPersonAssignments(target.id, qId);
+          const checkDays = dateRange(sl.sliceStart, minDateStr(sl.checkEndAfter, seasonEnd));
+
+          if (!applyDutySliceTransfer(sl.a.id, sl.sliceStart, sl.sliceEnd, qId)) {
+            restorePersonAssignments(target.id, qId, snap);
+            continue;
+          }
+          rebuildFmiAndOccFor(target.id);
+          rebuildFmiAndOccFor(qId);
+
+          const newTargetRuns = getMesaiRuns(target.id);
+          const newTargetMax = Math.max(0, ...newTargetRuns.map(r => r.len));
+          const newTargetQualCount = newTargetRuns.filter(r => r.len >= goalLen).length;
+          const newQMax = Math.max(0, ...getMesaiRuns(qId).map(r => r.len));
+
+          const targetImproved = excludeStartEnd
+            ? newTargetQualCount > prevQualCount
+            : newTargetMax >= goalLen;
+
+          if (
+            targetImproved &&
+            newQMax >= Math.min(7, dInfo.qMax) &&
+            isPersonScheduleClean(target.id) &&
+            isPersonScheduleClean(qId) &&
+            preservesMandatoryAmirliksOn(checkDays)
+          ) {
+            const newTargetMes = newTargetRuns.reduce((s, r) => s + r.len, 0);
+            if (!isTargetTasra || newTargetMes <= maxAllowedMesForTasra) {
+              return true;
+            }
+          }
+          restorePersonAssignments(target.id, qId, snap);
+        }
+      }
+      return false;
+    };
+
+    const tasraTargets = personnel.filter(p => !studentPilotIdSet.has(p.id) && tasraIdSet.has(p.id));
+    const nonTasraTargets = personnel.filter(p => !studentPilotIdSet.has(p.id) && !tasraIdSet.has(p.id));
+    const targetGoals = [7, 6, 5, 4];
+
+    // Round 1A: Give every Koşul 2 Taşra pilot their FIRST contiguous block before anyone takes a 2nd block
+    for (const target of tasraTargets) {
+      const curMax = Math.max(0, ...getMesaiRuns(target.id).map(r => r.len));
+      if (curMax >= 7) continue;
+      let done = false;
+      // Prefer keeping total MES <= 21G first (gap-expansion 2+5=7G)
+      for (const goalLen of targetGoals) {
+        if (curMax >= goalLen) {
+          done = true;
+          break;
+        }
+        if (tryConsolidateOneBlock(target, goalLen, 21)) {
+          done = true;
+          break;
+        }
+      }
+      // If a standalone 7G/6G block is the only feasible way off 2G/4G/5G (e.g. 16+7=23G), allow up to 23G
+      if (!done) {
+        for (const goalLen of [7, 6]) {
+          if (curMax >= goalLen) break;
+          if (tryConsolidateOneBlock(target, goalLen, 23)) break;
+        }
+      }
+    }
+
+    // Round 1B: Give every remaining non-Taşra person in the pool their best contiguous block (7 -> 6 -> 5 -> 4G)
+    for (const target of nonTasraTargets) {
+      const curMax = Math.max(0, ...getMesaiRuns(target.id).map(r => r.len));
+      if (curMax >= 7) continue;
+      for (const goalLen of targetGoals) {
+        if (curMax >= goalLen) break;
+        if (tryConsolidateOneBlock(target, goalLen, 21)) break;
+      }
+    }
+
+    // Round 2: Second contiguous block for Koşul 2 Taşra pilots (aiming for 7G+7G style when feasible within <= 26G MES)
+    for (const target of tasraTargets) {
+      const runsAfterFirst = getMesaiRuns(target.id);
+      const totalMesNow = runsAfterFirst.reduce((s, r) => s + r.len, 0);
+      const alreadyTwoGood = runsAfterFirst.filter(r => r.len >= 7).length >= 2;
+      if (!alreadyTwoGood && totalMesNow <= 21) {
+        const existingLongStarts = new Set(
+          runsAfterFirst.filter(r => r.len >= 4).map(r => r.start)
+        );
+        for (const goalLen of targetGoals) {
+          if (tryConsolidateOneBlock(target, goalLen, 26, existingLongStarts)) break;
+        }
+      }
+    }
+  }
+
   onProgress?.({ percent: 95, stage: 'FMI dinlenme blokları ve çakışma kontrolü yapılıyor...' });
   await yieldToUI(30);
 
