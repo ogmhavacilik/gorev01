@@ -1,0 +1,222 @@
+import {
+  DepartmentType,
+  FleetDepartment,
+  Location,
+  Personnel,
+  PersonnelType,
+  PlanningConditions,
+} from '../types';
+import {
+  MASTER_UNIT_SORT_ORDER,
+  getRegionsForDepartment,
+  isBell429StandbyRegion,
+  isDaireBaskanYardimcisi,
+  isPersonnelTasra,
+  resolveLocationFleetUnit,
+  resolvePersonnelUnit,
+} from '../constants/planningConfig';
+import { calculateTargetStats } from '../constants/rosterMath';
+
+export interface ApproxPersonDayBreakdown {
+  personId: string;
+  unit: FleetDepartment | 'Diğer';
+  totalSeasonDays: number;
+  dutyDays: number;
+  ankaraMesaiDays: number;
+  standbyDays: number;
+  fmiDays: number;
+  hasStandby: boolean;
+}
+
+export interface ApproxPoolSummary {
+  totalSeasonDays: number;
+  avgDutyDays: number;
+  avgAnkaraMesaiDays: number;
+  avgStandbyDays: number;
+  avgFmiDays: number;
+  byPersonId: Record<string, ApproxPersonDayBreakdown>;
+}
+
+const calcTotalSeasonDays = (startDate?: string, endDate?: string): number => {
+  if (!startDate || !endDate) return 189;
+  const s = new Date(`${startDate}T00:00:00Z`).getTime();
+  const e = new Date(`${endDate}T00:00:00Z`).getTime();
+  if (Number.isNaN(s) || Number.isNaN(e) || e < s) return 189;
+  return Math.floor((e - s) / 86400000) + 1;
+};
+
+const getLocDailySlots = (loc: Location): number => {
+  const mixed = Number(loc.requiredMixed) || 0;
+  if (mixed > 0) return mixed;
+  return (Number(loc.requiredExperienced) || 0) + (Number(loc.requiredNew) || 0);
+};
+
+export const estimateApproxMasterPoolBreakdown = ({
+  personnel,
+  locations,
+  department,
+  personnelType,
+  conditions,
+}: {
+  personnel: Personnel[];
+  locations: Location[];
+  department: DepartmentType;
+  personnelType: PersonnelType;
+  conditions: Partial<PlanningConditions>;
+}): ApproxPoolSummary => {
+  const startDate = conditions.startDate || '2026-05-07';
+  const endDate = conditions.endDate || '2026-11-11';
+  const totalSeasonDays = calcTotalSeasonDays(startDate, endDate);
+  const rotationDays = Math.max(3, Number(conditions.rotationDays) || 14);
+  const fmiPerRotation = Math.max(0, Number(conditions.fmiDays) ?? 5);
+
+  const byPersonId: Record<string, ApproxPersonDayBreakdown> = {};
+  if (personnel.length === 0) {
+    return {
+      totalSeasonDays,
+      avgDutyDays: 0,
+      avgAnkaraMesaiDays: totalSeasonDays,
+      avgStandbyDays: 0,
+      avgFmiDays: 0,
+      byPersonId,
+    };
+  }
+
+  const effectiveLocations =
+    locations.length > 0 ? locations : getRegionsForDepartment(department, personnelType);
+
+  const standbyLocs = effectiveLocations.filter(isBell429StandbyRegion);
+  const fieldLocs = effectiveLocations.filter(l => !isBell429StandbyRegion(l));
+
+  // Grup anahtarları: TÜMÜ modunda her filo yalnızca kendi bölge havuzuyla hesaplanır
+  const groups = new Map<FleetDepartment | 'Diğer', Personnel[]>();
+  if (department === 'TÜMÜ') {
+    MASTER_UNIT_SORT_ORDER.forEach(u => groups.set(u, []));
+    personnel.forEach(p => {
+      const u = resolvePersonnelUnit(p);
+      const list = groups.get(u) || [];
+      list.push(p);
+      groups.set(u, list);
+    });
+  } else {
+    groups.set(department, [...personnel]);
+  }
+
+  groups.forEach((groupPersonnel, groupKey) => {
+    if (groupPersonnel.length === 0) return;
+
+    const unitFieldLocs =
+      department === 'TÜMÜ' && groupKey !== 'Diğer'
+        ? fieldLocs.filter(l => resolveLocationFleetUnit(l, department) === groupKey)
+        : fieldLocs;
+
+    const effectiveFieldLocs =
+      unitFieldLocs.length > 0
+        ? unitFieldLocs
+        : groupKey !== 'Diğer'
+        ? getRegionsForDepartment(groupKey, personnelType).filter(l => !isBell429StandbyRegion(l))
+        : [];
+
+    const unitStats = calculateTargetStats(
+      groupPersonnel,
+      effectiveFieldLocs,
+      startDate,
+      endDate,
+      conditions
+    );
+
+    const isBellGroup =
+      groupKey === 'Bell-429' || (department === 'Bell-429' && groupKey !== 'AT-802' && groupKey !== 'T-70');
+    const dailySbSlots = isBellGroup
+      ? standbyLocs.reduce((sum, l) => sum + getLocDailySlots(l), 0)
+      : 0;
+    const totalSbManDays = dailySbSlots * totalSeasonDays;
+    const hasStandby = isBellGroup && totalSbManDays > 0;
+
+    // 1) Görev ve FMI gün tahmini (Katsayıya birebir duyarlı)
+    const preliminary = new Map<
+      string,
+      { dutyDays: number; fmiDays: number; spareDays: number; factor: number }
+    >();
+
+    groupPersonnel.forEach(p => {
+      const factor = Math.max(0, Number(p.workloadFactor) || 0);
+      const rawDuty = unitStats.targetsByPersonId[p.id] ?? 0;
+      const dutyDays = Math.min(totalSeasonDays, Math.max(0, Math.round(rawDuty)));
+      const rawFmi =
+        dutyDays > 0 && fmiPerRotation > 0
+          ? Math.round((dutyDays / rotationDays) * fmiPerRotation)
+          : 0;
+      const fmiDays = Math.min(Math.max(0, totalSeasonDays - dutyDays), rawFmi);
+      const spareDays = Math.max(0, totalSeasonDays - dutyDays - fmiDays);
+      preliminary.set(p.id, { dutyDays, fmiDays, spareDays, factor });
+    });
+
+    // 2) Bell-429 Ankara Bekleme dağılımı (Taşra sabit 28G, Merkez kalan bekleme havuzundan)
+    const standbyById = new Map<string, number>();
+    if (hasStandby) {
+      let remainingSb = totalSbManDays;
+      const eligible = groupPersonnel.filter(p => {
+        const pre = preliminary.get(p.id)!;
+        const hasManualZero =
+          typeof p.targetDutyDays === 'number' && !isNaN(p.targetDutyDays) && p.targetDutyDays === 0;
+        return p.role !== 'Öğrenci Pilot' && !hasManualZero && pre.factor > 0;
+      });
+
+      const tasraEligible = eligible.filter(isPersonnelTasra);
+      tasraEligible.forEach(p => {
+        const spare = preliminary.get(p.id)!.spareDays;
+        const alloc = Math.min(spare, 28, remainingSb);
+        standbyById.set(p.id, alloc);
+        remainingSb -= alloc;
+      });
+
+      const merkezEligible = eligible.filter(p => !isPersonnelTasra(p));
+      const weightOf = (p: Personnel): number => {
+        if (isDaireBaskanYardimcisi(p)) return 0.72;
+        if (p.amirlik) return 0.85;
+        return 1.1;
+      };
+      const weightSum = merkezEligible.reduce((sum, p) => sum + weightOf(p), 0);
+
+      merkezEligible.forEach(p => {
+        const spare = preliminary.get(p.id)!.spareDays;
+        const share = weightSum > 0 ? Math.round((remainingSb * weightOf(p)) / weightSum) : 0;
+        // Ankara mesai için tamamen sıfırlamadan makul bekleme payı uygula
+        const alloc = Math.min(spare, Math.max(0, share));
+        standbyById.set(p.id, alloc);
+      });
+    }
+
+    // 3) Kalan günler -> Ankara Mesai (toplam her zaman totalSeasonDays'e eşit)
+    groupPersonnel.forEach(p => {
+      const pre = preliminary.get(p.id)!;
+      const standbyDays = standbyById.get(p.id) || 0;
+      const ankaraMesaiDays = Math.max(
+        0,
+        totalSeasonDays - pre.dutyDays - pre.fmiDays - standbyDays
+      );
+      byPersonId[p.id] = {
+        personId: p.id,
+        unit: resolvePersonnelUnit(p),
+        totalSeasonDays,
+        dutyDays: pre.dutyDays,
+        ankaraMesaiDays,
+        standbyDays,
+        fmiDays: pre.fmiDays,
+        hasStandby,
+      };
+    });
+  });
+
+  const allValues = Object.values(byPersonId);
+  const count = Math.max(1, allValues.length);
+  return {
+    totalSeasonDays,
+    avgDutyDays: Math.round(allValues.reduce((s, v) => s + v.dutyDays, 0) / count),
+    avgAnkaraMesaiDays: Math.round(allValues.reduce((s, v) => s + v.ankaraMesaiDays, 0) / count),
+    avgStandbyDays: Math.round(allValues.reduce((s, v) => s + v.standbyDays, 0) / count),
+    avgFmiDays: Math.round(allValues.reduce((s, v) => s + v.fmiDays, 0) / count),
+    byPersonId,
+  };
+};

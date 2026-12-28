@@ -11,9 +11,11 @@ import {
   AmirlikType,
   DepartmentType,
   FleetDepartment,
+  Location,
   Personnel,
   PersonnelType,
   PilotExcuse,
+  PlanningConditions,
 } from '../types';
 import {
   AMIRLIK_COLORS,
@@ -28,12 +30,16 @@ import {
   sortPersonnelMasterPool,
 } from '../constants/planningConfig';
 import { formatTrDateShort } from '../utils/rosterAnalytics';
+import { estimateApproxMasterPoolBreakdown } from '../utils/approxTargetEstimator';
 
 interface MasterPoolEditorProps {
   personnel: Personnel[];
   setPersonnel: React.Dispatch<React.SetStateAction<Personnel[]>>;
   personnelType: PersonnelType;
   activeDept: DepartmentType;
+  locations?: Location[];
+  conditions?: PlanningConditions;
+  onUpdateSeasonDates?: (startDate: string, endDate: string) => void;
   onUpdatePersonField: (id: string, field: keyof Personnel, value: unknown) => void;
   onRemovePerson: (id: string) => void;
   newPersonName: string;
@@ -47,6 +53,9 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
   setPersonnel,
   personnelType,
   activeDept,
+  locations = [],
+  conditions,
+  onUpdateSeasonDates,
   onUpdatePersonField,
   onRemovePerson,
   newPersonName,
@@ -85,6 +94,50 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
       );
     });
   }, [sortedPool, searchQuery, unitFilter, amirlikFilter]);
+
+  const approxSummary = useMemo(
+    () =>
+      estimateApproxMasterPoolBreakdown({
+        personnel: sortedPool,
+        locations,
+        department: activeDept,
+        personnelType,
+        conditions: conditions || {},
+      }),
+    [sortedPool, locations, activeDept, personnelType, conditions]
+  );
+
+  const filteredApproxAverages = useMemo(() => {
+    const count = filteredPool.length;
+    if (count === 0) {
+      return {
+        count: 0,
+        dutyDays: 0,
+        ankaraMesaiDays: 0,
+        standbyDays: 0,
+        fmiDays: 0,
+      };
+    }
+    let duty = 0;
+    let mesai = 0;
+    let standby = 0;
+    let fmi = 0;
+    filteredPool.forEach(p => {
+      const item = approxSummary.byPersonId[p.id];
+      if (!item) return;
+      duty += item.dutyDays;
+      mesai += item.ankaraMesaiDays;
+      standby += item.standbyDays;
+      fmi += item.fmiDays;
+    });
+    return {
+      count,
+      dutyDays: Math.round(duty / count),
+      ankaraMesaiDays: Math.round(mesai / count),
+      standbyDays: Math.round(standby / count),
+      fmiDays: Math.round(fmi / count),
+    };
+  }, [filteredPool, approxSummary]);
 
   const stats = useMemo(() => {
     const unitCounts: Record<string, number> = { 'Bell-429': 0, 'T-70': 0, 'AT-802': 0 };
@@ -126,6 +179,9 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
   const handleClearExcuseSlot = (personId: string, slotIndex: number) => {
     handleUpdateExcuseSlot(personId, slotIndex, { date: '', reason: '' });
   };
+
+  const activeStartDate = conditions?.startDate || '2026-05-07';
+  const activeEndDate = conditions?.endDate || '2026-11-11';
 
   return (
     <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
@@ -174,7 +230,7 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
           </div>
         </div>
 
-        {/* Arama ve Filtreler */}
+        {/* Arama, Filtreler ve Sezon / Takribi Dağılım Özeti */}
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative flex-1 min-w-[180px]">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -207,7 +263,53 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
               <option key={a} value={a}>{a}</option>
             ))}
           </select>
+          {onUpdateSeasonDates && (
+            <div className="flex items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2 py-1 text-[11px] text-slate-600">
+              <span className="font-semibold text-slate-700">Sezon:</span>
+              <input
+                type="date"
+                value={activeStartDate}
+                onChange={e => onUpdateSeasonDates(e.target.value, activeEndDate)}
+                className="text-[11px] font-mono text-slate-700 bg-transparent outline-none cursor-pointer"
+                title="Sezon Başlangıç Tarihi"
+              />
+              <span className="text-slate-400">–</span>
+              <input
+                type="date"
+                value={activeEndDate}
+                onChange={e => onUpdateSeasonDates(activeStartDate, e.target.value)}
+                className="text-[11px] font-mono text-slate-700 bg-transparent outline-none cursor-pointer"
+                title="Sezon Bitiş Tarihi"
+              />
+              <span className="ml-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-mono font-bold">
+                {approxSummary.totalSeasonDays}G
+              </span>
+            </div>
+          )}
         </div>
+
+        {/* Filtrelenen Liste İçin Takribi Ortalama Dağılım Şeridi */}
+        {filteredPool.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white border border-slate-200 text-[11px]">
+            <div className="font-semibold text-slate-700">
+              Filtrelenen Liste ({filteredApproxAverages.count} Kişi) · Görev Katsayısına Göre Takribi Ort. ({approxSummary.totalSeasonDays}G · Kesin Değildir):
+            </div>
+            <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums">
+              <span className="text-indigo-700">
+                Görev: <strong>≈{filteredApproxAverages.dutyDays}G</strong>
+              </span>
+              <span className="text-sky-700">
+                Ankara Mesai: <strong>≈{filteredApproxAverages.ankaraMesaiDays}G</strong>
+              </span>
+              <span className="text-amber-700">
+                Bekleme: <strong>≈{filteredApproxAverages.standbyDays}G</strong>
+              </span>
+              <span className="text-slate-600">
+                FMI: <strong>≈{filteredApproxAverages.fmiDays}G</strong>
+              </span>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Tablo */}
@@ -217,15 +319,21 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
         </div>
       ) : (
         <div className="max-h-[420px] overflow-auto">
-          <table className="w-full text-left text-xs border-collapse min-w-[920px]">
+          <table className="w-full text-left text-xs border-collapse min-w-[1160px]">
             <thead className="bg-slate-50 text-slate-600 sticky top-0 z-10 border-b border-slate-200">
               <tr>
-                <th className="py-2.5 px-3 font-semibold w-14">#</th>
+                <th className="py-2.5 px-3 font-semibold w-12">#</th>
                 <th className="py-2.5 px-3 font-semibold w-28">Birim</th>
-                <th className="py-2.5 px-3 font-semibold min-w-[180px]">Personel Adı</th>
-                <th className="py-2.5 px-3 font-semibold w-44">Görevi</th>
+                <th className="py-2.5 px-3 font-semibold min-w-[175px]">Personel Adı</th>
+                <th className="py-2.5 px-3 font-semibold w-40">Görevi</th>
                 <th className="py-2.5 px-3 font-semibold w-44">Birim Amirliği</th>
                 <th className="py-2.5 px-3 font-semibold w-24 text-center">Katsayı</th>
+                <th className="py-2 px-3 font-semibold min-w-[260px] text-center">
+                  <div>Hedef Gün (Takribi · {approxSummary.totalSeasonDays}G)</div>
+                  <div className="text-[10px] font-normal text-slate-400">
+                    Görev katsayısına göre yaklaşık dağılım
+                  </div>
+                </th>
                 <th className="py-2.5 px-3 font-semibold w-36 text-center">Özellik</th>
                 <th className="py-2.5 px-3 font-semibold w-36 text-center">Mazeret (1–3)</th>
                 <th className="py-2.5 px-3 font-semibold text-right w-12">Sil</th>
@@ -237,6 +345,14 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
                 const isDby = isDaireBaskanYardimcisi(p);
                 const isTasra = isPersonnelTasra(p);
                 const excuses = getPersonExcuses(p);
+                const approx = approxSummary.byPersonId[p.id] || {
+                  totalSeasonDays: approxSummary.totalSeasonDays,
+                  dutyDays: 0,
+                  ankaraMesaiDays: approxSummary.totalSeasonDays,
+                  standbyDays: 0,
+                  fmiDays: 0,
+                  hasStandby: false,
+                };
                 return (
                   <tr key={p.id} className="hover:bg-slate-50/70">
                     <td className="py-2 px-3 font-mono tabular-nums text-slate-500">
@@ -332,6 +448,31 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
                         <span className="text-slate-500 font-semibold w-7 text-center">
                           {(isDby ? 1.5 : p.ankaraFactor).toFixed(1)}
                         </span>
+                      </div>
+                    </td>
+                    <td
+                      className="py-1.5 px-3"
+                      title={`Görev katsayısına göre takribi ${approx.totalSeasonDays} gün dağılımı (kesin değildir): ≈${approx.dutyDays}G Görev + ≈${approx.ankaraMesaiDays}G Ankara Mesai + ≈${approx.standbyDays}G Bekleme + ≈${approx.fmiDays}G FMI`}
+                    >
+                      <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[10.5px] font-mono tabular-nums bg-slate-50/80 border border-slate-200/80 rounded-md px-2.5 py-1">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="text-slate-500 font-sans">Görev</span>
+                          <strong className="text-indigo-700">≈{approx.dutyDays}G</strong>
+                        </div>
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="text-slate-500 font-sans whitespace-nowrap">Ankara Mesai</span>
+                          <strong className="text-sky-700">≈{approx.ankaraMesaiDays}G</strong>
+                        </div>
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="text-slate-500 font-sans">Bekleme</span>
+                          <strong className={approx.standbyDays > 0 ? 'text-amber-700' : 'text-slate-400'}>
+                            ≈{approx.standbyDays}G
+                          </strong>
+                        </div>
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="text-slate-500 font-sans">FMI</span>
+                          <strong className="text-slate-600">≈{approx.fmiDays}G</strong>
+                        </div>
                       </div>
                     </td>
                     <td className="py-2 px-3 text-center">

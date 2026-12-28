@@ -1154,6 +1154,15 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
               setPersonnel={setPersonnel}
               personnelType={activeType}
               activeDept={activeDept}
+              locations={locations}
+              conditions={conditions}
+              onUpdateSeasonDates={(startDate, endDate) =>
+                setConditions(prev => ({
+                  ...prev,
+                  startDate: startDate || prev.startDate,
+                  endDate: endDate || prev.endDate,
+                }))
+              }
               onUpdatePersonField={handleUpdatePerson}
               onRemovePerson={handleRemovePerson}
               newPersonName={newPersonName}
