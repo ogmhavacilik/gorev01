@@ -21,17 +21,23 @@ import {
   CheckCircle2,
   Table2,
   ListChecks,
+  CalendarX,
+  Building2,
 } from 'lucide-react';
 import {
+  AMIRLIK_COLORS,
   ROLE_COLORS,
   STANDARD_PLAIN_ROLES,
   TECH_MAINTENANCE_ROLES,
   getBell429TasraCityRank,
+  getPersonExcuses,
   getShortLocationCode,
   isBell429StandbyRegion,
-  isBell429TasraPerson,
+  isBirimAmiriOrSecondary,
+  isPersonnelTasra,
   resolvePersonnelUnit,
 } from '../constants/planningConfig';
+import { detectAutoLeaveWeeks } from '../utils/rosterAnalytics';
 import { buildWeeklyPlanRows } from '../utils/weeklyPlanBuilder';
 import DutySwapModal, { SwapPlanPayload } from './DutySwapModal';
 
@@ -81,6 +87,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
   effectiveBell429Mode,
 }) => {
   const [viewMode, setViewMode] = useState<'daily' | 'weekly'>('daily');
+  const [scopeFilter, setScopeFilter] = useState<'ALL' | 'AMIRLIK'>('ALL');
   const [weekOffset, setWeekOffset] = useState(0);
   const [isSwapMode, setIsSwapMode] = useState(false);
   const [isSwapModalOpen, setIsSwapModalOpen] = useState(false);
@@ -128,8 +135,8 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
   const sortedPersonnel = useMemo(() => {
     const unitOrder: Record<string, number> = {
       'Bell-429': 0,
-      'AT-802': 1,
-      'T-70': 2,
+      'T-70': 1,
+      'AT-802': 2,
       Diğer: 3,
     };
     const dutyDaysById = new Map<string, number>();
@@ -145,9 +152,21 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
     });
     const isTasra = (p: Personnel) =>
       (department === 'Bell-429' || resolvePersonnelUnit(p) === 'Bell-429') &&
-      isBell429TasraPerson(p);
+      isPersonnelTasra(p);
 
     return [...personnel].sort((a, b) => {
+      const aTitled = isBirimAmiriOrSecondary(a);
+      const bTitled = isBirimAmiriOrSecondary(b);
+      if (department === 'TÜMÜ' || scopeFilter === 'AMIRLIK' || personnelType === 'Pilot') {
+        if (aTitled !== bTitled) return Number(bTitled) - Number(aTitled);
+        const ua = unitOrder[resolvePersonnelUnit(a)] ?? 9;
+        const ub = unitOrder[resolvePersonnelUnit(b)] ?? 9;
+        if (ua !== ub) return ua - ub;
+        if (aTitled && bTitled) {
+          const fDiff = (a.workloadFactor ?? 1) - (b.workloadFactor ?? 1);
+          if (Math.abs(fDiff) > 0.001) return fDiff;
+        }
+      }
       const aT = isTasra(a);
       const bT = isTasra(b);
       if (aT !== bT) return Number(bT) - Number(aT);
@@ -157,14 +176,42 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
         const diff = (dutyDaysById.get(a.id) || 0) - (dutyDaysById.get(b.id) || 0);
         if (diff !== 0) return diff;
       }
-      if (department === 'TÜMÜ') {
-        const ua = unitOrder[resolvePersonnelUnit(a)] ?? 9;
-        const ub = unitOrder[resolvePersonnelUnit(b)] ?? 9;
-        if (ua !== ub) return ua - ub;
-      }
       return a.orderNo - b.orderNo;
     });
-  }, [personnel, assignments, department]);
+  }, [personnel, assignments, department, scopeFilter, personnelType]);
+
+  const amirlikPersonnelCount = useMemo(
+    () => personnel.filter(p => isBirimAmiriOrSecondary(p)).length,
+    [personnel]
+  );
+
+  const displayedPersonnel = useMemo(
+    () =>
+      scopeFilter === 'AMIRLIK'
+        ? sortedPersonnel.filter(p => isBirimAmiriOrSecondary(p))
+        : sortedPersonnel,
+    [sortedPersonnel, scopeFilter]
+  );
+
+  const excuseReasonMap = useMemo(() => {
+    const map = new Map<string, string>();
+    personnel.forEach(p => {
+      getPersonExcuses(p).forEach(exc => {
+        map.set(`${p.id}::${exc.date}`, exc.reason || 'Mazeret tanımlı');
+      });
+    });
+    return map;
+  }, [personnel]);
+
+  const autoLeaveWeeksByPerson = useMemo(() => {
+    const map = new Map<string, number>();
+    if (conditions.autoDetectLeaveWeeks === false) return map;
+    personnel.forEach(p => {
+      const wks = detectAutoLeaveWeeks(p.id, assignments, locations, allDates);
+      if (wks.length > 0) map.set(p.id, wks.length);
+    });
+    return map;
+  }, [personnel, assignments, locations, allDates, conditions.autoDetectLeaveWeeks]);
 
   const locMap = useMemo(() => {
     const map = new Map<string, Location>();
@@ -489,6 +536,34 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
               Haftalık Özet ({weeklyRows.length}H)
             </button>
           </div>
+
+          {amirlikPersonnelCount > 0 && (
+            <div className="flex items-center bg-slate-100 p-1 rounded-lg border border-slate-200">
+              <button
+                type="button"
+                onClick={() => setScopeFilter('ALL')}
+                className={`px-2.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  scopeFilter === 'ALL'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Tüm Kadro ({personnel.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setScopeFilter('AMIRLIK')}
+                className={`flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  scopeFilter === 'AMIRLIK'
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Building2 className="w-3.5 h-3.5" />
+                Birim Amirlikleri ({amirlikPersonnelCount})
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -674,7 +749,9 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                   </tr>
                 </thead>
                 <tbody>
-                  {sortedPersonnel.map(p => (
+                  {displayedPersonnel.map(p => {
+                    const leaveCount = autoLeaveWeeksByPerson.get(p.id) || 0;
+                    return (
                     <tr key={p.id} className="border-b border-slate-100 last:border-0 hover:bg-slate-50/50">
                       <td className="p-2.5 border-r border-slate-200 bg-white sticky left-0 z-10">
                         <div className="flex items-baseline gap-2">
@@ -683,7 +760,20 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                           </span>
                           <span className="text-xs font-semibold text-slate-900 truncate">{p.name}</span>
                         </div>
-                        <div className="text-[11px] text-slate-500 mt-0.5 pl-6 truncate">
+                        <div className="text-[11px] text-slate-500 mt-0.5 pl-6 flex items-center gap-1 flex-wrap">
+                          {department === 'TÜMÜ' && (
+                            <span
+                              className={`text-[9px] font-semibold px-1.5 py-0.5 rounded border ${
+                                resolvePersonnelUnit(p) === 'Bell-429'
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  : resolvePersonnelUnit(p) === 'T-70'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                  : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                              }`}
+                            >
+                              {resolvePersonnelUnit(p)}
+                            </span>
+                          )}
                           <span
                             className={
                               ROLE_COLORS[p.role]
@@ -694,10 +784,27 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                           >
                             {p.role}
                           </span>
-                          <span className="mx-1 text-slate-300">·</span>
+                          <span className="text-slate-300">·</span>
                           <span className="font-mono tabular-nums">{p.workloadFactor}</span>
+                          {p.amirlik && (
+                            <span
+                              className={`text-[9px] font-semibold px-1.5 py-0.5 rounded border ${
+                                AMIRLIK_COLORS[p.amirlik] || 'bg-slate-100 text-slate-600 border-slate-200'
+                              }`}
+                            >
+                              {p.amirlik.replace(' Amirliği', '')}
+                            </span>
+                          )}
+                          {leaveCount > 0 && (
+                            <span
+                              title={`Ardışık 4 günden az Ankara mesaisi tespit edilen ${leaveCount} hafta (İzin Varsayılan Hafta)`}
+                              className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200"
+                            >
+                              İzin: {leaveCount}H
+                            </span>
+                          )}
                           {typeof p.targetDutyDays === 'number' && (
-                            <span className="ml-1 text-indigo-600 font-mono">
+                            <span className="text-indigo-600 font-mono">
                               (Hedef:{p.targetDutyDays}G)
                             </span>
                           )}
@@ -707,6 +814,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                         const status = getStatusForPerson(p.id, date);
                         const d = new Date(date + 'T00:00:00Z');
                         const isWeekend = d.getUTCDay() === 0 || d.getUTCDay() === 6;
+                        const excuseReason = excuseReasonMap.get(`${p.id}::${date}`);
 
                         let styleClass = '';
                         let cellContent = '';
@@ -739,10 +847,12 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                             break;
                           case 'ANKARA':
                           default:
-                            styleClass = isWeekend
+                            styleClass = excuseReason
+                              ? 'bg-red-50 text-red-700 border-red-300 font-bold'
+                              : isWeekend
                               ? 'bg-slate-100 text-slate-300'
                               : 'bg-white text-slate-300';
-                            cellContent = 'ANK';
+                            cellContent = excuseReason ? 'MAZ' : 'ANK';
                             break;
                         }
 
@@ -759,26 +869,31 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                           >
                             <div
                               title={`${status.label}${
+                                excuseReason ? ` · MAZERET: ${excuseReason}` : ''
+                              }${
                                 status.isFixed ? ' (Sabit Atama)' : ''
                               }${
                                 status.isSupportDuty ? ' (Bell-429 Dış Görev Destekleme)' : ''
                               } (${date})`}
                               className={`relative h-full w-full flex items-center justify-center text-[10px] font-mono font-semibold rounded border transition-all ${styleClass} ${
-                                status.type === 'ANKARA' ? 'border-transparent font-normal' : ''
+                                status.type === 'ANKARA' && !excuseReason ? 'border-transparent font-normal' : ''
                               } ${canClick ? 'cursor-pointer hover:opacity-80' : ''} ${
                                 isSelected ? 'ring-2 ring-indigo-600 ring-offset-1 z-10' : ''
-                              }`}
+                              } ${excuseReason ? 'ring-1 ring-red-400' : ''}`}
                             >
                               {status.isFixed && (
                                 <Pin className="w-2.5 h-2.5 text-sky-700 absolute top-0.5 right-0.5" />
                               )}
-                              {status.type === 'ANKARA' ? '·' : cellContent}
+                              {excuseReason && (
+                                <CalendarX className="w-2.5 h-2.5 text-red-600 absolute top-0.5 left-0.5" />
+                              )}
+                              {status.type === 'ANKARA' && !excuseReason ? '·' : cellContent}
                             </div>
                           </td>
                         );
                       })}
                     </tr>
-                  ))}
+                  );})}
                 </tbody>
 
                 {/* Aligned Ankara Pair / Group Daily Tracking Rows */}

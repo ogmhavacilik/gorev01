@@ -4,19 +4,31 @@ import {
   DepartmentType,
   FleetDepartment,
   Location,
+  Personnel,
   PersonnelType,
+  PlanningConditions,
   RosterAssignment,
 } from '../types';
 import {
   WEEKDAY_OPTIONS,
+  getBell429TasraCityRank,
+  getPersonExcuses,
   getRegionsForDepartment,
   getShortLocationCode,
-  getBell429TasraCityRank,
   isBell429StandbyRegion,
   isBell429TasraPerson,
+  isBirimAmiriOrSecondary,
   resolvePersonnelUnit,
+  sortPersonnelMasterPool,
 } from '../constants/planningConfig';
 import { buildWeeklyPlanRows } from './weeklyPlanBuilder';
+import {
+  buildDateList,
+  buildPersonDayStatusMap,
+  detectAutoLeaveWeeks,
+  evaluateAmirlikCompliance,
+  formatTrDateShort,
+} from './rosterAnalytics';
 
 export interface ExcelPersonStat {
   id: string;
@@ -57,6 +69,9 @@ export interface ExportStatisticsParams {
   personnelStats: ExcelPersonStat[];
   getDaysDiff: (start: string, end: string) => number;
   formatDateRange: (start: string, end: string) => string;
+  rawPersonnel?: Personnel[];
+  rawAssignments?: RosterAssignment[];
+  conditions?: PlanningConditions;
 }
 
 const colIndexToLetter = (idx: number): string => {
@@ -605,6 +620,9 @@ export const buildStatisticsWorkbookBuffer = async ({
   personnelStats,
   getDaysDiff,
   formatDateRange,
+  rawPersonnel,
+  rawAssignments,
+  conditions,
 }: ExportStatisticsParams): Promise<Uint8Array> => {
   const isAllUnits = department === 'TÜMÜ';
   const withUnit = personnelStats.map(p => {
@@ -3027,6 +3045,273 @@ export const buildStatisticsWorkbookBuffer = async ({
         hasStandbyLocations
       );
     }
+  }
+
+  // Dedicated "Birim Amirlikleri" Worksheet (appended AFTER ws3/ws4/ws5 so sheet3 live chart index never shifts)
+  {
+    const wsAmirlik = wb.addWorksheet('Birim Amirlikleri', {
+      properties: { tabColor: { argb: 'FF4F46E5' } },
+      views: [{ showGridLines: true }],
+    });
+
+    const amirlikCols = [
+      6, 12, 26, 23, 20, 26, 11, 11, 12, 14, 10, 13, 13, 18, 34,
+    ];
+    amirlikCols.forEach((w, idx) => {
+      wsAmirlik.getColumn(idx + 1).width = w;
+    });
+
+    const effectiveRawPersonnel: Personnel[] =
+      rawPersonnel && rawPersonnel.length > 0
+        ? rawPersonnel
+        : personnelStats.map(s => ({
+            id: s.id,
+            orderNo: s.orderNo,
+            name: s.fullName,
+            role: s.role,
+            experience: 'N/F' as const,
+            workloadFactor: 1.0,
+            ankaraFactor: 1.0,
+            fleetUnit: s.unit && s.unit !== 'Diğer' ? s.unit : undefined,
+          }));
+
+    const effectiveRawAssignments: RosterAssignment[] =
+      rawAssignments && rawAssignments.length > 0
+        ? rawAssignments
+        : personnelStats.flatMap(s => s.assignments || []);
+
+    const amirlikDateList = buildDateList(
+      seasonStartDate || '2026-05-07',
+      seasonEndDate || '2026-11-11'
+    );
+    const amirlikCompliance = evaluateAmirlikCompliance(
+      effectiveRawPersonnel,
+      effectiveRawAssignments,
+      locations,
+      amirlikDateList
+    );
+
+    const secondaryPeople = sortPersonnelMasterPool(
+      effectiveRawPersonnel.filter(p => isBirimAmiriOrSecondary(p))
+    );
+
+    // Title Banner
+    wsAmirlik.mergeCells(1, 1, 1, 15);
+    const titleCell = wsAmirlik.getCell(1, 1);
+    titleCell.value = `BİRİM AMİRLİKLERİ VE İKİNCİL SORUMLU PERSONEL ANALİZİ — ${department} · ${personnelType}`;
+    titleCell.font = { bold: true, size: 13, color: { argb: 'FFFFFFFF' } };
+    titleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
+    titleCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    wsAmirlik.getRow(1).height = 28;
+
+    wsAmirlik.mergeCells(2, 1, 2, 15);
+    const subCell = wsAmirlik.getCell(2, 1);
+    subCell.value = `Dönem: ${seasonRangeLabel}  |  Birim Sıralaması: Bell-429 → T-70 → AT-802  |  Not: Bu personel kendi hava aracı biriminin sayfalarında da normal şekilde yer alır.`;
+    subCell.font = { italic: true, size: 10, color: { argb: 'FF475569' } };
+    subCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+    subCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    wsAmirlik.getRow(2).height = 20;
+
+    // Section 1: 4 Amirlik Ankara Bulundurma Normu Özeti
+    let curRow = 4;
+    wsAmirlik.mergeCells(curRow, 1, curRow, 8);
+    const sec1 = wsAmirlik.getCell(curRow, 1);
+    sec1.value = '1. BİRİM AMİRLİKLERİ ANKARA BULUNDURMA NORMLARI ÖZETİ';
+    sec1.font = { bold: true, size: 10.5, color: { argb: 'FF1E3A8A' } };
+    sec1.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDBEAFE' } };
+    sec1.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    wsAmirlik.getRow(curRow).height = 22;
+    curRow++;
+
+    const summaryHeaders = [
+      'Sıra',
+      'Birim Amirliği',
+      'Üye Sayısı',
+      'Ankara’da Bulunan Gün',
+      'Eksik Gün',
+      'Min / Max Ankara',
+      'Denge Farkı',
+      'Durum',
+    ];
+    summaryHeaders.forEach((h, i) => {
+      const c = wsAmirlik.getCell(curRow, i + 1);
+      c.value = h;
+      c.font = { bold: true, size: 9.5, color: { argb: 'FFFFFFFF' } };
+      c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF334155' } };
+      c.alignment = { vertical: 'middle', horizontal: i === 1 ? 'left' : 'center', wrapText: true };
+      c.border = {
+        top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+      };
+    });
+    wsAmirlik.getRow(curRow).height = 22;
+    curRow++;
+
+    amirlikCompliance.forEach((item, idx) => {
+      const vals = [
+        idx + 1,
+        item.amirlik,
+        item.members.length,
+        item.members.length > 0 ? `${item.coveredDays} / ${item.totalDays}` : '—',
+        item.members.length > 0 ? item.missingDates.length : '—',
+        item.members.length > 0 ? `${item.minAnkaraDays} / ${item.maxAnkaraDays}` : '—',
+        item.members.length > 1 ? item.imbalanceDays : '—',
+        item.members.length === 0 ? 'Üye Yok' : item.isCompliant ? 'Uygun' : 'Eksik Gün Var',
+      ];
+      vals.forEach((v, i) => {
+        const c = wsAmirlik.getCell(curRow, i + 1);
+        c.value = v;
+        c.font = {
+          size: 9.5,
+          bold: i === 1 || i === 7,
+          color: {
+            argb:
+              i === 7 && item.members.length > 0
+                ? item.isCompliant
+                  ? 'FF047857'
+                  : 'FFB45309'
+                : 'FF1E293B',
+          },
+        };
+        c.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: idx % 2 === 0 ? 'FFFFFFFF' : 'FFF8FAFC' },
+        };
+        c.alignment = { vertical: 'middle', horizontal: i === 1 ? 'left' : 'center' };
+        c.border = {
+          top: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          left: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          right: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+        };
+      });
+      wsAmirlik.getRow(curRow).height = 20;
+      curRow++;
+    });
+
+    // Section 2: Per-person detail for all amirlik & secondary-role personnel
+    curRow += 1;
+    wsAmirlik.mergeCells(curRow, 1, curRow, 15);
+    const sec2 = wsAmirlik.getCell(curRow, 1);
+    sec2.value = `2. BİRİM AMİRLERİ VE İKİNCİL SORUMLU PERSONEL DAĞILIM DETAYI (${secondaryPeople.length} Kişi)`;
+    sec2.font = { bold: true, size: 10.5, color: { argb: 'FF1E3A8A' } };
+    sec2.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDBEAFE' } };
+    sec2.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    wsAmirlik.getRow(curRow).height = 22;
+    curRow++;
+
+    const detailHeaders = [
+      'Sıra',
+      'Birim',
+      'Personel Adı',
+      'Birim Amirliği',
+      'Görevi',
+      'İkincil Sorumluluk',
+      'Görev Kat.',
+      'Ankara Kat.',
+      'Dış Görev (G)',
+      'Ankara Bekleme (G)',
+      'FMİ (G)',
+      'Ankara Mesai (G)',
+      'Toplam Ankara (G)',
+      'İzin Varsayılan Hafta',
+      'Mazeret Tarihleri',
+    ];
+    detailHeaders.forEach((h, i) => {
+      const c = wsAmirlik.getCell(curRow, i + 1);
+      c.value = h;
+      c.font = { bold: true, size: 9, color: { argb: 'FFFFFFFF' } };
+      c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF334155' } };
+      c.alignment = {
+        vertical: 'middle',
+        horizontal: i === 2 || i === 3 || i === 4 || i === 5 || i === 14 ? 'left' : 'center',
+        wrapText: true,
+      };
+      c.border = {
+        top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+      };
+    });
+    wsAmirlik.getRow(curRow).height = 28;
+    curRow++;
+
+    secondaryPeople.forEach((p, idx) => {
+      const dm = buildPersonDayStatusMap(p.id, effectiveRawAssignments, locations);
+      let dutyDays = 0;
+      let standbyDays = 0;
+      let fmiDaysCount = 0;
+      let mesaiDays = 0;
+      amirlikDateList.forEach(d => {
+        const k = dm.get(d)?.kind || 'MESAI';
+        if (k === 'GOREV') dutyDays++;
+        else if (k === 'STANDBY_ANKARA') standbyDays++;
+        else if (k === 'FMI') fmiDaysCount++;
+        else mesaiDays++;
+      });
+      const leaveWeeks =
+        conditions?.autoDetectLeaveWeeks !== false
+          ? detectAutoLeaveWeeks(p.id, effectiveRawAssignments, locations, amirlikDateList)
+          : [];
+      const excuses = getPersonExcuses(p);
+      const excText =
+        excuses.length > 0
+          ? excuses
+              .map(e => `${formatTrDateShort(e.date)}${e.reason ? ' - ' + e.reason : ''}`)
+              .join(' | ')
+          : '—';
+
+      const vals = [
+        idx + 1,
+        resolvePersonnelUnit(p),
+        p.name,
+        p.amirlik || '—',
+        p.role,
+        p.secondaryResponsibilities?.join(', ') || '—',
+        p.workloadFactor,
+        p.ankaraFactor,
+        dutyDays,
+        standbyDays,
+        fmiDaysCount,
+        mesaiDays,
+        standbyDays + mesaiDays,
+        leaveWeeks.length > 0 ? `${leaveWeeks.length} Hafta` : '—',
+        excText,
+      ];
+      vals.forEach((v, i) => {
+        const c = wsAmirlik.getCell(curRow, i + 1);
+        c.value = v;
+        c.font = {
+          size: 9,
+          bold: i === 2 || i === 12,
+          color: { argb: i === 14 && excuses.length > 0 ? 'FF991B1B' : 'FF1E293B' },
+        };
+        c.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: idx % 2 === 0 ? 'FFFFFFFF' : 'FFF8FAFC' },
+        };
+        if (i === 6 || i === 7) c.numFmt = '0.0';
+        if (i >= 8 && i <= 12) c.numFmt = '#,##0';
+        c.alignment = {
+          vertical: 'middle',
+          horizontal: i === 2 || i === 3 || i === 4 || i === 5 || i === 14 ? 'left' : 'center',
+          wrapText: i === 14 || i === 5,
+        };
+        c.border = {
+          top: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          left: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          right: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+        };
+      });
+      wsAmirlik.getRow(curRow).height = 20;
+      curRow++;
+    });
   }
 
   const excelJsBuffer = await wb.xlsx.writeBuffer();

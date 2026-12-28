@@ -60,10 +60,10 @@ const App: React.FC = () => {
   const [viewMode, setViewMode] = useState<'wizard' | 'workspace'>('wizard');
   const [wizardInitialStep, setWizardInitialStep] = useState<number>(1);
 
-  const [department, setDepartment] = useState<DepartmentType | null>('AT-802');
+  const [department, setDepartment] = useState<DepartmentType | null>('TÜMÜ');
   const [personnelType, setPersonnelType] = useState<PersonnelType | null>('Pilot');
   const [rosterMap, setRosterMap] = useState<Record<string, Personnel[]>>(buildInitialRosterMap);
-  const [locations, setLocations] = useState<Location[]>(() => getRegionsForDepartment('AT-802', 'Pilot'));
+  const [locations, setLocations] = useState<Location[]>(() => getRegionsForDepartment('TÜMÜ', 'Pilot'));
   const [conditions, setConditions] = useState<PlanningConditions>(DEFAULT_CONDITIONS);
   const [completedPlans, setCompletedPlans] = useState<Record<string, CompletedPlanEntry>>({});
   const [showReloadConfirmModal, setShowReloadConfirmModal] = useState(false);
@@ -440,7 +440,7 @@ const App: React.FC = () => {
     setConditions(finalConditions);
 
     // TÜMÜ seçildiğinde mevcut kayıtlı AT-802, T-70 ve Bell-429 planları hiç değiştirilmeden aktarılır
-    if (dept === 'TÜMÜ') {
+    if (dept === 'TÜMÜ' && pType !== 'Pilot') {
       const combined = buildCombinedAllUnitsPlan(pType, completedPlans);
       if (combined) {
         setRosterMap(prev => ({
@@ -557,7 +557,7 @@ const App: React.FC = () => {
     const activeType = personnelType || 'Pilot';
     const activeConds = nextConditions || conditions;
 
-    if (activeDept === 'TÜMÜ') {
+    if (activeDept === 'TÜMÜ' && activeType !== 'Pilot') {
       handleOpenAllUnits(activeType);
       return;
     }

@@ -5,6 +5,17 @@ export type PersonnelType = 'Pilot' | 'Uçuş Teknisyeni';
 
 export type ExperienceLevel = 'Tecrübeli' | 'Yeni' | 'N/F';
 
+export type AmirlikType =
+  | 'Harekat Amirliği'
+  | 'Personel Amirliği'
+  | 'Kalite Amirliği'
+  | 'Ekip Planlama Amirliği';
+
+export interface PilotExcuse {
+  date: string; // YYYY-MM-DD
+  reason: string; // Kısa açıklama (örn: "Kızımın düğünü var")
+}
+
 export interface Personnel {
   id: string;
   orderNo: number; // Sıra No
@@ -15,7 +26,12 @@ export interface Personnel {
   ankaraFactor: number; // Ankara Katsayısı (0.0 - 2.0)
   previousDutyDays?: number; // Geçmiş program / önceki dönem görev günü
   targetDutyDays?: number; // Manuel belirlenen hedef görev günü (opsiyonel; boşsa katsayıdan hesaplanır)
-  fleetUnit?: FleetDepartment; // Tüm Birimler görünümünde personelin bağlı olduğu hava aracı birimi
+  fleetUnit?: FleetDepartment; // Bağlı olduğu hava aracı birimi (Bell-429 / T-70 / AT-802)
+  amirlik?: AmirlikType | ''; // Birim Amirliği (Harekat, Personel, Kalite, Ekip Planlama)
+  secondaryResponsibilities?: string[]; // Ek ikincil sorumluluklar
+  isTasra?: boolean; // Taşra ekibi işareti
+  isDaireBaskanYrd?: boolean; // Daire Başkan Yardımcısı işareti (görev katsayısı 0.5, çakışma yasak)
+  excuses?: PilotExcuse[]; // En fazla 3 mazeret tarihi ve açıklaması (Mazeret 1, 2, 3)
 }
 
 export interface FixedAssignmentRule {
@@ -60,6 +76,10 @@ export interface PlanningConditions {
   includePreviousDutyBalance: boolean; // Geçmiş dönem gün dengesini hesaplamaya dahil et
   requireSecondaryRoleAnkaraPresence?: boolean; // İkincil görevi olanlarda en az 1 kişi Ankara mesai zorunlu
   requireTechMaintenanceAnkaraRotation?: boolean; // Bakım Yönetimi / Yer Destek / Takımhane içinde en az 1 kişi Ankara'da devir daim
+  enforceAmirlikAnkaraNorm?: boolean; // 4 amirlikte her zaman en az 1 kişi Ankara'da (Bekleme veya Mesai)
+  enforceDbyNoOverlap?: boolean; // İki Daire Başkan Yardımcısı aynı anda görevde olamaz
+  enforceTasra28DayStandby?: boolean; // Taşra ekipleri 6 ayda toplam 28G Ankara bekleme (max 7G, ardışık olmayan)
+  autoDetectLeaveWeeks?: boolean; // Haftada 4 günden az (1-3G) mesai = İzin Varsayılan Hafta
   bell429PilotConditionMode?: Bell429PilotConditionMode; // Bell-429 Pilot/Teknisyen Koşul 1 vs Koşul 2
   bell429StandbyPersonnelIds?: string[]; // Bell-429 Ankara 1 & 2 Bekleme için seçilen ekip ID'leri
   bell429TechSupport4DayFmi?: boolean; // Bell-429 İzmir/Antalya 5 gün destekleme sonrası 4 gün FMI ve Pazartesi mesaiye katılım

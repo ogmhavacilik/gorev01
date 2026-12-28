@@ -1,11 +1,13 @@
 import * as XLSX from 'xlsx';
 import {
+  AmirlikType,
   DepartmentType,
   ExperienceLevel,
   FleetDepartment,
   Location,
   Personnel,
   PersonnelType,
+  PilotExcuse,
   PlanningConditions,
 } from '../types';
 
@@ -15,7 +17,28 @@ export interface RoleDefinition {
   exp: ExperienceLevel;
 }
 
-export const FLEET_DEPARTMENTS: FleetDepartment[] = ['AT-802', 'T-70', 'Bell-429'];
+export const FLEET_DEPARTMENTS: FleetDepartment[] = ['Bell-429', 'T-70', 'AT-802'];
+
+export const MASTER_UNIT_SORT_ORDER: FleetDepartment[] = ['Bell-429', 'T-70', 'AT-802'];
+
+export const AMIRLIK_LIST: AmirlikType[] = [
+  'Harekat Amirliği',
+  'Personel Amirliği',
+  'Kalite Amirliği',
+  'Ekip Planlama Amirliği',
+];
+
+export const getMasterUnitRank = (unit: FleetDepartment | 'Diğer'): number => {
+  const idx = MASTER_UNIT_SORT_ORDER.indexOf(unit as FleetDepartment);
+  return idx >= 0 ? idx : 99;
+};
+
+export const AMIRLIK_COLORS: Record<AmirlikType, string> = {
+  'Harekat Amirliği': 'bg-amber-100 text-amber-800 border-amber-200',
+  'Personel Amirliği': 'bg-sky-100 text-sky-800 border-sky-200',
+  'Kalite Amirliği': 'bg-teal-100 text-teal-800 border-teal-200',
+  'Ekip Planlama Amirliği': 'bg-violet-100 text-violet-800 border-violet-200',
+};
 
 export const DEPARTMENTS: Array<{
   id: DepartmentType;
@@ -69,9 +92,11 @@ export const PERSONNEL_TYPES: Array<{
 export const PILOT_ROLE_DEFINITIONS: Record<string, RoleDefinition> = {
   'Daire Başkan Yardımcısı': { duty: 0.5, ankara: 1.5, exp: 'N/F' },
   'Müdür': { duty: 0.5, ankara: 1.5, exp: 'N/F' },
-  'Harekat': { duty: 0.8, ankara: 1.2, exp: 'N/F' },
-  'Kalite': { duty: 0.7, ankara: 1.3, exp: 'N/F' },
   'Başpilot': { duty: 0.5, ankara: 1.5, exp: 'N/F' },
+  'Kalite': { duty: 0.7, ankara: 1.3, exp: 'N/F' },
+  'Harekat': { duty: 0.8, ankara: 1.2, exp: 'N/F' },
+  'Ekip Planlama': { duty: 0.8, ankara: 1.2, exp: 'N/F' },
+  'Personel': { duty: 0.9, ankara: 1.1, exp: 'N/F' },
   'Öğrenci Pilot': { duty: 1.0, ankara: 1.0, exp: 'N/F' },
   'Kaptan Pilot (T)': { duty: 1.0, ankara: 1.0, exp: 'Tecrübeli' },
   'Pilot (Y)': { duty: 1.0, ankara: 1.0, exp: 'Yeni' },
@@ -121,10 +146,12 @@ export const ROLE_COLORS: Record<string, string> = {
   // Pilot rolleri
   'Daire Başkan Yardımcısı': 'bg-rose-100 text-rose-800 border-rose-200',
   'Müdür': 'bg-indigo-100 text-indigo-800 border-indigo-200',
-  'Harekat': 'bg-amber-100 text-amber-800 border-amber-200',
   'Kalite': 'bg-teal-100 text-teal-800 border-teal-200',
+  'Harekat': 'bg-amber-100 text-amber-800 border-amber-200',
+  'Ekip Planlama': 'bg-violet-100 text-violet-800 border-violet-200',
+  'Personel': 'bg-sky-100 text-sky-800 border-sky-200',
   'Başpilot': 'bg-cyan-100 text-cyan-800 border-cyan-200',
-  'Öğrenci Pilot': 'bg-sky-100 text-sky-800 border-sky-200',
+  'Öğrenci Pilot': 'bg-blue-100 text-blue-800 border-blue-200',
   'Kaptan Pilot (T)': 'bg-slate-100 text-slate-700 border-slate-200',
   'Pilot (Y)': 'bg-emerald-100 text-emerald-700 border-emerald-200',
   // Teknisyen rolleri
@@ -298,6 +325,10 @@ export const DEFAULT_CONDITIONS: PlanningConditions = {
   bell429PilotConditionMode: 'KOSUL_1',
   bell429StandbyPersonnelIds: [],
   bell429TechSupport4DayFmi: true,
+  enforceAmirlikAnkaraNorm: true,
+  enforceDbyNoOverlap: true,
+  enforceTasra28DayStandby: true,
+  autoDetectLeaveWeeks: true,
   fixedAssignments: [],
   ankaraPairRules: [],
 };
@@ -400,18 +431,156 @@ export const SYSTEM_PERSONNEL_NAMES: Record<PersonnelType, Record<FleetDepartmen
   },
 };
 
+export interface PilotSecondaryAssignmentDef {
+  matchNames: string[]; // Normalize edilmiş olası isim varyantları
+  amirlik: AmirlikType;
+  role: 'Kalite' | 'Harekat' | 'Ekip Planlama' | 'Personel';
+  title: string; // Görevlendirildiği Görev (resmi çizelgedeki unvan)
+  isDby?: boolean;
+}
+
+/**
+ * Resmi Personel Görevlendirme Çizelgesi (Pilot İkincil Sorumluluk Tablosu)
+ * Görev katsayısı sırası: Kalite (0.7) < Harekat / Ekip Planlama (0.8) < Personel (0.9) < Standart (1.0)
+ * DBY (N. Gökmen GEÇER): 0.5 / 1.5 korunur ve aynı zamanda Kalite Amirliği'ne bağlıdır.
+ */
+export const DEFAULT_PILOT_SECONDARY_ASSIGNMENTS: PilotSecondaryAssignmentDef[] = [
+  // KALİTE VE EMNİYET YÖNETİMİ (0.7 / 1.3 · DBY 0.5 / 1.5)
+  { matchNames: ['N.GÖKMEN GEÇER', 'N. GÖKMEN GEÇER', 'GÖKMEN GEÇER'], amirlik: 'Kalite Amirliği', role: 'Kalite', title: 'Kalite ve Emniyet Yöneticisi', isDby: true },
+  { matchNames: ['YÜCEL KIVRAK'], amirlik: 'Kalite Amirliği', role: 'Kalite', title: 'Kalite ve Emniyet Personeli' },
+  { matchNames: ['HALİL İBRAHİM CENGİZ', 'H.İBRAHİM CENGİZ', 'H. İBRAHİM CENGİZ'], amirlik: 'Kalite Amirliği', role: 'Kalite', title: 'Kalite ve Emniyet Personeli' },
+  { matchNames: ['RAMAZAN AKKAŞ'], amirlik: 'Kalite Amirliği', role: 'Kalite', title: 'Kalite ve Emniyet Personeli' },
+  { matchNames: ['SERDAR ÜNLÜYOL'], amirlik: 'Kalite Amirliği', role: 'Kalite', title: 'Kalite ve Emniyet Personeli' },
+  { matchNames: ['ADEM BİLGİN'], amirlik: 'Kalite Amirliği', role: 'Kalite', title: 'Kalite ve Emniyet Personeli' },
+
+  // PERSONEL VE İDARİ İŞLER AMİRLİĞİ (0.9 / 1.1)
+  { matchNames: ['SABRİ AKSOY'], amirlik: 'Personel Amirliği', role: 'Personel', title: 'Personel ve İdari İşler Amiri' },
+  { matchNames: ['GÜRHAN AYDIN'], amirlik: 'Personel Amirliği', role: 'Personel', title: 'Personel ve İdari İşler Personeli' },
+  { matchNames: ['ERSEN YILMAZ'], amirlik: 'Personel Amirliği', role: 'Personel', title: 'Personel ve İdari İşler Personeli' },
+
+  // HAREKAT AMİRLİĞİ (0.8 / 1.2)
+  { matchNames: ['ERHAN BARAN'], amirlik: 'Harekat Amirliği', role: 'Harekat', title: 'Harekat Personeli' },
+  { matchNames: ['MEHMET HOCAOĞLU'], amirlik: 'Harekat Amirliği', role: 'Harekat', title: 'Harekat Personeli' },
+  { matchNames: ['EMRAH YETİŞİR'], amirlik: 'Harekat Amirliği', role: 'Harekat', title: 'Harekat Personeli' },
+  { matchNames: ['HAKAN KOZLU'], amirlik: 'Harekat Amirliği', role: 'Harekat', title: 'Harekat Personeli' },
+
+  // EKİP PLANLAMA (Harekat Amirliği altında ayrı amirlik · 0.8 / 1.2)
+  { matchNames: ['SERHAT İVECAN'], amirlik: 'Ekip Planlama Amirliği', role: 'Ekip Planlama', title: 'Ekip Planlama Personeli' },
+  { matchNames: ['BİLGE ERDOĞAN'], amirlik: 'Ekip Planlama Amirliği', role: 'Ekip Planlama', title: 'Ekip Planlama Personeli' },
+  { matchNames: ['ÖMER BÖLÜKBAŞI'], amirlik: 'Ekip Planlama Amirliği', role: 'Ekip Planlama', title: 'Ekip Planlama Personeli' },
+  { matchNames: ['MUSTAFA SEVİNÇ'], amirlik: 'Ekip Planlama Amirliği', role: 'Ekip Planlama', title: 'Ekip Planlama Personeli' },
+];
+
+const normalizePersonMatchName = (name: string): string =>
+  (name || '')
+    .replace(/\([^)]*\)/g, '')
+    .replace(/\./g, '. ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLocaleUpperCase('tr');
+
+export const findDefaultPilotSecondaryAssignment = (
+  name: string
+): PilotSecondaryAssignmentDef | null => {
+  const norm = normalizePersonMatchName(name);
+  if (!norm) return null;
+  for (const def of DEFAULT_PILOT_SECONDARY_ASSIGNMENTS) {
+    if (def.matchNames.some(m => normalizePersonMatchName(m) === norm)) {
+      return def;
+    }
+  }
+  return null;
+};
+
+export const DEFAULT_PILOT_AMIRLIK_MAP: Record<string, AmirlikType> = {
+  'N.GÖKMEN GEÇER': 'Kalite Amirliği',
+  'YÜCEL KIVRAK (ANTALYA)': 'Kalite Amirliği',
+  'HALİL İBRAHİM CENGİZ': 'Kalite Amirliği',
+  'RAMAZAN AKKAŞ': 'Kalite Amirliği',
+  'SERDAR ÜNLÜYOL': 'Kalite Amirliği',
+  'ADEM BİLGİN (ANTALYA)': 'Kalite Amirliği',
+  'SABRİ AKSOY': 'Personel Amirliği',
+  'GÜRHAN AYDIN (İZMİR)': 'Personel Amirliği',
+  'ERSEN YILMAZ': 'Personel Amirliği',
+  'ERHAN BARAN': 'Harekat Amirliği',
+  'MEHMET HOCAOĞLU': 'Harekat Amirliği',
+  'EMRAH YETİŞİR': 'Harekat Amirliği',
+  'HAKAN KOZLU (MUĞLA-ULA)': 'Harekat Amirliği',
+  'SERHAT İVECAN (İZMİR)': 'Ekip Planlama Amirliği',
+  'BİLGE ERDOĞAN (MUĞLA-ULA)': 'Ekip Planlama Amirliği',
+  'ÖMER BÖLÜKBAŞI': 'Ekip Planlama Amirliği',
+  'MUSTAFA SEVİNÇ': 'Ekip Planlama Amirliği',
+};
+
+export const isDaireBaskanYardimcisi = (person: {
+  role?: string;
+  isDaireBaskanYrd?: boolean;
+}): boolean =>
+  person.isDaireBaskanYrd === true || person.role === 'Daire Başkan Yardımcısı';
+
+export const isBirimAmiriOrSecondary = (person: {
+  role?: string;
+  amirlik?: AmirlikType | '';
+  isDaireBaskanYrd?: boolean;
+  secondaryResponsibilities?: string[];
+}): boolean => {
+  if (person.amirlik) return true;
+  if (isDaireBaskanYardimcisi(person)) return true;
+  if (person.secondaryResponsibilities && person.secondaryResponsibilities.length > 0) return true;
+  const r = (person.role || '').trim();
+  return r !== '' && !STANDARD_PLAIN_ROLES.has(r);
+};
+
+export const getPersonExcuses = (person: { excuses?: PilotExcuse[] }): PilotExcuse[] =>
+  (person.excuses || [])
+    .slice(0, 3)
+    .filter(e => Boolean(e && e.date && /^\d{4}-\d{2}-\d{2}$/.test(e.date.trim())))
+    .map(e => ({ date: e.date.trim(), reason: (e.reason || '').trim() }));
+
+/**
+ * Tek Havuz Sıralaması:
+ * 1) Önce görev unvanı olanlar (DBY, Birim Amiri, İkincil Sorumlu)
+ * 2) Birim sırası: Bell-429 -> T-70 -> AT-802
+ * 3) Unvanlılarda görev katsayısı artan (0.5 -> 0.7 -> 0.8 -> 0.9), Bell-429 taşrada şehir sırası, sonra Sıra No
+ */
+export const sortPersonnelMasterPool = (list: Personnel[]): Personnel[] =>
+  [...list].sort((a, b) => {
+    const titledA = isBirimAmiriOrSecondary(a);
+    const titledB = isBirimAmiriOrSecondary(b);
+    if (titledA !== titledB) return titledA ? -1 : 1;
+
+    const unitA = resolvePersonnelUnit({ id: a.id, name: a.name, fleetUnit: a.fleetUnit });
+    const unitB = resolvePersonnelUnit({ id: b.id, name: b.name, fleetUnit: b.fleetUnit });
+    const rankDiff = getMasterUnitRank(unitA) - getMasterUnitRank(unitB);
+    if (rankDiff !== 0) return rankDiff;
+
+    if (titledA && titledB) {
+      const factorDiff = (a.workloadFactor ?? 1) - (b.workloadFactor ?? 1);
+      if (Math.abs(factorDiff) > 0.001) return factorDiff;
+    }
+
+    const tasraA = isPersonnelTasra(a);
+    const tasraB = isPersonnelTasra(b);
+    if (unitA === 'Bell-429' && (tasraA || tasraB)) {
+      if (tasraA !== tasraB) return tasraA ? -1 : 1;
+      const cityDiff = getBell429TasraCityRank(a) - getBell429TasraCityRank(b);
+      if (cityDiff !== 0) return cityDiff;
+    }
+    return (a.orderNo || 999) - (b.orderNo || 999);
+  });
+
 export const buildSamplePersonnel = (
   personnelType: PersonnelType,
   department: DepartmentType
 ): Personnel[] => {
   if (department === 'TÜMÜ') {
-    let seq = 1;
-    return FLEET_DEPARTMENTS.flatMap(fleet =>
-      buildSamplePersonnel(personnelType, fleet).map(p => ({
-        ...p,
-        orderNo: seq++,
-      }))
+    const combined = MASTER_UNIT_SORT_ORDER.flatMap(fleet =>
+      buildSamplePersonnel(personnelType, fleet)
     );
+    return sortPersonnelMasterPool(combined).map((p, idx) => ({
+      ...p,
+      orderNo: idx + 1,
+    }));
   }
 
   const defs = getRoleDefinitions(personnelType, department);
@@ -419,20 +588,44 @@ export const buildSamplePersonnel = (
 
   return names.map((name, idx) => {
     let role = getDefaultRoleForType(personnelType, idx, names.length);
-    if (personnelType === 'Pilot' && (name === 'RIFAT ÖNAL' || name === 'N.GÖKMEN GEÇER')) {
-      role = 'Daire Başkan Yardımcısı';
+    let isDby = false;
+    let amirlik: AmirlikType | '' = '';
+    let secondaryResponsibilities: string[] = [];
+
+    if (personnelType === 'Pilot') {
+      const sec = findDefaultPilotSecondaryAssignment(name);
+      if (name === 'RIFAT ÖNAL') {
+        role = 'Daire Başkan Yardımcısı';
+        isDby = true;
+      } else if (sec) {
+        amirlik = sec.amirlik;
+        secondaryResponsibilities = [sec.title];
+        if (sec.isDby) {
+          role = 'Daire Başkan Yardımcısı';
+          isDby = true;
+        } else {
+          role = sec.role;
+        }
+      }
     }
+
     const def = defs[role] || Object.values(defs)[0];
+    const isTasra = department === 'Bell-429' && isBell429TasraPerson({ name });
     const person: Personnel = {
       id: `p-${department}-${personnelType === 'Pilot' ? 'pil' : 'tek'}-${idx + 1}`,
       orderNo: idx + 1,
       name,
       role,
       experience: def.exp,
-      workloadFactor: def.duty,
-      ankaraFactor: def.ankara,
+      workloadFactor: isDby ? 0.5 : def.duty,
+      ankaraFactor: isDby ? 1.5 : def.ankara,
       previousDutyDays: 0,
       fleetUnit: department,
+      amirlik,
+      secondaryResponsibilities,
+      isTasra,
+      isDaireBaskanYrd: isDby,
+      excuses: [],
     };
     return normalizeBell429Pilot(person, personnelType, department);
   });
@@ -489,6 +682,13 @@ export const getBell429TasraCityRank = (person: { name?: string; fullName?: stri
 export const isBell429TasraPerson = (person: { name?: string; fullName?: string }): boolean =>
   getBell429TasraCityRank(person) < 99;
 
+export const isPersonnelTasra = (person: {
+  isTasra?: boolean;
+  name?: string;
+  fullName?: string;
+}): boolean =>
+  typeof person.isTasra === 'boolean' ? person.isTasra : isBell429TasraPerson(person);
+
 export const normalizeBell429Pilot = (
   person: Personnel,
   personnelType: PersonnelType,
@@ -512,27 +712,84 @@ export const normalizeBell429Pilot = (
 
 export { calculateTargetStats, type TargetCalculationResult } from './rosterMath';
 
+export const parseAmirlikLabel = (raw: string): AmirlikType | '' => {
+  const lower = raw.trim().toLocaleLowerCase('tr');
+  if (!lower) return '';
+  if (lower.includes('harekat') || lower.includes('haraket')) return 'Harekat Amirliği';
+  if (lower.includes('personel')) return 'Personel Amirliği';
+  if (lower.includes('kalite')) return 'Kalite Amirliği';
+  if (lower.includes('ekip') || lower.includes('planlama')) return 'Ekip Planlama Amirliği';
+  return '';
+};
+
+export const parseExcuseCell = (raw: string): PilotExcuse | null => {
+  const text = (raw || '').trim();
+  if (!text) return null;
+  // Formatlar: "2026-06-14 - Kızımın düğünü var", "14.06.2026 - Açıklama", "2026-06-14"
+  const isoMatch = text.match(/(\d{4}-\d{2}-\d{2})(?:\s*[-–:|]\s*(.+))?/);
+  if (isoMatch) {
+    return { date: isoMatch[1], reason: (isoMatch[2] || '').trim() };
+  }
+  const trMatch = text.match(/(\d{1,2})[./-](\d{1,2})[./-](\d{4})(?:\s*[-–:|]\s*(.+))?/);
+  if (trMatch) {
+    const dd = trMatch[1].padStart(2, '0');
+    const mm = trMatch[2].padStart(2, '0');
+    const yyyy = trMatch[3];
+    return { date: `${yyyy}-${mm}-${dd}`, reason: (trMatch[4] || '').trim() };
+  }
+  return null;
+};
+
 export const downloadPersonnelTemplate = (
   department: DepartmentType,
   personnelType: PersonnelType,
   format: 'xlsx' | 'csv' = 'xlsx'
 ) => {
-  const rows: Array<{ 'Sıra No': number; 'Personel Adı': string }> = [];
-  for (let i = 1; i <= 20; i++) {
-    rows.push({
-      'Sıra No': i,
-      'Personel Adı': i === 1 ? 'Örnek: Ahmet Yılmaz' : '',
-    });
-  }
+  const samplePool = department === 'TÜMÜ'
+    ? buildSamplePersonnel(personnelType, 'TÜMÜ')
+    : buildSamplePersonnel(personnelType, department);
+
+  const rows = samplePool.slice(0, Math.max(samplePool.length, 1)).map((p, idx) => {
+    const unit = resolvePersonnelUnit(p);
+    return {
+      'Sıra No': idx + 1,
+      'Birim': unit === 'Diğer' ? (department === 'TÜMÜ' ? 'Bell-429' : department) : unit,
+      'Personel Adı': p.name,
+      'Görevi': p.role,
+      'Birim Amirliği': p.amirlik || '',
+      'Görev Katsayısı': p.workloadFactor,
+      'Ankara Katsayısı': p.ankaraFactor,
+      'DBY': isDaireBaskanYardimcisi(p) ? 'Evet' : '',
+      'Taşra': isPersonnelTasra(p) ? 'Evet' : '',
+      'Mazeret 1': p.excuses?.[0]?.date ? `${p.excuses[0].date}${p.excuses[0].reason ? ' - ' + p.excuses[0].reason : ''}` : (idx === 0 ? '2026-06-14 - Örnek mazeret (siliniz)' : ''),
+      'Mazeret 2': p.excuses?.[1]?.date ? `${p.excuses[1].date}${p.excuses[1].reason ? ' - ' + p.excuses[1].reason : ''}` : '',
+      'Mazeret 3': p.excuses?.[2]?.date ? `${p.excuses[2].date}${p.excuses[2].reason ? ' - ' + p.excuses[2].reason : ''}` : '',
+    };
+  });
 
   const safeType = personnelType === 'Pilot' ? 'Pilot' : 'Ucus_Teknisyeni';
   const safeDept = department === 'TÜMÜ' ? 'Tum_Birimler' : department;
   const fileNameBase = `Personel_Sablon_${safeDept}_${safeType}`;
 
   if (format === 'csv') {
-    const header = 'Sıra No;Personel Adı\n';
-    const body = rows.map(r => `${r['Sıra No']};${r['Personel Adı']}`).join('\n');
-    const blob = new Blob(['\uFEFF' + header + body], { type: 'text/csv;charset=utf-8;' });
+    const headers = [
+      'Sıra No',
+      'Birim',
+      'Personel Adı',
+      'Görevi',
+      'Birim Amirliği',
+      'Görev Katsayısı',
+      'Ankara Katsayısı',
+      'DBY',
+      'Taşra',
+      'Mazeret 1',
+      'Mazeret 2',
+      'Mazeret 3',
+    ];
+    const body = rows
+      .map(r => headers.map(h => String((r as Record<string, unknown>)[h] ?? '').replace(/;/g, ',')).join(';'))
+      .join('\n');
+    const blob = new Blob(['\uFEFF' + headers.join(';') + '\n' + body], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
@@ -545,9 +802,22 @@ export const downloadPersonnelTemplate = (
   }
 
   const worksheet = XLSX.utils.json_to_sheet(rows);
-  worksheet['!cols'] = [{ wch: 12 }, { wch: 36 }];
+  worksheet['!cols'] = [
+    { wch: 8 },
+    { wch: 11 },
+    { wch: 28 },
+    { wch: 22 },
+    { wch: 24 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 8 },
+    { wch: 8 },
+    { wch: 28 },
+    { wch: 28 },
+    { wch: 28 },
+  ];
   const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, 'Personel Listesi');
+  XLSX.utils.book_append_sheet(workbook, worksheet, 'Personel Havuzu');
   XLSX.writeFile(workbook, `${fileNameBase}.xlsx`);
 };
 
@@ -584,29 +854,43 @@ export const parsePersonnelFile = async (
   }
 
   const defs = getRoleDefinitions(personnelType, department);
-  const validEntries: Array<{ orderNo: number; name: string; role?: string; prevDays?: number }> = [];
+  const validEntries: Array<{
+    orderNo: number;
+    name: string;
+    fleetUnit?: FleetDepartment;
+    role?: string;
+    amirlik?: AmirlikType | '';
+    workloadFactor?: number;
+    ankaraFactor?: number;
+    isDby?: boolean;
+    isTasra?: boolean;
+    prevDays?: number;
+    excuses: PilotExcuse[];
+  }> = [];
+
+  const isTrueish = (v: unknown): boolean => {
+    const s = String(v ?? '').trim().toLocaleLowerCase('tr');
+    return s === 'evet' || s === 'e' || s === 'true' || s === '1' || s === 'x' || s === 'var';
+  };
 
   rawRows.forEach((row, index) => {
     const keys = Object.keys(row);
-    const orderKey = keys.find(k =>
-      k.toLocaleLowerCase('tr').includes('sıra') ||
-      k.toLocaleLowerCase('tr').includes('sira') ||
-      k.toLocaleLowerCase('tr') === 'no'
-    );
-    const nameKey = keys.find(k =>
-      k.toLocaleLowerCase('tr').includes('ad') ||
-      k.toLocaleLowerCase('tr').includes('isim') ||
-      k.toLocaleLowerCase('tr').includes('personel')
-    );
-    const roleKey = keys.find(k =>
-      k.toLocaleLowerCase('tr').includes('görev') ||
-      k.toLocaleLowerCase('tr').includes('gorev') ||
-      k.toLocaleLowerCase('tr').includes('rol')
-    );
-    const prevKey = keys.find(k =>
-      k.toLocaleLowerCase('tr').includes('geçmiş') ||
-      k.toLocaleLowerCase('tr').includes('önceki')
-    );
+    const findKey = (predicate: (lower: string) => boolean) =>
+      keys.find(k => predicate(k.toLocaleLowerCase('tr')));
+
+    const orderKey = findKey(k => k.includes('sıra') || k.includes('sira') || k === 'no');
+    const unitKey = findKey(k => k === 'birim' || k.includes('filo') || k.includes('hava aracı'));
+    const nameKey = findKey(k => k.includes('ad') || k.includes('isim') || k.includes('personel'));
+    const roleKey = findKey(k => k === 'görevi' || k === 'gorevi' || k === 'rol' || (k.includes('görev') && !k.includes('katsayı') && !k.includes('katsayi')));
+    const amirlikKey = findKey(k => k.includes('amirlik') || k.includes('amirliği') || k.includes('amirligi'));
+    const dutyFactorKey = findKey(k => k.includes('görev') && (k.includes('katsayı') || k.includes('katsayi')));
+    const ankFactorKey = findKey(k => k.includes('ankara') && (k.includes('katsayı') || k.includes('katsayi')));
+    const dbyKey = findKey(k => k === 'dby' || k.includes('başkan yard') || k.includes('baskan yard'));
+    const tasraKey = findKey(k => k.includes('taşra') || k.includes('tasra'));
+    const prevKey = findKey(k => k.includes('geçmiş') || k.includes('önceki'));
+    const excuse1Key = findKey(k => k.includes('mazeret 1') || k.includes('mazeret1'));
+    const excuse2Key = findKey(k => k.includes('mazeret 2') || k.includes('mazeret2'));
+    const excuse3Key = findKey(k => k.includes('mazeret 3') || k.includes('mazeret3'));
 
     const rawName = String(nameKey ? row[nameKey] : (keys[1] ? row[keys[1]] : row[keys[0]]) ?? '').trim();
     if (!rawName || rawName.toLowerCase().startsWith('örnek:')) return;
@@ -614,34 +898,74 @@ export const parsePersonnelFile = async (
     const rawOrder = orderKey ? Number(row[orderKey]) : Number(keys[0] ? row[keys[0]] : index + 1);
     const orderNo = !isNaN(rawOrder) && rawOrder > 0 ? Math.floor(rawOrder) : validEntries.length + 1;
 
+    const detectedUnit = unitKey ? detectDepartmentFromText(String(row[unitKey] ?? '')) : null;
+    const fleetUnit = detectedUnit && detectedUnit !== 'TÜMÜ'
+      ? detectedUnit
+      : (department && department !== 'TÜMÜ' ? department : undefined);
+
     const rawRole = roleKey ? String(row[roleKey] ?? '').trim() : '';
+    const amirlik = amirlikKey ? parseAmirlikLabel(String(row[amirlikKey] ?? '')) : '';
+    const isDby = (dbyKey ? isTrueish(row[dbyKey]) : false) || rawRole === 'Daire Başkan Yardımcısı';
+    const isTasra = (tasraKey ? isTrueish(row[tasraKey]) : false) || isBell429TasraPerson({ name: rawName });
+
+    const rawDutyFactor = dutyFactorKey ? Number(String(row[dutyFactorKey]).replace(',', '.')) : NaN;
+    const rawAnkFactor = ankFactorKey ? Number(String(row[ankFactorKey]).replace(',', '.')) : NaN;
     const rawPrev = prevKey ? Number(row[prevKey]) : 0;
+
+    const excuses: PilotExcuse[] = [];
+    for (const ek of [excuse1Key, excuse2Key, excuse3Key]) {
+      if (!ek) continue;
+      const rawExc = String(row[ek] ?? '');
+      if (rawExc.toLocaleLowerCase('tr').includes('örnek mazeret')) continue;
+      const parsed = parseExcuseCell(rawExc);
+      if (parsed && excuses.length < 3) excuses.push(parsed);
+    }
 
     validEntries.push({
       orderNo,
       name: rawName,
-      role: rawRole && defs[rawRole] ? rawRole : undefined,
+      fleetUnit,
+      role: rawRole && defs[rawRole] ? rawRole : (isDby ? 'Daire Başkan Yardımcısı' : undefined),
+      amirlik,
+      workloadFactor: !isNaN(rawDutyFactor) && rawDutyFactor >= 0 ? rawDutyFactor : undefined,
+      ankaraFactor: !isNaN(rawAnkFactor) && rawAnkFactor >= 0 ? rawAnkFactor : undefined,
+      isDby,
+      isTasra,
       prevDays: !isNaN(rawPrev) && rawPrev >= 0 ? rawPrev : 0,
+      excuses,
     });
   });
 
-  validEntries.sort((a, b) => a.orderNo - b.orderNo);
-
-  return validEntries.map((entry, idx) => {
-    const assignedRole = entry.role || getDefaultRoleForType(personnelType, idx, validEntries.length);
-    const def = defs[assignedRole];
+  const built = validEntries.map((entry, idx) => {
+    const autoSec = personnelType === 'Pilot' ? findDefaultPilotSecondaryAssignment(entry.name) : null;
+    const assignedRole =
+      entry.role ||
+      (autoSec && !autoSec.isDby ? autoSec.role : undefined) ||
+      getDefaultRoleForType(personnelType, idx, validEntries.length);
+    const def = defs[assignedRole] || Object.values(defs)[0];
+    const isDby = Boolean(entry.isDby || autoSec?.isDby || assignedRole === 'Daire Başkan Yardımcısı');
+    const finalAmirlik = entry.amirlik || autoSec?.amirlik || '';
+    const finalSecondary = autoSec ? [autoSec.title] : [];
     const person: Personnel = {
       id: `p-imp-${Date.now()}-${idx}`,
       orderNo: entry.orderNo,
       name: entry.name,
-      role: assignedRole,
+      role: isDby ? 'Daire Başkan Yardımcısı' : assignedRole,
       experience: def.exp,
-      workloadFactor: def.duty,
-      ankaraFactor: def.ankara,
+      workloadFactor: isDby ? 0.5 : (entry.workloadFactor ?? def.duty),
+      ankaraFactor: isDby ? 1.5 : (entry.ankaraFactor ?? def.ankara),
       previousDutyDays: entry.prevDays || 0,
+      fleetUnit: entry.fleetUnit,
+      amirlik: finalAmirlik,
+      secondaryResponsibilities: finalSecondary,
+      isDaireBaskanYrd: isDby,
+      isTasra: Boolean(entry.isTasra),
+      excuses: entry.excuses.slice(0, 3),
     };
     return normalizeBell429Pilot(person, personnelType, department);
   });
+
+  return sortPersonnelMasterPool(built).map((p, i) => ({ ...p, orderNo: i + 1 }));
 };
 
 export const DEFAULT_PILOT_YOKLAMA_URL =

@@ -5,7 +5,13 @@ import {
   YoklamaSourceRecord,
   YoklamaSyncResponse,
 } from '../types';
-import { getRoleDefinitions, normalizeBell429Pilot } from '../constants/planningConfig';
+import {
+  findDefaultPilotSecondaryAssignment,
+  getRoleDefinitions,
+  isBell429TasraPerson,
+  normalizeBell429Pilot,
+  sortPersonnelMasterPool,
+} from '../constants/planningConfig';
 
 export const fetchYoklamaSync = async (options?: {
   pilotUrl?: string;
@@ -80,22 +86,29 @@ export const reconcilePersonnelWithYoklama = (
   let addedCount = 0;
   let matchedCount = 0;
 
-  const nextPersonnel: Personnel[] = filtered.map((rec, idx) => {
+  const rawNextPersonnel: Personnel[] = filtered.map((rec, idx) => {
     const key = rec.name.trim().toLocaleLowerCase('tr');
     seenNames.add(key);
 
     const existing = existingByName.get(key);
     const resolvedUnit = rec.department !== 'TÜMÜ' ? rec.department : existing?.fleetUnit;
     const recDefs = getRoleDefinitions(personnelType, resolvedUnit || department);
-    const roleDef = recDefs[rec.mappedRole] || defs[rec.mappedRole] || Object.values(defs)[0];
+    const autoSec = personnelType === 'Pilot' ? findDefaultPilotSecondaryAssignment(rec.name) : null;
     const resolvedOrderNo =
       department === 'TÜMÜ' ? idx + 1 : rec.orderNo || idx + 1;
 
     if (existing) {
       matchedCount += 1;
+      const isDby = Boolean(existing.isDaireBaskanYrd || autoSec?.isDby || existing.role === 'Daire Başkan Yardımcısı');
       const keepExistingRole = Boolean(defs[existing.role]);
-      const finalRole = keepExistingRole ? existing.role : rec.mappedRole;
-      const finalDef = recDefs[finalRole] || roleDef;
+      const finalRole = isDby
+        ? 'Daire Başkan Yardımcısı'
+        : keepExistingRole
+        ? existing.role
+        : autoSec
+        ? autoSec.role
+        : rec.mappedRole;
+      const finalDef = recDefs[finalRole] || defs[finalRole] || Object.values(defs)[0];
       return normalizeBell429Pilot(
         {
           ...existing,
@@ -108,7 +121,21 @@ export const reconcilePersonnelWithYoklama = (
                 ? existing.experience
                 : finalDef.exp
               : existing.experience,
+          workloadFactor: isDby ? 0.5 : existing.workloadFactor,
+          ankaraFactor: isDby ? 1.5 : existing.ankaraFactor,
           fleetUnit: resolvedUnit,
+          amirlik: existing.amirlik || autoSec?.amirlik || '',
+          secondaryResponsibilities:
+            existing.secondaryResponsibilities && existing.secondaryResponsibilities.length > 0
+              ? existing.secondaryResponsibilities
+              : autoSec
+              ? [autoSec.title]
+              : [],
+          isDaireBaskanYrd: isDby,
+          isTasra:
+            typeof existing.isTasra === 'boolean'
+              ? existing.isTasra
+              : resolvedUnit === 'Bell-429' && isBell429TasraPerson({ name: rec.name }),
         },
         personnelType,
         resolvedUnit || department
@@ -116,22 +143,39 @@ export const reconcilePersonnelWithYoklama = (
     }
 
     addedCount += 1;
+    const isDby = Boolean(autoSec?.isDby || rec.mappedRole === 'Daire Başkan Yardımcısı');
+    const assignedRole = isDby
+      ? 'Daire Başkan Yardımcısı'
+      : autoSec
+      ? autoSec.role
+      : rec.mappedRole;
+    const roleDef = recDefs[assignedRole] || defs[assignedRole] || Object.values(defs)[0];
     return normalizeBell429Pilot(
       {
         id: `p-live-${department === 'TÜMÜ' ? rec.department : department}-${Date.now()}-${idx}`,
         orderNo: resolvedOrderNo,
         name: rec.name,
-        role: rec.mappedRole,
+        role: assignedRole,
         experience: roleDef.exp,
-        workloadFactor: roleDef.duty,
-        ankaraFactor: roleDef.ankara,
+        workloadFactor: isDby ? 0.5 : roleDef.duty,
+        ankaraFactor: isDby ? 1.5 : roleDef.ankara,
         previousDutyDays: 0,
         fleetUnit: resolvedUnit,
+        amirlik: autoSec?.amirlik || '',
+        secondaryResponsibilities: autoSec ? [autoSec.title] : [],
+        isDaireBaskanYrd: isDby,
+        isTasra: resolvedUnit === 'Bell-429' && isBell429TasraPerson({ name: rec.name }),
+        excuses: [],
       },
       personnelType,
       resolvedUnit || department
     );
   });
+
+  const nextPersonnel = sortPersonnelMasterPool(rawNextPersonnel).map((p, i) => ({
+    ...p,
+    orderNo: i + 1,
+  }));
 
   const removedCount = existingPersonnel.filter(
     p => !seenNames.has(p.name.trim().toLocaleLowerCase('tr'))

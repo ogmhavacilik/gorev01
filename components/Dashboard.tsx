@@ -32,6 +32,8 @@ import {
   Layers,
   Globe,
   Grid3X3,
+  Building2,
+  ShieldCheck,
 } from 'lucide-react';
 import {
   STANDARD_PLAIN_ROLES,
@@ -51,6 +53,7 @@ import {
 } from '../utils/excelStatisticsExport';
 import { downloadStatisticsReportHtml } from '../utils/htmlReportExport';
 import { buildWeeklyPlanRows, WeeklyPlanRowData } from '../utils/weeklyPlanBuilder';
+import AmirlikAndRulesPanel from './AmirlikAndRulesPanel';
 
 interface DashboardProps {
   department: DepartmentType;
@@ -63,7 +66,7 @@ interface DashboardProps {
   effectiveBell429Mode?: 'KOSUL_1' | 'KOSUL_2';
 }
 
-type ReportTab = 'ALL' | 'SHEET1' | 'SHEET2' | 'SHEET3' | 'SHEET4' | 'SHEET5';
+type ReportTab = 'ALL' | 'SHEET1' | 'SHEET2' | 'SHEET3' | 'SHEET4' | 'SHEET5' | 'AMIRLIK' | 'RULES';
 type UnitLabel = FleetDepartment | 'Diğer';
 
 const UNIT_DISPLAY_ORDER: UnitLabel[] = ['Bell-429', 'AT-802', 'T-70', 'Diğer'];
@@ -535,6 +538,9 @@ const Dashboard: React.FC<DashboardProps> = ({
       personnelStats: statsForExcel,
       getDaysDiff,
       formatDateRange,
+      rawPersonnel: personnel,
+      rawAssignments: assignments,
+      conditions,
     };
   };
 
@@ -754,6 +760,8 @@ const Dashboard: React.FC<DashboardProps> = ({
             { id: 'SHEET3' as ReportTab, label: 'Sayfa 3 · Grafik Analizi (Köprülü)', icon: BarChart3 },
             { id: 'SHEET4' as ReportTab, label: 'Sayfa 4 · Program Takvimi (Grid)', icon: Grid3X3 },
             { id: 'SHEET5' as ReportTab, label: 'Sayfa 5 · Yangın Sezonu Haftalık Planlar', icon: Calendar },
+            { id: 'AMIRLIK' as ReportTab, label: 'Birim Amirlikleri', icon: Building2 },
+            { id: 'RULES' as ReportTab, label: 'Kurallar ve Talimatlar', icon: ShieldCheck },
           ].map(tab => {
             const Icon = tab.icon;
             const active = activeReportTab === tab.id;
@@ -776,8 +784,32 @@ const Dashboard: React.FC<DashboardProps> = ({
         </div>
       </div>
 
+      {/* Birim Amirlikleri & Kurallar / Word İndirme Sekmeleri */}
+      {activeReportTab === 'AMIRLIK' && (
+        <AmirlikAndRulesPanel
+          mode="AMIRLIK"
+          department={department}
+          personnelType={personnelType}
+          conditions={conditions}
+          assignments={assignments}
+          locations={locations}
+          personnel={personnel}
+        />
+      )}
+      {activeReportTab === 'RULES' && (
+        <AmirlikAndRulesPanel
+          mode="RULES"
+          department={department}
+          personnelType={personnelType}
+          conditions={conditions}
+          assignments={assignments}
+          locations={locations}
+          personnel={personnel}
+        />
+      )}
+
       {/* FMI Defer Report */}
-      {fmiPostponements.length > 0 && (
+      {fmiPostponements.length > 0 && activeReportTab !== 'AMIRLIK' && activeReportTab !== 'RULES' && (
         <div className="bg-white p-6 rounded-xl border border-slate-200">
           <div className="flex items-center gap-2 mb-4">
             <Clock className="w-5 h-5 text-purple-600" />

@@ -1,0 +1,494 @@
+import React, { useMemo, useState } from 'react';
+import {
+  CalendarX,
+  Plus,
+  Search,
+  Shield,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  AmirlikType,
+  DepartmentType,
+  FleetDepartment,
+  Personnel,
+  PersonnelType,
+  PilotExcuse,
+} from '../types';
+import {
+  AMIRLIK_COLORS,
+  AMIRLIK_LIST,
+  MASTER_UNIT_SORT_ORDER,
+  ROLE_COLORS,
+  getPersonExcuses,
+  getRoleDefinitions,
+  isDaireBaskanYardimcisi,
+  isPersonnelTasra,
+  resolvePersonnelUnit,
+  sortPersonnelMasterPool,
+} from '../constants/planningConfig';
+import { formatTrDateShort } from '../utils/rosterAnalytics';
+
+interface MasterPoolEditorProps {
+  personnel: Personnel[];
+  setPersonnel: React.Dispatch<React.SetStateAction<Personnel[]>>;
+  personnelType: PersonnelType;
+  activeDept: DepartmentType;
+  onUpdatePersonField: (id: string, field: keyof Personnel, value: unknown) => void;
+  onRemovePerson: (id: string) => void;
+  newPersonName: string;
+  setNewPersonName: (val: string) => void;
+  onAddManualPerson: () => void;
+  uploadedFileName?: string | null;
+}
+
+const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
+  personnel,
+  setPersonnel,
+  personnelType,
+  activeDept,
+  onUpdatePersonField,
+  onRemovePerson,
+  newPersonName,
+  setNewPersonName,
+  onAddManualPerson,
+  uploadedFileName,
+}) => {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [unitFilter, setUnitFilter] = useState<string>('ALL');
+  const [amirlikFilter, setAmirlikFilter] = useState<string>('ALL');
+  const [editingExcusePersonId, setEditingExcusePersonId] = useState<string | null>(null);
+
+  const roleDefinitions = useMemo(
+    () => getRoleDefinitions(personnelType, activeDept),
+    [personnelType, activeDept]
+  );
+
+  // Kesin sıralama: 1) Görev unvanlılar, 2) Bell-429 → T-70 → AT-802
+  const sortedPool = useMemo(() => sortPersonnelMasterPool(personnel), [personnel]);
+
+  const filteredPool = useMemo(() => {
+    const q = searchQuery.trim().toLocaleLowerCase('tr');
+    return sortedPool.filter(p => {
+      const unit = resolvePersonnelUnit(p);
+      if (unitFilter !== 'ALL' && unit !== unitFilter) return false;
+      if (amirlikFilter === 'ONLY_AMIRLIK' && !p.amirlik) return false;
+      if (amirlikFilter !== 'ALL' && amirlikFilter !== 'ONLY_AMIRLIK' && p.amirlik !== amirlikFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        p.name.toLocaleLowerCase('tr').includes(q) ||
+        p.role.toLocaleLowerCase('tr').includes(q) ||
+        (p.amirlik || '').toLocaleLowerCase('tr').includes(q) ||
+        unit.toLocaleLowerCase('tr').includes(q)
+      );
+    });
+  }, [sortedPool, searchQuery, unitFilter, amirlikFilter]);
+
+  const stats = useMemo(() => {
+    const unitCounts: Record<string, number> = { 'Bell-429': 0, 'T-70': 0, 'AT-802': 0 };
+    let merkezCount = 0;
+    let tasraCount = 0;
+    let amirlikCount = 0;
+    let excuseCount = 0;
+    sortedPool.forEach(p => {
+      const u = resolvePersonnelUnit(p);
+      if (u in unitCounts) unitCounts[u]++;
+      if (isPersonnelTasra(p)) tasraCount++;
+      else merkezCount++;
+      if (p.amirlik) amirlikCount++;
+      excuseCount += getPersonExcuses(p).length;
+    });
+    return { unitCounts, merkezCount, tasraCount, amirlikCount, excuseCount };
+  }, [sortedPool]);
+
+  const editingPerson = useMemo(
+    () => (editingExcusePersonId ? personnel.find(p => p.id === editingExcusePersonId) || null : null),
+    [editingExcusePersonId, personnel]
+  );
+
+  const handleUpdateExcuseSlot = (personId: string, slotIndex: number, patch: Partial<PilotExcuse>) => {
+    setPersonnel(prev =>
+      prev.map(item => {
+        if (item.id !== personId) return item;
+        const slots: PilotExcuse[] = [
+          item.excuses?.[0] ? { ...item.excuses[0] } : { date: '', reason: '' },
+          item.excuses?.[1] ? { ...item.excuses[1] } : { date: '', reason: '' },
+          item.excuses?.[2] ? { ...item.excuses[2] } : { date: '', reason: '' },
+        ];
+        slots[slotIndex] = { ...slots[slotIndex], ...patch };
+        return { ...item, excuses: slots };
+      })
+    );
+  };
+
+  const handleClearExcuseSlot = (personId: string, slotIndex: number) => {
+    handleUpdateExcuseSlot(personId, slotIndex, { date: '', reason: '' });
+  };
+
+  return (
+    <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
+      {/* Üst Özet Çubuğu */}
+      <div className="bg-slate-50 px-4 py-3 border-b border-slate-200 space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div>
+            <div className="text-xs font-bold text-slate-900 flex items-center gap-2 flex-wrap">
+              <span>Tek Ana Havuz Listesi ({personnel.length} Kişi)</span>
+              <span className="text-[11px] font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-full">
+                Sıralama: Önce Görev Unvanlılar → Bell-429 → T-70 → AT-802
+              </span>
+              {uploadedFileName && (
+                <span className="font-normal text-slate-500">· {uploadedFileName}</span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-3 mt-1.5 text-[11px] text-slate-600">
+              <span>Bell-429: <strong>{stats.unitCounts['Bell-429']}</strong></span>
+              <span>T-70: <strong>{stats.unitCounts['T-70']}</strong></span>
+              <span>AT-802: <strong>{stats.unitCounts['AT-802']}</strong></span>
+              <span className="text-slate-300">|</span>
+              <span>Birim Amiri: <strong>{stats.amirlikCount}</strong></span>
+              <span>Merkez: <strong>{stats.merkezCount}</strong></span>
+              <span>Taşra: <strong>{stats.tasraCount}</strong></span>
+              <span>Mazeret: <strong>{stats.excuseCount}</strong></span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              value={newPersonName}
+              onChange={e => setNewPersonName(e.target.value)}
+              onKeyDown={e => e.key === 'Enter' && onAddManualPerson()}
+              placeholder="Manuel personel adı..."
+              className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white outline-none focus:border-indigo-500 w-44"
+            />
+            <button
+              type="button"
+              onClick={onAddManualPerson}
+              disabled={!newPersonName.trim()}
+              className="px-3 py-1.5 bg-slate-900 text-white rounded-lg text-xs font-medium hover:bg-slate-800 disabled:opacity-40 flex items-center gap-1 whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" /> Ekle
+            </button>
+          </div>
+        </div>
+
+        {/* Arama ve Filtreler */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative flex-1 min-w-[180px]">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              placeholder="İsim, görev, birim veya amirlik ara..."
+              className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white outline-none focus:border-indigo-500"
+            />
+          </div>
+          <select
+            value={unitFilter}
+            onChange={e => setUnitFilter(e.target.value)}
+            className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white outline-none focus:border-indigo-500"
+          >
+            <option value="ALL">Tüm Birimler</option>
+            {MASTER_UNIT_SORT_ORDER.map(u => (
+              <option key={u} value={u}>{u}</option>
+            ))}
+          </select>
+          <select
+            value={amirlikFilter}
+            onChange={e => setAmirlikFilter(e.target.value)}
+            className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white outline-none focus:border-indigo-500"
+          >
+            <option value="ALL">Tüm Amirlikler</option>
+            <option value="ONLY_AMIRLIK">Sadece Amirlik Üyeleri</option>
+            {AMIRLIK_LIST.map(a => (
+              <option key={a} value={a}>{a}</option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* Tablo */}
+      {filteredPool.length === 0 ? (
+        <div className="p-8 text-center text-xs text-slate-500">
+          Gösterilecek personel bulunamadı.
+        </div>
+      ) : (
+        <div className="max-h-[420px] overflow-auto">
+          <table className="w-full text-left text-xs border-collapse min-w-[920px]">
+            <thead className="bg-slate-50 text-slate-600 sticky top-0 z-10 border-b border-slate-200">
+              <tr>
+                <th className="py-2.5 px-3 font-semibold w-14">#</th>
+                <th className="py-2.5 px-3 font-semibold w-28">Birim</th>
+                <th className="py-2.5 px-3 font-semibold min-w-[180px]">Personel Adı</th>
+                <th className="py-2.5 px-3 font-semibold w-44">Görevi</th>
+                <th className="py-2.5 px-3 font-semibold w-44">Birim Amirliği</th>
+                <th className="py-2.5 px-3 font-semibold w-24 text-center">Katsayı</th>
+                <th className="py-2.5 px-3 font-semibold w-36 text-center">Özellik</th>
+                <th className="py-2.5 px-3 font-semibold w-36 text-center">Mazeret (1–3)</th>
+                <th className="py-2.5 px-3 font-semibold text-right w-12">Sil</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {filteredPool.map((p, idx) => {
+                const unit = resolvePersonnelUnit(p);
+                const isDby = isDaireBaskanYardimcisi(p);
+                const isTasra = isPersonnelTasra(p);
+                const excuses = getPersonExcuses(p);
+                return (
+                  <tr key={p.id} className="hover:bg-slate-50/70">
+                    <td className="py-2 px-3 font-mono tabular-nums text-slate-500">
+                      {idx + 1}
+                    </td>
+                    <td className="py-2 px-3">
+                      <select
+                        value={unit === 'Diğer' ? 'Bell-429' : unit}
+                        onChange={e =>
+                          onUpdatePersonField(p.id, 'fleetUnit', e.target.value as FleetDepartment)
+                        }
+                        className={`w-full px-2 py-1 border rounded-md text-[11px] font-semibold outline-none focus:border-indigo-500 ${
+                          unit === 'Bell-429'
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : unit === 'T-70'
+                            ? 'bg-amber-50 text-amber-800 border-amber-200'
+                            : unit === 'AT-802'
+                            ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                            : 'bg-white text-slate-700 border-slate-200'
+                        }`}
+                      >
+                        {MASTER_UNIT_SORT_ORDER.map(u => (
+                          <option key={u} value={u}>{u}</option>
+                        ))}
+                      </select>
+                    </td>
+                    <td className="py-2 px-3">
+                      <input
+                        type="text"
+                        value={p.name}
+                        onChange={e => onUpdatePersonField(p.id, 'name', e.target.value)}
+                        className="w-full px-2 py-1 border border-transparent hover:border-slate-200 focus:border-indigo-500 rounded font-medium text-slate-800 bg-transparent focus:bg-white outline-none"
+                      />
+                    </td>
+                    <td className="py-2 px-3">
+                      <select
+                        value={p.role}
+                        onChange={e => onUpdatePersonField(p.id, 'role', e.target.value)}
+                        className={`w-full px-2 py-1 border border-slate-200 rounded-md text-[11px] font-medium bg-white outline-none focus:border-indigo-500 ${
+                          ROLE_COLORS[p.role]
+                            ? ROLE_COLORS[p.role].split(' ').find(c => c.startsWith('text-')) ||
+                              'text-slate-700'
+                            : 'text-slate-700'
+                        }`}
+                      >
+                        {Object.keys(roleDefinitions)
+                          .filter(
+                            role =>
+                              role !== 'Öğrenci Pilot' ||
+                              activeDept === 'AT-802' ||
+                              activeDept === 'TÜMÜ' ||
+                              p.role === 'Öğrenci Pilot'
+                          )
+                          .map(role => (
+                            <option key={role} value={role}>{role}</option>
+                          ))}
+                      </select>
+                    </td>
+                    <td className="py-2 px-3">
+                      <select
+                        value={p.amirlik || ''}
+                        onChange={e =>
+                          onUpdatePersonField(p.id, 'amirlik', e.target.value as AmirlikType | '')
+                        }
+                        className={`w-full px-2 py-1 border rounded-md text-[11px] font-medium outline-none focus:border-indigo-500 ${
+                          p.amirlik && AMIRLIK_COLORS[p.amirlik]
+                            ? AMIRLIK_COLORS[p.amirlik]
+                            : 'bg-white border-slate-200 text-slate-500'
+                        }`}
+                      >
+                        <option value="">— Yok —</option>
+                        {AMIRLIK_LIST.map(a => (
+                          <option key={a} value={a}>{a}</option>
+                        ))}
+                      </select>
+                    </td>
+                    <td className="py-2 px-3 text-center">
+                      <div className="inline-flex items-center gap-1 font-mono text-[11px]">
+                        <input
+                          type="number"
+                          step="0.1"
+                          min="0"
+                          max="2"
+                          disabled={isDby}
+                          value={isDby ? 0.5 : p.workloadFactor}
+                          onChange={e =>
+                            onUpdatePersonField(p.id, 'workloadFactor', Math.max(0, Number(e.target.value) || 0))
+                          }
+                          title="Görev Katsayısı"
+                          className="w-12 px-1 py-0.5 text-center border border-slate-200 rounded bg-white disabled:bg-rose-50 disabled:text-rose-700 disabled:font-bold"
+                        />
+                        <span className="text-slate-300">/</span>
+                        <span className="text-slate-500 font-semibold w-7 text-center">
+                          {(isDby ? 1.5 : p.ankaraFactor).toFixed(1)}
+                        </span>
+                      </div>
+                    </td>
+                    <td className="py-2 px-3 text-center">
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => onUpdatePersonField(p.id, 'isTasra', false)}
+                          title="Merkez (Ankara) personeli"
+                          className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
+                            !isTasra
+                              ? 'bg-sky-600 text-white border-sky-600'
+                              : 'bg-white text-slate-500 border-slate-200 hover:border-sky-300'
+                          }`}
+                        >
+                          Merkez
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onUpdatePersonField(p.id, 'isTasra', true)}
+                          title="Taşra Ekibi (6 ayda 28G Ankara Bekleme)"
+                          className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
+                            isTasra
+                              ? 'bg-amber-500 text-white border-amber-500'
+                              : 'bg-white text-slate-500 border-slate-200 hover:border-amber-300'
+                          }`}
+                        >
+                          Taşra
+                        </button>
+                      </div>
+                    </td>
+                    <td className="py-2 px-3 text-center">
+                      <button
+                        type="button"
+                        onClick={() => setEditingExcusePersonId(p.id)}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors ${
+                          excuses.length > 0
+                            ? 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+                            : 'bg-white text-slate-600 border-slate-200 hover:border-indigo-300 hover:text-indigo-700'
+                        }`}
+                      >
+                        <CalendarX className="w-3.5 h-3.5" />
+                        <span>{excuses.length > 0 ? `${excuses.length}/3 Mazeret` : 'Mazeret Ekle'}</span>
+                      </button>
+                    </td>
+                    <td className="py-2 px-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => onRemovePerson(p.id)}
+                        className="text-slate-400 hover:text-red-600 p-1 transition-colors"
+                        title="Listeden çıkar"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* Mazeret Düzenleme Modalı (Pilot başına en fazla 3 mazeret) */}
+      {editingPerson && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-lg overflow-hidden">
+            <div className="px-5 py-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <CalendarX className="w-4 h-4 text-red-600" />
+                  Mazeret Tarihleri — {editingPerson.name}
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  En fazla 3 mazeret tanımlanabilir. Seçilen tarihlerde kesinlikle görev yazılmaz; personel Ankara’da tutulur.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingExcusePersonId(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3">
+              {[0, 1, 2].map(slotIdx => {
+                const slot = editingPerson.excuses?.[slotIdx] || { date: '', reason: '' };
+                return (
+                  <div
+                    key={slotIdx}
+                    className="p-3 rounded-xl border border-slate-200 bg-slate-50/50 space-y-2"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-slate-700">
+                        Mazeret {slotIdx + 1}
+                        {slot.date && (
+                          <span className="ml-2 text-red-600 font-normal">
+                            ({formatTrDateShort(slot.date)})
+                          </span>
+                        )}
+                      </span>
+                      {(slot.date || slot.reason) && (
+                        <button
+                          type="button"
+                          onClick={() => handleClearExcuseSlot(editingPerson.id, slotIdx)}
+                          className="text-[11px] text-slate-500 hover:text-red-600 font-medium"
+                        >
+                          Temizle
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <input
+                        type="date"
+                        value={slot.date || ''}
+                        onChange={e =>
+                          handleUpdateExcuseSlot(editingPerson.id, slotIdx, { date: e.target.value })
+                        }
+                        className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white outline-none focus:border-indigo-500"
+                      />
+                      <input
+                        type="text"
+                        value={slot.reason || ''}
+                        onChange={e =>
+                          handleUpdateExcuseSlot(editingPerson.id, slotIdx, { reason: e.target.value })
+                        }
+                        placeholder="Örn: Kızımın düğünü var"
+                        className="sm:col-span-2 px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white outline-none focus:border-indigo-500"
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+
+              <div className="flex items-start gap-2 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
+                <Shield className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                <span>
+                  Değişiklikler anında havuza kaydedilir. Takvimde ve Excel raporunda mazeret günleri açıklayıcı etiketle işaretlenir.
+                </span>
+              </div>
+            </div>
+
+            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setEditingExcusePersonId(null)}
+                className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold"
+              >
+                Tamam
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default MasterPoolEditor;

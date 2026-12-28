@@ -46,16 +46,19 @@ import {
   buildSamplePersonnel,
   calculateTargetStats,
   downloadPersonnelTemplate,
+  findDefaultPilotSecondaryAssignment,
   getBell429StandbyRegions,
   getDefaultRoleForType,
   getRegionsForDepartment,
   getRoleDefinitions,
   isBell429StandbyRegion,
+  isBell429TasraPerson,
   normalizeBell429Pilot,
   parsePersonnelFile,
   resolvePersonnelUnit,
 } from '../constants/planningConfig';
 import StudentPilotInfoModal from './StudentPilotInfoModal';
+import MasterPoolEditor from './MasterPoolEditor';
 
 interface SetupWizardProps {
   department: DepartmentType | null;
@@ -87,10 +90,17 @@ interface SetupWizardProps {
   onOpenAllUnits?: (pType: PersonnelType) => void;
 }
 
-const STEPS = [
-  { id: 1, label: 'Bölüm Seçimi' },
-  { id: 2, label: 'Personel Türü' },
+const TECH_STEPS = [
+  { id: 1, label: 'Personel Türü' },
+  { id: 2, label: 'Bölüm Seçimi' },
   { id: 3, label: 'Şablon ve Yükleme' },
+  { id: 4, label: 'Bölge Seçimi' },
+  { id: 5, label: 'Koşullar ve Tarih' },
+];
+
+const PILOT_STEPS = [
+  { id: 1, label: 'Personel Türü' },
+  { id: 3, label: 'Tek Ana Havuz' },
   { id: 4, label: 'Bölge Seçimi' },
   { id: 5, label: 'Koşullar ve Tarih' },
 ];
@@ -281,8 +291,19 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
 
   const handleSelectPersonnelType = (type: PersonnelType) => {
     setPersonnelType(type);
-    setLocations(prev => normalizeLocationsForType(prev, type, activeDept));
-    setRegionPool(prev => normalizeLocationsForType(prev, type, activeDept));
+    if (type === 'Pilot') {
+      // Pilotlar için hava aracı bölümü seçimi adımı atlanır; tek ana havuz (TÜMÜ) kullanılır.
+      setDepartment('TÜMÜ');
+      const pilotRegions = getRegionsForDepartment('TÜMÜ', 'Pilot');
+      setLocations(pilotRegions);
+      setRegionPool(buildPoolForDepartment('TÜMÜ', 'Pilot'));
+    } else {
+      const nextDept: DepartmentType =
+        !department || department === 'TÜMÜ' ? 'Bell-429' : department;
+      setDepartment(nextDept);
+      setLocations(getRegionsForDepartment(nextDept, type));
+      setRegionPool(buildPoolForDepartment(nextDept, type));
+    }
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -316,8 +337,15 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
     const trimmed = newPersonName.trim();
     if (!trimmed) return;
     const nextOrder = personnel.length > 0 ? Math.max(...personnel.map(p => p.orderNo)) + 1 : 1;
-    const defaultRole = getDefaultRoleForType(activeType, personnel.length, personnel.length + 1);
-    const def = roleDefinitions[defaultRole];
+    const autoSec = activeType === 'Pilot' ? findDefaultPilotSecondaryAssignment(trimmed) : null;
+    const isDby = Boolean(autoSec?.isDby);
+    const defaultRole = isDby
+      ? 'Daire Başkan Yardımcısı'
+      : autoSec
+      ? autoSec.role
+      : getDefaultRoleForType(activeType, personnel.length, personnel.length + 1);
+    const def = roleDefinitions[defaultRole] || Object.values(roleDefinitions)[0];
+    const resolvedFleet = activeDept !== 'TÜMÜ' ? activeDept : 'Bell-429';
 
     setPersonnel(prev => [
       ...prev,
@@ -328,10 +356,15 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
           name: trimmed,
           role: defaultRole,
           experience: def.exp,
-          workloadFactor: def.duty,
-          ankaraFactor: def.ankara,
+          workloadFactor: isDby ? 0.5 : def.duty,
+          ankaraFactor: isDby ? 1.5 : def.ankara,
           previousDutyDays: 0,
-          fleetUnit: activeDept !== 'TÜMÜ' ? activeDept : undefined,
+          fleetUnit: resolvedFleet,
+          amirlik: autoSec?.amirlik || '',
+          secondaryResponsibilities: autoSec ? [autoSec.title] : [],
+          isDaireBaskanYrd: isDby,
+          isTasra: resolvedFleet === 'Bell-429' && isBell429TasraPerson({ name: trimmed }),
+          excuses: [],
         },
         activeType,
         activeDept
@@ -347,7 +380,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
   const handleUpdatePerson = (
     id: string,
     field: keyof Personnel,
-    value: string | number | undefined
+    value: unknown
   ) => {
     const targetPerson = personnel.find(p => p.id === id);
     if (field === 'role' && value === 'Öğrenci Pilot' && activeType === 'Pilot' && targetPerson) {
@@ -368,6 +401,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
           updated.workloadFactor = def.duty;
           updated.ankaraFactor = def.ankara;
           updated.experience = def.exp;
+          updated.isDaireBaskanYrd = value === 'Daire Başkan Yardımcısı';
           return normalizeBell429Pilot(updated, activeType, activeDept);
         } else if (field === 'workloadFactor') {
           const num = Number(value);
@@ -565,15 +599,16 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
     setCustomRegionName('');
   };
 
+  const isPilotFlow = personnelType === 'Pilot';
+  const visibleSteps = isPilotFlow ? PILOT_STEPS : TECH_STEPS;
+
   const canProceedFromStep = (currentStep: number): boolean => {
     if (currentStep === 1) {
-      if (!department) return false;
-      if (department === 'TÜMÜ' && !isAllUnitsAnyReady) return false;
-      return true;
+      return Boolean(personnelType);
     }
     if (currentStep === 2) {
-      if (!personnelType) return false;
-      if (department === 'TÜMÜ' && missingFleetsFor(personnelType).length > 0) return false;
+      if (!department) return false;
+      if (department === 'TÜMÜ' && !isPilotFlow && !isAllUnitsTechReady) return false;
       return true;
     }
     if (currentStep === 3) return personnel.length > 0;
@@ -591,7 +626,26 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
   };
 
   const handleNext = () => {
+    if (step === 1) {
+      if (!canProceedFromStep(1)) return;
+      if (personnelType === 'Pilot') {
+        setDepartment('TÜMÜ');
+        setLocations(prev =>
+          normalizeLocationsForType(
+            prev.length > 0 ? prev : getRegionsForDepartment('TÜMÜ', 'Pilot'),
+            'Pilot',
+            'TÜMÜ'
+          )
+        );
+        setRegionPool(buildPoolForDepartment('TÜMÜ', 'Pilot'));
+        setStep(3);
+        return;
+      }
+      setStep(2);
+      return;
+    }
     if (step === 2) {
+      if (!canProceedFromStep(2)) return;
       setLocations(prev =>
         normalizeLocationsForType(
           prev.length > 0 ? prev : getRegionsForDepartment(activeDept, activeType),
@@ -600,6 +654,8 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
         )
       );
       setRegionPool(prev => normalizeLocationsForType(prev, activeType, activeDept));
+      setStep(3);
+      return;
     }
     if (step === 3 && locations.length === 0) {
       setLocations(getRegionsForDepartment(activeDept, activeType));
@@ -610,13 +666,18 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
   };
 
   const handleBack = () => {
+    if (step === 3 && personnelType === 'Pilot') {
+      setStep(1);
+      return;
+    }
     if (step > 1) setStep(step - 1);
   };
 
   const handleFinish = () => {
-    if (!department || !personnelType) return;
+    const finalDept: DepartmentType = personnelType === 'Pilot' ? 'TÜMÜ' : (department || 'Bell-429');
+    if (!personnelType) return;
     if (!canProceedFromStep(5)) return;
-    onCompleteAndGenerate(department, personnelType, personnel, locations, conditions);
+    onCompleteAndGenerate(finalDept, personnelType, personnel, locations, conditions);
   };
 
   const totalDailyExp = locations.reduce((sum, l) => sum + (l.requiredExperienced || 0), 0);
@@ -627,11 +688,12 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
     <div className="max-w-6xl mx-auto w-full py-4 space-y-6">
       {/* Progress Stepper */}
       <nav aria-label="Kurulum adımları" className="bg-white border border-slate-200 rounded-xl px-6 py-4">
-        <ol className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-          {STEPS.map(item => {
+        <ol className={`grid grid-cols-2 ${isPilotFlow ? 'sm:grid-cols-4' : 'sm:grid-cols-5'} gap-3`}>
+          {visibleSteps.map((item, idx) => {
             const isActive = step === item.id;
-            const isCompleted = step > item.id;
-            const isClickable = item.id < step || (item.id === step) || (item.id === step + 1 && canProceedFromStep(step));
+            const currentPos = visibleSteps.findIndex(s => s.id === step);
+            const isCompleted = idx < currentPos;
+            const isClickable = idx <= currentPos || (idx === currentPos + 1 && canProceedFromStep(step));
             return (
               <li key={item.id}>
                 <button
@@ -655,7 +717,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                         : 'bg-slate-100 text-slate-500'
                     }`}
                   >
-                    {isCompleted ? <Check className="w-3.5 h-3.5" /> : `0${item.id}`}
+                    {isCompleted ? <Check className="w-3.5 h-3.5" /> : `0${idx + 1}`}
                   </span>
                   <span className="text-xs font-semibold truncate">{item.label}</span>
                 </button>
@@ -667,14 +729,84 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
 
       {/* Main Step Surface */}
       <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-6">
-        {/* STEP 1: BÖLÜM SEÇİMİ */}
+        {/* STEP 1: PERSONEL TÜRÜ SEÇİMİ (Hava aracı seçiminden ÖNCE gelir) */}
         {step === 1 && (
           <div className="space-y-6">
             <div className="border-b border-slate-100 pb-4">
-              <div className="text-xs font-medium text-indigo-600 mb-1">Adım 01 / 05</div>
+              <div className="text-xs font-medium text-indigo-600 mb-1">
+                Adım 01 / 0{visibleSteps.length}
+              </div>
+              <h2 className="text-xl font-bold text-slate-900">Personel Türü Seçimi</h2>
+              <p className="text-sm text-slate-500 mt-1">
+                Önce planlama yapılacak kadro türünü seçin. <strong>Pilot</strong> seçildiğinde tüm pilotlar tek bir ana havuzda (Bell-429 · T-70 · AT-802) yönetilir; hava aracı bölümü seçimi adımı uygulanmaz.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {PERSONNEL_TYPES.map(type => {
+                const selected = personnelType === type.id;
+                const roleList = Object.keys(getRoleDefinitions(type.id));
+                return (
+                  <button
+                    key={type.id}
+                    type="button"
+                    onClick={() => handleSelectPersonnelType(type.id)}
+                    className={`text-left p-6 rounded-xl border transition-all flex flex-col justify-between gap-4 ${
+                      selected
+                        ? 'border-indigo-600 bg-indigo-50/50 ring-2 ring-indigo-600/20'
+                        : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/50'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between">
+                      <div
+                        className={`p-2.5 rounded-lg ${
+                          selected
+                            ? 'bg-indigo-600 text-white'
+                            : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        <Users className="w-5 h-5" />
+                      </div>
+                      {selected && (
+                        <span className="text-xs font-semibold text-indigo-700 flex items-center gap-1">
+                          <Check className="w-4 h-4" /> Seçildi
+                        </span>
+                      )}
+                    </div>
+                    <div>
+                      <h3 className="text-lg font-bold text-slate-900">{type.title}</h3>
+                      <p className="text-xs text-slate-500 mt-1 leading-relaxed">{type.description}</p>
+                      {type.id === 'Pilot' ? (
+                        <div className="mt-3 px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-[11px] font-medium">
+                          Tek Ana Havuz: Tüm pilotlar birim etiketiyle (Bell-429 · T-70 · AT-802) tek listede yönetilir; ayrı bölüm seçimi adımı atlanır.
+                        </div>
+                      ) : (
+                        <div className="mt-3 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-slate-700 text-[11px] font-medium">
+                          Bir sonraki adımda hava aracı bölümü (Bell-429, T-70, AT-802 veya Tüm Birimler) seçilir.
+                        </div>
+                      )}
+                      <div className="mt-4 pt-3 border-t border-slate-200/70 text-xs text-slate-600">
+                        <span className="font-semibold text-slate-700">Tanımlı Görevler: </span>
+                        {roleList.join(' · ')}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* STEP 2: BÖLÜM SEÇİMİ (Sadece Uçuş Teknisyeni için gösterilir) */}
+        {step === 2 && (
+          <div className="space-y-6">
+            <div className="border-b border-slate-100 pb-4">
+              <div className="text-xs font-medium text-indigo-600 mb-1">
+                Adım 02 / 05 · {activeType}
+              </div>
               <h2 className="text-xl font-bold text-slate-900">Hava Aracı Bölümü Seçimi</h2>
               <p className="text-sm text-slate-500 mt-1">
-                Görev çizelgesinin hazırlanacağı hava aracı filosunu seçin.
+                Uçuş teknisyeni görev çizelgesinin hazırlanacağı hava aracı filosunu seçin.
               </p>
             </div>
 
@@ -876,89 +1008,12 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
           </div>
         )}
 
-        {/* STEP 2: PERSONEL TÜRÜ SEÇİMİ */}
-        {step === 2 && (
-          <div className="space-y-6">
-            <div className="border-b border-slate-100 pb-4">
-              <div className="text-xs font-medium text-indigo-600 mb-1">
-                Adım 02 / 05 · {activeDept}
-              </div>
-              <h2 className="text-xl font-bold text-slate-900">Personel Türü Seçimi</h2>
-              <p className="text-sm text-slate-500 mt-1">
-                Planlama yapılacak kadro türünü belirleyin; görev rolleri ve katsayı tanımları buna göre hazırlanır.
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {PERSONNEL_TYPES.map(type => {
-                const selected = personnelType === type.id;
-                const roleList = Object.keys(getRoleDefinitions(type.id));
-                const missing = activeDept === 'TÜMÜ' ? missingFleetsFor(type.id) : [];
-                const isLocked = missing.length > 0;
-                return (
-                  <button
-                    key={type.id}
-                    type="button"
-                    disabled={isLocked}
-                    onClick={() => !isLocked && handleSelectPersonnelType(type.id)}
-                    className={`text-left p-6 rounded-xl border transition-all flex flex-col justify-between gap-4 ${
-                      isLocked
-                        ? 'border-slate-200 bg-slate-50/70 opacity-60 cursor-not-allowed'
-                        : selected
-                        ? 'border-indigo-600 bg-indigo-50/50 ring-2 ring-indigo-600/20'
-                        : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/50'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between">
-                      <div
-                        className={`p-2.5 rounded-lg ${
-                          isLocked
-                            ? 'bg-slate-200 text-slate-400'
-                            : selected
-                            ? 'bg-indigo-600 text-white'
-                            : 'bg-slate-100 text-slate-700'
-                        }`}
-                      >
-                        <Users className="w-5 h-5" />
-                      </div>
-                      {isLocked ? (
-                        <span className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded">
-                          Eksik: {missing.join(', ')}
-                        </span>
-                      ) : selected ? (
-                        <span className="text-xs font-semibold text-indigo-700 flex items-center gap-1">
-                          <Check className="w-4 h-4" /> Seçildi
-                        </span>
-                      ) : null}
-                    </div>
-                    <div>
-                      <h3 className="text-lg font-bold text-slate-900">{type.title}</h3>
-                      <p className="text-xs text-slate-500 mt-1 leading-relaxed">{type.description}</p>
-                      <div className="mt-4 pt-3 border-t border-slate-200/70 text-xs text-slate-600">
-                        <span className="font-semibold text-slate-700">Tanımlı Görevler: </span>
-                        {roleList.join(' · ')}
-                      </div>
-                      {activeDept === 'TÜMÜ' &&
-                        ((type.id === 'Pilot' && bell429PilotMode === 'KOSUL_2') ||
-                          (type.id === 'Uçuş Teknisyeni' && bell429TechMode === 'KOSUL_2')) && (
-                          <div className="mt-2 px-2.5 py-1 rounded bg-amber-100 border border-amber-300 text-amber-950 text-[11px] font-bold">
-                            Bell-429 Koşul 2&apos;ye göre hazırlanmıştır
-                          </div>
-                        )}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
         {/* STEP 3: CANLI YOKLAMA, ÖRNEK BOŞ ŞABLON İNDİRME VE PERSONEL YÜKLEME */}
         {step === 3 && (
           <div className="space-y-6">
             <div className="border-b border-slate-100 pb-4">
               <div className="text-xs font-medium text-indigo-600 mb-1">
-                Adım 03 / 05 · {activeDept} · {activeType}
+                Adım 0{visibleSteps.findIndex(s => s.id === 3) + 1} / 0{visibleSteps.length} · {isPilotFlow ? 'Tek Ana Havuz (Bell-429 · T-70 · AT-802)' : activeDept} · {activeType}
               </div>
               <div className="flex items-center justify-between gap-3">
                 <h2 className="text-xl font-bold text-slate-900">
@@ -1060,115 +1115,19 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
               </div>
             )}
 
-            {/* Loaded / Editable Personnel List Preview */}
-            <div className="border border-slate-200 rounded-xl overflow-hidden">
-              <div className="bg-slate-50 px-4 py-3 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="text-xs font-semibold text-slate-800">
-                  Aktif Personel Listesi ({personnel.length} Kişi)
-                  {uploadedFileName && (
-                    <span className="font-normal text-slate-500 ml-2">· {uploadedFileName}</span>
-                  )}
-                </div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={newPersonName}
-                    onChange={e => setNewPersonName(e.target.value)}
-                    onKeyDown={e => e.key === 'Enter' && handleAddManualPerson()}
-                    placeholder="Manuel personel adı..."
-                    className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white outline-none focus:border-indigo-500"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleAddManualPerson}
-                    disabled={!newPersonName.trim()}
-                    className="px-3 py-1.5 bg-slate-900 text-white rounded-lg text-xs font-medium hover:bg-slate-800 disabled:opacity-40 flex items-center gap-1 whitespace-nowrap shrink-0"
-                  >
-                    <Plus className="w-3.5 h-3.5" /> Ekle
-                  </button>
-                </div>
-              </div>
-
-              {personnel.length === 0 ? (
-                <div className="p-8 text-center text-xs text-slate-500">
-                  Henüz personel listesi yok. Canlı yoklamadan otomatik çekilmesini bekleyebilir, şablon dosyanızı yükleyebilir veya yukarıdan manuel ekleme yapabilirsiniz.
-                </div>
-              ) : (
-                <div className="max-h-72 overflow-y-auto">
-                  <table className="w-full text-left text-xs border-collapse">
-                    <thead className="bg-slate-50 text-slate-600 sticky top-0 border-b border-slate-200">
-                      <tr>
-                        <th className="py-2.5 px-4 font-semibold w-24">Sıra No</th>
-                        <th className="py-2.5 px-4 font-semibold">Personel Adı</th>
-                        <th className="py-2.5 px-4 font-semibold w-56">Görevi ({activeType})</th>
-                        <th className="py-2.5 px-4 font-semibold text-right w-20">İşlem</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {personnel.map(p => (
-                        <tr key={p.id} className="hover:bg-slate-50/70">
-                          <td className="py-2 px-4 font-mono tabular-nums text-slate-600">
-                            <input
-                              type="number"
-                              min={1}
-                              value={p.orderNo}
-                              onChange={e =>
-                                handleUpdatePerson(p.id, 'orderNo', Math.max(1, parseInt(e.target.value) || 1))
-                              }
-                              className="w-14 px-2 py-1 border border-slate-200 rounded text-xs font-mono tabular-nums bg-white"
-                            />
-                          </td>
-                          <td className="py-2 px-4">
-                            <input
-                              type="text"
-                              value={p.name}
-                              onChange={e => handleUpdatePerson(p.id, 'name', e.target.value)}
-                              className="w-full px-2 py-1 border border-transparent hover:border-slate-200 focus:border-indigo-500 rounded font-medium text-slate-800 bg-transparent focus:bg-white outline-none"
-                            />
-                          </td>
-                          <td className="py-2 px-4">
-                            <select
-                              value={p.role}
-                              onChange={e => handleUpdatePerson(p.id, 'role', e.target.value)}
-                              className={`w-full px-2 py-1 border border-slate-200 rounded-md text-xs font-medium bg-white outline-none focus:border-indigo-500 ${
-                                ROLE_COLORS[p.role]
-                                  ? ROLE_COLORS[p.role].split(' ').find(c => c.startsWith('text-')) ||
-                                    'text-slate-700'
-                                  : 'text-slate-700'
-                              }`}
-                            >
-                              {Object.keys(roleDefinitions)
-                                .filter(
-                                  role =>
-                                    role !== 'Öğrenci Pilot' ||
-                                    activeDept === 'AT-802' ||
-                                    activeDept === 'TÜMÜ' ||
-                                    p.role === 'Öğrenci Pilot'
-                                )
-                                .map(role => (
-                                  <option key={role} value={role}>
-                                    {role}
-                                  </option>
-                                ))}
-                            </select>
-                          </td>
-                          <td className="py-2 px-4 text-right">
-                            <button
-                              type="button"
-                              onClick={() => handleRemovePerson(p.id)}
-                              className="text-slate-400 hover:text-red-600 p-1 transition-colors"
-                              title="Listeden çıkar"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
+            {/* Single Master Pool Editor (Bell-429 -> T-70 -> AT-802) */}
+            <MasterPoolEditor
+              personnel={personnel}
+              setPersonnel={setPersonnel}
+              personnelType={activeType}
+              activeDept={activeDept}
+              onUpdatePersonField={handleUpdatePerson}
+              onRemovePerson={handleRemovePerson}
+              newPersonName={newPersonName}
+              setNewPersonName={setNewPersonName}
+              onAddManualPerson={handleAddManualPerson}
+              uploadedFileName={uploadedFileName}
+            />
 
             {studentPilotCount > 0 && (
               <div className="p-3.5 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900 flex items-start gap-2.5">
@@ -1188,7 +1147,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
           <div className="space-y-6">
             <div className="border-b border-slate-100 pb-4">
               <div className="text-xs font-medium text-indigo-600 mb-1">
-                Adım 04 / 05 · {activeDept} · {activeType} ({personnel.length} Personel)
+                Adım 0{visibleSteps.findIndex(s => s.id === 4) + 1} / 0{visibleSteps.length} · {isPilotFlow ? 'Tek Ana Havuz' : activeDept} · {activeType} ({personnel.length} Personel)
               </div>
               <h2 className="text-xl font-bold text-slate-900">Bölge Sayısı ve Görev Bölgeleri Seçimi</h2>
               <p className="text-sm text-slate-500 mt-1">
@@ -1462,7 +1421,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
           <div className="space-y-6">
             <div className="border-b border-slate-100 pb-4">
               <div className="text-xs font-medium text-indigo-600 mb-1">
-                Adım 05 / 05 · {activeDept} · {activeType} · {locations.length} Bölge
+                Adım 0{visibleSteps.findIndex(s => s.id === 5) + 1} / 0{visibleSteps.length} · {isPilotFlow ? 'Tek Ana Havuz' : activeDept} · {activeType} · {locations.length} Bölge
               </div>
               <h2 className="text-xl font-bold text-slate-900">
                 Koşullar, Katsayılar ve Sezon Tarihleri
@@ -1757,6 +1716,74 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                     </span>
                   </label>
                 )}
+
+                <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer p-2.5 rounded-lg bg-white border border-indigo-200">
+                  <input
+                    type="checkbox"
+                    checked={conditions.enforceAmirlikAnkaraNorm !== false}
+                    onChange={e =>
+                      setConditions(prev => ({ ...prev, enforceAmirlikAnkaraNorm: e.target.checked }))
+                    }
+                    className="mt-0.5 w-4 h-4 text-indigo-600 rounded border-slate-300"
+                  />
+                  <span>
+                    <strong className="block text-slate-900">
+                      Birim Amirlikleri Ankara Bulundurma Normu
+                    </strong>
+                    Harekat, Personel, Kalite ve Ekip Planlama amirliklerinin her birinde Ankara’da her gün en az 1 kişi (Bekleme veya Mesai) bulundurulur.
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer p-2.5 rounded-lg bg-white border border-rose-200">
+                  <input
+                    type="checkbox"
+                    checked={conditions.enforceDbyNoOverlap !== false}
+                    onChange={e =>
+                      setConditions(prev => ({ ...prev, enforceDbyNoOverlap: e.target.checked }))
+                    }
+                    className="mt-0.5 w-4 h-4 text-rose-600 rounded border-slate-300"
+                  />
+                  <span>
+                    <strong className="block text-slate-900">
+                      Daire Başkan Yardımcıları Çakışma Engeli (0.5 Katsayı)
+                    </strong>
+                    DBY olarak işaretlenen personel 0.5 görev katsayısıyla planlanır ve iki DBY aynı günlerde görevde olmaz.
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer p-2.5 rounded-lg bg-white border border-amber-200">
+                  <input
+                    type="checkbox"
+                    checked={conditions.enforceTasra28DayStandby !== false}
+                    onChange={e =>
+                      setConditions(prev => ({ ...prev, enforceTasra28DayStandby: e.target.checked }))
+                    }
+                    className="mt-0.5 w-4 h-4 text-amber-600 rounded border-slate-300"
+                  />
+                  <span>
+                    <strong className="block text-slate-900">
+                      Taşra Ekipleri 28 Gün Ankara Bekleme Kuralı
+                    </strong>
+                    Taşra personeli 6 ayda toplam 28G Ankara Bekleme (en fazla 7G blok, ardışık olmayan) yapacak şekilde dağıtılır.
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer p-2.5 rounded-lg bg-white border border-emerald-200">
+                  <input
+                    type="checkbox"
+                    checked={conditions.autoDetectLeaveWeeks !== false}
+                    onChange={e =>
+                      setConditions(prev => ({ ...prev, autoDetectLeaveWeeks: e.target.checked }))
+                    }
+                    className="mt-0.5 w-4 h-4 text-emerald-600 rounded border-slate-300"
+                  />
+                  <span>
+                    <strong className="block text-slate-900">
+                      Planlama Sonrası Otomatik İzin Varsayımı
+                    </strong>
+                    Bir haftada ardışık 4 günden az (1–3 gün) Ankara mesaisi olan haftalar otomatik olarak “İzin Varsayılan Hafta” etiketlenir.
+                  </span>
+                </label>
               </div>
 
               <div className="pt-2 border-t border-slate-200 flex items-center justify-between">
