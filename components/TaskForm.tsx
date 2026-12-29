@@ -34,6 +34,7 @@ import {
   isBell429StandbyRegion,
   normalizeBell429Pilot,
   resolvePersonnelUnit,
+  DEFAULT_SEASON_DATES,
 } from '../constants/planningConfig';
 import StudentPilotInfoModal from './StudentPilotInfoModal';
 
@@ -103,8 +104,8 @@ const TaskForm: React.FC<ConfigurationFormProps> = ({
   // Fixed Assignment & Ankara Pair Form State
   const [fixedPersonId, setFixedPersonId] = useState<string>('');
   const [fixedLocationId, setFixedLocationId] = useState<string>('');
-  const [fixedStartDate, setFixedStartDate] = useState<string>(conditions.startDate || '2026-05-07');
-  const [fixedEndDate, setFixedEndDate] = useState<string>(conditions.startDate || '2026-05-07');
+  const [fixedStartDate, setFixedStartDate] = useState<string>(conditions.startDate || DEFAULT_SEASON_DATES.startDate);
+  const [fixedEndDate, setFixedEndDate] = useState<string>(conditions.startDate || DEFAULT_SEASON_DATES.startDate);
   const [fixedIncludeFmi, setFixedIncludeFmi] = useState<boolean>(true);
   const [fixedNote, setFixedNote] = useState<string>('');
   const [pairPersonAId, setPairPersonAId] = useState<string>('');

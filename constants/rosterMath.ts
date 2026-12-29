@@ -59,7 +59,42 @@ export const calculateTargetStats = (
     0
   );
   const dailyTotalSlots = dailyExperiencedSlots + dailyNewSlots + dailyMixedSlots;
-  const totalManDaysNeeded = dailyTotalSlots * effectiveDutyDays;
+
+  const getLocCountOnDate = (loc: Location, dateStr: string): number => {
+    const overrides = loc.seasonalOverrides;
+    if (overrides && overrides.length > 0 && dateStr) {
+      for (let i = overrides.length - 1; i >= 0; i--) {
+        const ovr = overrides[i];
+        if (!ovr || !ovr.startDate || !ovr.endDate) continue;
+        if (ovr.startDate <= dateStr && dateStr <= ovr.endDate) {
+          const val = Number(ovr.count);
+          if (!isNaN(val)) return Math.max(0, Math.round(val));
+        }
+      }
+    }
+    const mixed = Number(loc.requiredMixed) || 0;
+    if (mixed > 0) return mixed;
+    return (Number(loc.requiredExperienced) || 0) + (Number(loc.requiredNew) || 0);
+  };
+
+  const hasAnyOverride = fieldLocations.some(
+    l => l.seasonalOverrides && l.seasonalOverrides.length > 0
+  );
+  let totalManDaysNeeded = dailyTotalSlots * effectiveDutyDays;
+  if (hasAnyOverride && !isNaN(start.getTime()) && !isNaN(end.getTime()) && end >= start) {
+    const firstDuty = new Date(start.getTime());
+    firstDuty.setUTCDate(firstDuty.getUTCDate() + daysUntilStartWeekday);
+    let sum = 0;
+    const cursor = new Date(firstDuty.getTime());
+    while (cursor <= end) {
+      const dateStr = cursor.toISOString().split('T')[0];
+      for (const loc of fieldLocations) {
+        sum += getLocCountOnDate(loc, dateStr);
+      }
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
+    }
+    totalManDaysNeeded = Math.max(0, sum);
+  }
 
   const rotationDays = Math.max(3, Number(conditions?.rotationDays) || 14);
   const fmiDays = Math.max(0, Number(conditions?.fmiDays) ?? 5);

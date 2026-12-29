@@ -16,7 +16,7 @@ import {
   PlanningConditions,
   RosterAssignment,
 } from '../types';
-import { isBirimAmiriOrSecondary } from '../constants/planningConfig';
+import { DEFAULT_SEASON_DATES, isBirimAmiriOrSecondary } from '../constants/planningConfig';
 import { buildAnnualLeavePlans } from '../utils/annualLeavePlanner';
 
 interface AnnualLeaveModalProps {
@@ -61,9 +61,9 @@ export const AnnualLeaveModal: React.FC<AnnualLeaveModalProps> = ({
       return { plans: [], maxPeriodCount: 0 };
     }
     const seasonStart =
-      conditions.startDate && conditions.startDate.trim() !== '' ? conditions.startDate : '2026-05-07';
+      conditions.startDate && conditions.startDate.trim() !== '' ? conditions.startDate : DEFAULT_SEASON_DATES.startDate;
     const seasonEnd =
-      conditions.endDate && conditions.endDate.trim() !== '' ? conditions.endDate : '2026-11-11';
+      conditions.endDate && conditions.endDate.trim() !== '' ? conditions.endDate : DEFAULT_SEASON_DATES.endDate;
     return buildAnnualLeavePlans({
       personnel,
       assignments,

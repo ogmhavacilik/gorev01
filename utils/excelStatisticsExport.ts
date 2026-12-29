@@ -21,6 +21,7 @@ import {
   resolveLocationFleetUnit,
   resolvePersonnelUnit,
   sortPersonnelMasterPool,
+  DEFAULT_SEASON_DATES,
 } from '../constants/planningConfig';
 import { buildWeeklyPlanRows } from './weeklyPlanBuilder';
 import { buildAnnualLeavePlans } from './annualLeavePlanner';
@@ -3169,8 +3170,8 @@ export const buildStatisticsWorkbookBuffer = async ({
         : personnelStats.flatMap(s => s.assignments || []);
 
     const amirlikDateList = buildDateList(
-      seasonStartDate || '2026-05-07',
-      seasonEndDate || '2026-11-11'
+      seasonStartDate || DEFAULT_SEASON_DATES.startDate,
+      seasonEndDate || DEFAULT_SEASON_DATES.endDate
     );
     const amirlikCompliance = evaluateAmirlikCompliance(
       effectiveRawPersonnel,
@@ -3470,8 +3471,8 @@ export const buildStatisticsWorkbookBuffer = async ({
         personnel: effectiveRawPersonnel,
         assignments: effectiveRawAssignments,
         locations,
-        seasonStartDate: seasonStartDate || '2026-05-07',
-        seasonEndDate: seasonEndDate || '2026-11-11',
+        seasonStartDate: seasonStartDate || DEFAULT_SEASON_DATES.startDate,
+        seasonEndDate: seasonEndDate || DEFAULT_SEASON_DATES.endDate,
       });
 
       const periodColCount = Math.max(1, leaveResult.maxPeriodCount);
@@ -3833,8 +3834,8 @@ export const buildExportStatisticsParams = ({
     }
   };
 
-  let minDate = new Date((conditions.startDate || '2026-05-07') + 'T00:00:00Z');
-  let maxDate = new Date((conditions.endDate || '2026-11-11') + 'T00:00:00Z');
+  let minDate = new Date((conditions.startDate || DEFAULT_SEASON_DATES.startDate) + 'T00:00:00Z');
+  let maxDate = new Date((conditions.endDate || DEFAULT_SEASON_DATES.endDate) + 'T00:00:00Z');
   assignments.forEach(a => {
     const s = new Date(a.startDate + 'T00:00:00Z');
     const e = new Date(a.endDate + 'T00:00:00Z');

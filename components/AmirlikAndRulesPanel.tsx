@@ -23,6 +23,7 @@ import {
   isBirimAmiriOrSecondary,
   resolvePersonnelUnit,
   sortPersonnelMasterPool,
+  DEFAULT_SEASON_DATES,
 } from '../constants/planningConfig';
 import {
   buildDateList,
@@ -60,7 +61,7 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
   const [isExportingWord, setIsExportingWord] = useState(false);
 
   const allDates = useMemo(
-    () => buildDateList(conditions.startDate || '2026-05-07', conditions.endDate || '2026-11-11'),
+    () => buildDateList(conditions.startDate || DEFAULT_SEASON_DATES.startDate, conditions.endDate || DEFAULT_SEASON_DATES.endDate),
     [conditions.startDate, conditions.endDate]
   );
 

@@ -30,6 +30,7 @@ export interface Personnel {
   amirlik?: AmirlikType | ''; // Birim Amirliği (Harekat, Personel, Kalite, Ekip Planlama)
   secondaryResponsibilities?: string[]; // Ek ikincil sorumluluklar
   isTasra?: boolean; // Taşra ekibi işareti
+  tasraStandbyDays?: number; // Taşra ekibi için özel Ankara Bekleme hedef günü (varsayılan 28)
   isDaireBaskanYrd?: boolean; // Daire Başkan Yardımcısı işareti (görev katsayısı 0.5, çakışma yasak)
   excuses?: PilotExcuse[]; // En fazla 3 mazeret tarihi ve açıklaması (Mazeret 1, 2, 3)
 }
@@ -51,6 +52,13 @@ export interface AnkaraPairRule {
   label?: string;
 }
 
+export interface LocationHeadcountOverride {
+  id: string;
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD
+  count: number; // Bu tarih aralığındaki günlük kişi/pilot sayısı (örn. 3 yerine 2)
+}
+
 export interface Location {
   id: string;
   name: string;
@@ -59,6 +67,7 @@ export interface Location {
   requiredMixed?: number; // N/F (Bilgi Yok / Karma) günlük ihtiyaç
   rotationDays?: number; // Bölgeye özel görev süresi (örn. Ankara 1/2 Bekleme için 7 gün)
   fleetUnit?: FleetDepartment; // Bölgenin bağlı olduğu hava aracı birimi (Bell-429 / T-70 / AT-802)
+  seasonalOverrides?: LocationHeadcountOverride[]; // Tarih aralığına göre geçici günlük personel sayısı değişiklikleri
 }
 
 export type Bell429PilotConditionMode = 'KOSUL_1' | 'KOSUL_2';

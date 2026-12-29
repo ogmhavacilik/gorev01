@@ -30,6 +30,7 @@ import {
   FixedAssignmentRule,
   GenerationProgress,
   Location,
+  LocationHeadcountOverride,
   Personnel,
   PersonnelType,
   PlanningConditions,
@@ -38,6 +39,7 @@ import {
 import {
   AMIRLIK_TO_ROLE_MAP,
   BELL429_STANDBY_REGIONS,
+  DEFAULT_SEASON_DATES,
   DEPARTMENTS,
   PERSONNEL_TYPES,
   ROLE_TO_AMIRLIK_MAP,
@@ -51,6 +53,7 @@ import {
   findDefaultPilotSecondaryAssignment,
   getBell429StandbyRegions,
   getDefaultRoleForType,
+  getLocationBaseDailyCount,
   getRegionsForDepartment,
   getRoleDefinitions,
   isBell429StandbyRegion,
@@ -156,8 +159,8 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
   const [studentPilotModalPerson, setStudentPilotModalPerson] = useState<string | null>(null);
   const [fixedPersonId, setFixedPersonId] = useState<string>('');
   const [fixedLocationId, setFixedLocationId] = useState<string>('');
-  const [fixedStartDate, setFixedStartDate] = useState<string>(conditions.startDate || '2026-05-07');
-  const [fixedEndDate, setFixedEndDate] = useState<string>(conditions.startDate || '2026-05-07');
+  const [fixedStartDate, setFixedStartDate] = useState<string>(conditions.startDate || DEFAULT_SEASON_DATES.startDate);
+  const [fixedEndDate, setFixedEndDate] = useState<string>(conditions.startDate || DEFAULT_SEASON_DATES.startDate);
   const [fixedIncludeFmi, setFixedIncludeFmi] = useState<boolean>(true);
   const [fixedNote, setFixedNote] = useState<string>('');
   const [fixedRuleError, setFixedRuleError] = useState<string | null>(null);
@@ -504,6 +507,18 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
               updated.targetDutyDays = num;
             }
           }
+        } else if (field === 'isTasra') {
+          const nextTasra = Boolean(value);
+          updated.isTasra = nextTasra;
+          if (
+            nextTasra &&
+            (typeof updated.tasraStandbyDays !== 'number' || isNaN(updated.tasraStandbyDays))
+          ) {
+            updated.tasraStandbyDays = 28;
+          }
+        } else if (field === 'tasraStandbyDays') {
+          const num = parseInt(String(value), 10);
+          updated.tasraStandbyDays = isNaN(num) ? 0 : Math.max(0, Math.round(num / 7) * 7);
         }
 
         return updated;
@@ -630,6 +645,56 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
         return { ...l, requiredExperienced: 0, requiredNew: 0, requiredMixed: safeVal };
       }
       return { ...l, [field]: safeVal };
+    };
+    setLocations(prev => prev.map(patch));
+    setRegionPool(prev => prev.map(patch));
+  };
+
+  const handleAddLocationOverride = (locId: string) => {
+    const patch = (l: Location): Location => {
+      if (l.id !== locId) return l;
+      const baseCount = getLocationBaseDailyCount(l, true);
+      const suggestedCount = baseCount > 1 ? baseCount - 1 : Math.max(0, baseCount);
+      const existing = l.seasonalOverrides || [];
+      const nextOvr: LocationHeadcountOverride = {
+        id: `ovr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        startDate: conditions.startDate || DEFAULT_SEASON_DATES.startDate,
+        endDate: conditions.endDate || DEFAULT_SEASON_DATES.endDate,
+        count: suggestedCount,
+      };
+      return { ...l, seasonalOverrides: [...existing, nextOvr] };
+    };
+    setLocations(prev => prev.map(patch));
+    setRegionPool(prev => prev.map(patch));
+  };
+
+  const handleUpdateLocationOverride = (
+    locId: string,
+    overrideId: string,
+    changes: Partial<Pick<LocationHeadcountOverride, 'startDate' | 'endDate' | 'count'>>
+  ) => {
+    const patch = (l: Location): Location => {
+      if (l.id !== locId) return l;
+      const nextOverrides = (l.seasonalOverrides || []).map(ovr => {
+        if (ovr.id !== overrideId) return ovr;
+        const merged: LocationHeadcountOverride = { ...ovr, ...changes };
+        if (changes.count !== undefined) {
+          const parsed = Number(changes.count);
+          merged.count = isNaN(parsed) ? 0 : Math.max(0, Math.round(parsed));
+        }
+        return merged;
+      });
+      return { ...l, seasonalOverrides: nextOverrides };
+    };
+    setLocations(prev => prev.map(patch));
+    setRegionPool(prev => prev.map(patch));
+  };
+
+  const handleRemoveLocationOverride = (locId: string, overrideId: string) => {
+    const patch = (l: Location): Location => {
+      if (l.id !== locId) return l;
+      const nextOverrides = (l.seasonalOverrides || []).filter(ovr => ovr.id !== overrideId);
+      return { ...l, seasonalOverrides: nextOverrides };
     };
     setLocations(prev => prev.map(patch));
     setRegionPool(prev => prev.map(patch));
@@ -1350,6 +1415,21 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                           : (activeLoc.requiredExperienced || 0) + (activeLoc.requiredNew || 0))
                       );
                     }, 0);
+                    const unitHasOverrides = groupRegions.some(r => {
+                      const activeLoc = locations.find(l => l.id === r.id);
+                      return Boolean(activeLoc?.seasonalOverrides && activeLoc.seasonalOverrides.length > 0);
+                    });
+                    const unitRowSpan = groupRegions.reduce((acc, r) => {
+                      const activeLoc = locations.find(l => l.id === r.id);
+                      const hasOvr = Boolean(
+                        activeLoc &&
+                          !isBell429StandbyRegion(r) &&
+                          activeLoc.seasonalOverrides &&
+                          activeLoc.seasonalOverrides.length > 0
+                      );
+                      return acc + 1 + (hasOvr ? 1 : 0);
+                    }, 0);
+                    const totalSpanCols = isPilot ? 4 : showTechNewColumn ? 6 : 5;
                     const unitCellClass =
                       unitName === 'Bell-429'
                         ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
@@ -1361,165 +1441,308 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                       const isChecked = Boolean(activeLoc);
                       const currentSource = activeLoc || region;
                       const isStandby = isBell429StandbyRegion(region);
+                      const regionOverrides = currentSource.seasonalOverrides || [];
+                      const showOverrideRow = isChecked && !isStandby && regionOverrides.length > 0;
+                      const regionBaseCount = getLocationBaseDailyCount(currentSource, true);
                       const regionDutyDays =
                         currentSource.rotationDays ?? (isStandby ? 7 : conditions.rotationDays);
                       const isFirstInGroup = rIdx === 0;
                       const isLastInGroup = rIdx === groupRegions.length - 1;
 
                       return (
-                        <tr
-                          key={region.id}
-                          className={`${
-                            isChecked ? 'bg-white' : 'bg-slate-50/50 text-slate-400'
-                          } ${
-                            isLastInGroup ? 'border-b-2 border-slate-200' : 'border-b border-slate-100'
-                          }`}
-                        >
-                          {isFirstInGroup && (
-                            <td
-                              rowSpan={groupRegions.length}
-                              className={`py-3 px-3 text-center align-middle border-r border-b-2 border-slate-200 font-bold ${unitCellClass}`}
-                            >
-                              <div className="text-sm font-extrabold tracking-tight">{unitName}</div>
-                              <div className="mt-1 text-[10.5px] font-mono font-semibold opacity-80">
-                                {groupRegions.length} Bölge
-                              </div>
-                              <div className="mt-0.5 text-[10.5px] font-mono font-bold opacity-90">
-                                {unitDailyTotal} {isPilot ? 'Pilot' : 'Kişi'}/gün
-                              </div>
-                            </td>
-                          )}
-                          <td className="py-3 px-4 text-center">
-                            <input
-                              type="checkbox"
-                              checked={isChecked}
-                              onChange={() => handleToggleRegion(region)}
-                              className="w-4 h-4 text-indigo-600 border-slate-300 rounded focus:ring-indigo-500 cursor-pointer"
-                            />
-                          </td>
-                          <td className="py-3 px-4">
-                            <div className="flex items-center gap-2 font-semibold text-sm text-slate-800">
-                              <MapPin
-                                className={`w-4 h-4 shrink-0 ${
-                                  isChecked
-                                    ? isStandby
-                                      ? 'text-amber-600'
-                                      : 'text-indigo-600'
-                                    : 'text-slate-300'
-                                }`}
-                              />
-                              <div>
-                                <span className={isChecked ? 'text-slate-900' : 'text-slate-400'}>
-                                  {region.name}
-                                </span>
-                                {isStandby && (
-                                  <span className="ml-2 text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
-                                    7 Gün Bekleme
-                                  </span>
+                        <React.Fragment key={region.id}>
+                          <tr
+                            className={`${
+                              isChecked ? 'bg-white' : 'bg-slate-50/50 text-slate-400'
+                            } ${
+                              isLastInGroup && !showOverrideRow
+                                ? 'border-b-2 border-slate-200'
+                                : 'border-b border-slate-100'
+                            }`}
+                          >
+                            {isFirstInGroup && (
+                              <td
+                                rowSpan={unitRowSpan}
+                                className={`py-3 px-3 text-center align-middle border-r border-b-2 border-slate-200 font-bold ${unitCellClass}`}
+                              >
+                                <div className="text-sm font-extrabold tracking-tight">{unitName}</div>
+                                <div className="mt-1 text-[10.5px] font-mono font-semibold opacity-80">
+                                  {groupRegions.length} Bölge
+                                </div>
+                                <div className="mt-0.5 text-[10.5px] font-mono font-bold opacity-90">
+                                  {unitDailyTotal} {isPilot ? 'Pilot' : 'Kişi'}/gün
+                                </div>
+                                {unitHasOverrides && (
+                                  <div className="mt-1.5 inline-block rounded bg-amber-100/90 border border-amber-300 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-800">
+                                    Dönemsel aralık aktif
+                                  </div>
                                 )}
-                              </div>
-                            </div>
-                          </td>
-                          {isPilot ? (
+                              </td>
+                            )}
                             <td className="py-3 px-4 text-center">
                               <input
-                                type="number"
-                                min={0}
-                                disabled={!isChecked}
-                                value={
-                                  (currentSource.requiredMixed || 0) > 0
-                                    ? currentSource.requiredMixed
-                                    : Math.max(
-                                        1,
-                                        (currentSource.requiredExperienced || 0) +
-                                          (currentSource.requiredNew || 0)
-                                      )
-                                }
-                                onChange={e =>
-                                  handleUpdateLocationSlots(
-                                    region.id,
-                                    'requiredMixed',
-                                    parseInt(e.target.value)
-                                  )
-                                }
-                                className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() => handleToggleRegion(region)}
+                                className="w-4 h-4 text-indigo-600 border-slate-300 rounded focus:ring-indigo-500 cursor-pointer"
                               />
                             </td>
-                          ) : (
-                            <>
-                              <td className="py-3 px-4 text-center">
-                                <input
-                                  type="number"
-                                  min={0}
-                                  disabled={!isChecked}
-                                  value={currentSource.requiredExperienced}
-                                  onChange={e =>
-                                    handleUpdateLocationSlots(
-                                      region.id,
-                                      'requiredExperienced',
-                                      parseInt(e.target.value)
-                                    )
-                                  }
-                                  className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
+                            <td className="py-3 px-4">
+                              <div className="flex items-center gap-2 font-semibold text-sm text-slate-800">
+                                <MapPin
+                                  className={`w-4 h-4 shrink-0 ${
+                                    isChecked
+                                      ? isStandby
+                                        ? 'text-amber-600'
+                                        : 'text-indigo-600'
+                                      : 'text-slate-300'
+                                  }`}
                                 />
+                                <div>
+                                  <span className={isChecked ? 'text-slate-900' : 'text-slate-400'}>
+                                    {region.name}
+                                  </span>
+                                  {isStandby && (
+                                    <span className="ml-2 text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
+                                      7 Gün Bekleme
+                                    </span>
+                                  )}
+                                  {!isStandby && isChecked && regionOverrides.length > 0 && (
+                                    <span className="ml-2 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                                      {regionOverrides.length} Tarih Aralığı
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </td>
+                            {isPilot ? (
+                              <td className="py-3 px-4 text-center">
+                                <div className="flex flex-col items-center gap-1.5">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    disabled={!isChecked}
+                                    value={
+                                      (currentSource.requiredMixed || 0) > 0
+                                        ? currentSource.requiredMixed
+                                        : Math.max(
+                                            1,
+                                            (currentSource.requiredExperienced || 0) +
+                                              (currentSource.requiredNew || 0)
+                                          )
+                                    }
+                                    onChange={e =>
+                                      handleUpdateLocationSlots(
+                                        region.id,
+                                        'requiredMixed',
+                                        parseInt(e.target.value)
+                                      )
+                                    }
+                                    className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
+                                  />
+                                  {isChecked && !isStandby && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleAddLocationOverride(region.id)}
+                                      title="Belirli tarih aralıklarında günlük pilot/personel sayısını değiştir (örn. 3 → 2)"
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer"
+                                    >
+                                      <Plus className="w-3 h-3" />
+                                      <span>Aralık Ekle</span>
+                                    </button>
+                                  )}
+                                </div>
                               </td>
-                              {showTechNewColumn && (
+                            ) : (
+                              <>
                                 <td className="py-3 px-4 text-center">
                                   <input
                                     type="number"
                                     min={0}
                                     disabled={!isChecked}
-                                    value={currentSource.requiredNew}
+                                    value={currentSource.requiredExperienced}
                                     onChange={e =>
                                       handleUpdateLocationSlots(
                                         region.id,
-                                        'requiredNew',
+                                        'requiredExperienced',
                                         parseInt(e.target.value)
                                       )
                                     }
                                     className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
                                   />
                                 </td>
-                              )}
-                              <td className="py-3 px-4 text-center">
+                                {showTechNewColumn && (
+                                  <td className="py-3 px-4 text-center">
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      disabled={!isChecked}
+                                      value={currentSource.requiredNew}
+                                      onChange={e =>
+                                        handleUpdateLocationSlots(
+                                          region.id,
+                                          'requiredNew',
+                                          parseInt(e.target.value)
+                                        )
+                                      }
+                                      className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
+                                    />
+                                  </td>
+                                )}
+                                <td className="py-3 px-4 text-center">
+                                  <div className="flex flex-col items-center gap-1.5">
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      disabled={!isChecked}
+                                      value={currentSource.requiredMixed || 0}
+                                      onChange={e =>
+                                        handleUpdateLocationSlots(
+                                          region.id,
+                                          'requiredMixed',
+                                          parseInt(e.target.value)
+                                        )
+                                      }
+                                      className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
+                                    />
+                                    {isChecked && !isStandby && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleAddLocationOverride(region.id)}
+                                        title="Belirli tarih aralıklarında günlük personel sayısını değiştir"
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer"
+                                      >
+                                        <Plus className="w-3 h-3" />
+                                        <span>Aralık Ekle</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </td>
+                              </>
+                            )}
+                            <td className="py-3 px-4 text-center">
+                              <div className="inline-flex items-center gap-1.5">
                                 <input
                                   type="number"
-                                  min={0}
+                                  min={3}
+                                  max={30}
                                   disabled={!isChecked}
-                                  value={currentSource.requiredMixed || 0}
+                                  value={regionDutyDays}
                                   onChange={e =>
                                     handleUpdateLocationSlots(
                                       region.id,
-                                      'requiredMixed',
+                                      'rotationDays',
                                       parseInt(e.target.value)
                                     )
                                   }
                                   className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
                                 />
+                                <span className="text-[11px] text-slate-400">gün</span>
+                              </div>
+                            </td>
+                          </tr>
+                          {showOverrideRow && (
+                            <tr
+                              className={`bg-amber-50/60 ${
+                                isLastInGroup ? 'border-b-2 border-slate-200' : 'border-b border-amber-200/70'
+                              }`}
+                            >
+                              <td colSpan={totalSpanCols} className="px-4 py-2.5">
+                                <div className="flex flex-col gap-2">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-[11px] font-semibold text-amber-900">
+                                      {region.name} · Dönemsel {isPilot ? 'Pilot' : 'Personel'} Adet Aralıkları
+                                      <span className="ml-1.5 font-normal text-amber-700">
+                                        (Diğer tarihlerde varsayılan {regionBaseCount} {isPilot ? 'pilot' : 'kişi'} uygulanır)
+                                      </span>
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleAddLocationOverride(region.id)}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-semibold bg-white text-amber-800 border border-amber-300 hover:bg-amber-100 transition-colors cursor-pointer"
+                                    >
+                                      <Plus className="w-3 h-3" />
+                                      <span>Aralık Ekle</span>
+                                    </button>
+                                  </div>
+                                  <div className="flex flex-col gap-1.5">
+                                    {regionOverrides.map((ovr, ovrIdx) => {
+                                      const invalidRange =
+                                        Boolean(ovr.startDate && ovr.endDate && ovr.endDate < ovr.startDate);
+                                      return (
+                                        <div
+                                          key={ovr.id}
+                                          className={`flex flex-wrap items-center gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                                            invalidRange
+                                              ? 'border-red-300 bg-red-50/80'
+                                              : 'border-amber-200 bg-white'
+                                          }`}
+                                        >
+                                          <span className="font-semibold text-amber-800 min-w-[54px]">
+                                            Aralık {ovrIdx + 1}:
+                                          </span>
+                                          <input
+                                            type="date"
+                                            value={ovr.startDate}
+                                            min={conditions.startDate}
+                                            max={conditions.endDate}
+                                            onChange={e =>
+                                              handleUpdateLocationOverride(region.id, ovr.id, {
+                                                startDate: e.target.value,
+                                              })
+                                            }
+                                            className="px-2 py-1 border border-slate-300 rounded font-mono text-[11px] text-slate-800 outline-none focus:border-amber-500"
+                                          />
+                                          <span className="text-slate-400">ile</span>
+                                          <input
+                                            type="date"
+                                            value={ovr.endDate}
+                                            min={conditions.startDate}
+                                            max={conditions.endDate}
+                                            onChange={e =>
+                                              handleUpdateLocationOverride(region.id, ovr.id, {
+                                                endDate: e.target.value,
+                                              })
+                                            }
+                                            className="px-2 py-1 border border-slate-300 rounded font-mono text-[11px] text-slate-800 outline-none focus:border-amber-500"
+                                          />
+                                          <span className="text-slate-500">arası bölge {isPilot ? 'pilot' : 'personel'} adedi:</span>
+                                          <input
+                                            type="number"
+                                            min={0}
+                                            max={20}
+                                            step={1}
+                                            value={ovr.count}
+                                            onChange={e =>
+                                              handleUpdateLocationOverride(region.id, ovr.id, {
+                                                count: parseInt(e.target.value, 10),
+                                              })
+                                            }
+                                            className="w-14 text-center px-1.5 py-1 border border-amber-300 rounded bg-amber-50/50 font-mono font-bold text-amber-900 text-[11px] tabular-nums outline-none focus:border-amber-500"
+                                          />
+                                          <span className="text-slate-500">{isPilot ? 'pilot' : 'kişi'}</span>
+                                          {invalidRange && (
+                                            <span className="text-[10.5px] font-medium text-red-600">
+                                              Bitiş tarihi başlangıçtan önce olamaz
+                                            </span>
+                                          )}
+                                          <button
+                                            type="button"
+                                            onClick={() => handleRemoveLocationOverride(region.id, ovr.id)}
+                                            title="Bu tarih aralığını sil"
+                                            className="ml-auto inline-flex items-center gap-1 px-1.5 py-1 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
+                                          >
+                                            <Trash2 className="w-3.5 h-3.5" />
+                                          </button>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
                               </td>
-                            </>
+                            </tr>
                           )}
-                          <td className="py-3 px-4 text-center">
-                            <div className="inline-flex items-center gap-1.5">
-                              <input
-                                type="number"
-                                min={3}
-                                max={30}
-                                disabled={!isChecked}
-                                value={regionDutyDays}
-                                onChange={e =>
-                                  handleUpdateLocationSlots(
-                                    region.id,
-                                    'rotationDays',
-                                    parseInt(e.target.value)
-                                  )
-                                }
-                                className="w-16 text-center px-2 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums text-xs disabled:bg-slate-100 disabled:text-slate-400"
-                              />
-                              <span className="text-[11px] text-slate-400">gün</span>
-                            </div>
-                          </td>
-                        </tr>
+                        </React.Fragment>
                       );
                     });
                   })}
@@ -1908,9 +2131,9 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                   />
                   <span>
                     <strong className="block text-slate-900">
-                      Taşra Ekipleri 28 Gün Ankara Bekleme Kuralı
+                      Taşra Ekipleri Ankara Bekleme Kuralı (Varsayılan 28G · 7&apos;nin Katları)
                     </strong>
-                    Taşra personeli 6 ayda toplam 28G Ankara Bekleme (en fazla 7G blok, ardışık olmayan) yapacak şekilde dağıtılır.
+                    Taşra personeli varsayılan 28G (4 periyot; Tek Ana Havuz&apos;dan kişi bazlı daima 7&apos;nin katları olacak şekilde artırılıp azaltılabilir) Ankara Bekleme (en fazla 7G blok, ardışık olmayan) yapacak şekilde dağıtılır.
                   </span>
                 </label>
 

@@ -342,9 +342,36 @@ export const WEEKDAY_OPTIONS: Array<{ value: number; label: string }> = [
   { value: 0, label: 'Pazar' },
 ];
 
+/**
+ * Varsayılan sezon başlangıç ve bitiş tarihlerini her zaman bir sonraki yıl (currentYear + 1) için hesaplar:
+ * - Başlangıç: Mayıs ayının ilk Perşembesi (örn. 2026 yılındayken -> 2027-05-06)
+ * - Bitiş: 15 Kasım'ın bulunduğu orta haftanın (Pazartesi–Pazar) Çarşambası (örn. 2027-11-17)
+ */
+export const getDefaultSeasonDates = (
+  referenceYear: number = new Date().getFullYear()
+): { year: number; startDate: string; endDate: string } => {
+  const year = referenceYear + 1;
+  const may1 = new Date(Date.UTC(year, 4, 1));
+  const daysToFirstThursday = (4 - may1.getUTCDay() + 7) % 7;
+  const start = new Date(Date.UTC(year, 4, 1 + daysToFirstThursday));
+
+  const nov15 = new Date(Date.UTC(year, 10, 15));
+  const nov15MonOffset = (nov15.getUTCDay() + 6) % 7; // Pzt=0 ... Paz=6
+  const weekMonday = new Date(Date.UTC(year, 10, 15 - nov15MonOffset));
+  const end = new Date(Date.UTC(year, 10, weekMonday.getUTCDate() + 2));
+
+  return {
+    year,
+    startDate: start.toISOString().split('T')[0],
+    endDate: end.toISOString().split('T')[0],
+  };
+};
+
+export const DEFAULT_SEASON_DATES = getDefaultSeasonDates();
+
 export const DEFAULT_CONDITIONS: PlanningConditions = {
-  startDate: '2026-05-07',
-  endDate: '2026-11-11',
+  startDate: DEFAULT_SEASON_DATES.startDate,
+  endDate: DEFAULT_SEASON_DATES.endDate,
   dutyStartDayOfWeek: 4, // Perşembe
   rotationDays: 14,
   fmiDays: 5,
@@ -880,7 +907,7 @@ export const downloadPersonnelTemplate = (
       'Ankara Katsayısı': p.ankaraFactor,
       'DBY': isDaireBaskanYardimcisi(p) ? 'Evet' : '',
       'Taşra': isPersonnelTasra(p) ? 'Evet' : '',
-      'Mazeret 1': p.excuses?.[0]?.date ? `${p.excuses[0].date}${p.excuses[0].reason ? ' - ' + p.excuses[0].reason : ''}` : (idx === 0 ? '2026-06-14 - Örnek mazeret (siliniz)' : ''),
+      'Mazeret 1': p.excuses?.[0]?.date ? `${p.excuses[0].date}${p.excuses[0].reason ? ' - ' + p.excuses[0].reason : ''}` : (idx === 0 ? `${DEFAULT_SEASON_DATES.year}-06-14 - Örnek mazeret (siliniz)` : ''),
       'Mazeret 2': p.excuses?.[1]?.date ? `${p.excuses[1].date}${p.excuses[1].reason ? ' - ' + p.excuses[1].reason : ''}` : '',
       'Mazeret 3': p.excuses?.[2]?.date ? `${p.excuses[2].date}${p.excuses[2].reason ? ' - ' + p.excuses[2].reason : ''}` : '',
     };
@@ -1145,4 +1172,61 @@ export const mapExternalTitleToRole = (
   }
   return 'Uçuş Teknisyeni (T)';
 };
+
+export const getTasraStandbyTargetDays = (
+  person?: { tasraStandbyDays?: number } | null
+): number => {
+  if (typeof person?.tasraStandbyDays === 'number' && !isNaN(person.tasraStandbyDays)) {
+    const safe = Math.max(0, Math.round(person.tasraStandbyDays));
+    return Math.round(safe / 7) * 7;
+  }
+  return 28;
+};
+
+export const getLocationBaseDailyCount = (
+  loc: Location,
+  supportsNewSplit = true
+): number => {
+  const mixed = Number(loc.requiredMixed) || 0;
+  if (mixed > 0) return mixed;
+  const exp = Math.max(0, Number(loc.requiredExperienced) || 0);
+  const nw = supportsNewSplit ? Math.max(0, Number(loc.requiredNew) || 0) : 0;
+  return exp + nw;
+};
+
+export const getLocationDailyCountForDate = (
+  loc: Location,
+  dateStr: string,
+  supportsNewSplit = true
+): number => {
+  const overrides = loc.seasonalOverrides;
+  if (overrides && overrides.length > 0 && dateStr) {
+    for (let i = overrides.length - 1; i >= 0; i--) {
+      const ovr = overrides[i];
+      if (!ovr || !ovr.startDate || !ovr.endDate) continue;
+      if (ovr.startDate <= dateStr && dateStr <= ovr.endDate) {
+        const val = Number(ovr.count);
+        return isNaN(val) ? getLocationBaseDailyCount(loc, supportsNewSplit) : Math.max(0, Math.round(val));
+      }
+    }
+  }
+  return getLocationBaseDailyCount(loc, supportsNewSplit);
+};
+
+export const getLocationMaxDailyCount = (
+  loc: Location,
+  supportsNewSplit = true
+): number => {
+  let maxCount = getLocationBaseDailyCount(loc, supportsNewSplit);
+  if (loc.seasonalOverrides && loc.seasonalOverrides.length > 0) {
+    for (const ovr of loc.seasonalOverrides) {
+      const val = Number(ovr.count);
+      if (!isNaN(val) && Math.round(val) > maxCount) {
+        maxCount = Math.round(val);
+      }
+    }
+  }
+  return Math.max(0, maxCount);
+};
+
 

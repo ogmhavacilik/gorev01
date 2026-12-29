@@ -22,6 +22,7 @@ import {
 import {
   isBell429HealthPairPerson,
   isBell429StandbyRegion,
+  DEFAULT_SEASON_DATES,
 } from '../constants/planningConfig';
 
 export interface SwapPlanPayload {
@@ -159,8 +160,8 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
     return m;
   }, [locations]);
 
-  const seasonStart = conditions.startDate || '2026-05-07';
-  const seasonEnd = conditions.endDate || '2026-11-11';
+  const seasonStart = conditions.startDate || DEFAULT_SEASON_DATES.startDate;
+  const seasonEnd = conditions.endDate || DEFAULT_SEASON_DATES.endDate;
 
   // Build week buckets aligned to dutyStartDayOfWeek for Ankara weeks
   const seasonWeeks = useMemo(() => {

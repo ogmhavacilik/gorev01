@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpDown,
   CalendarX,
   Plus,
@@ -21,10 +22,12 @@ import {
 import {
   AMIRLIK_COLORS,
   AMIRLIK_LIST,
+  DEFAULT_SEASON_DATES,
   MASTER_UNIT_SORT_ORDER,
   ROLE_COLORS,
   getPersonExcuses,
   getRoleDefinitions,
+  getTasraStandbyTargetDays,
   isDaireBaskanYardimcisi,
   isPersonnelTasra,
   resolvePersonnelUnit,
@@ -68,6 +71,8 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
   const [unitFilter, setUnitFilter] = useState<string>('ALL');
   const [amirlikFilter, setAmirlikFilter] = useState<string>('ALL');
   const [editingExcusePersonId, setEditingExcusePersonId] = useState<string | null>(null);
+  const [tasraInputDrafts, setTasraInputDrafts] = useState<Record<string, string>>({});
+  const [tasraInvalidWarning, setTasraInvalidWarning] = useState<Record<string, string>>({});
 
   const roleDefinitions = useMemo(
     () => getRoleDefinitions(personnelType, activeDept),
@@ -152,6 +157,46 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
     [sortedPool, locations, activeDept, personnelType, conditions]
   );
 
+  const maxTasraMultipleOf7 = Math.max(0, Math.floor(approxSummary.totalSeasonDays / 7) * 7);
+
+  const commitTasraDays = (personId: string, rawVal: string) => {
+    const parsed = parseInt(rawVal, 10);
+    if (isNaN(parsed) || parsed < 0) {
+      setTasraInputDrafts(prev => {
+        const next = { ...prev };
+        delete next[personId];
+        return next;
+      });
+      setTasraInvalidWarning(prev => {
+        const next = { ...prev };
+        delete next[personId];
+        return next;
+      });
+      onUpdatePersonField(personId, 'tasraStandbyDays', 0);
+      return;
+    }
+    const clamped = Math.max(0, Math.min(maxTasraMultipleOf7, parsed));
+    const snapped = Math.min(maxTasraMultipleOf7, Math.round(clamped / 7) * 7);
+    if (parsed !== snapped) {
+      setTasraInvalidWarning(prev => ({
+        ...prev,
+        [personId]: `Yalnızca 7'nin katları girilebilir! ${parsed}G değeri en yakın geçerli değere (${snapped}G · ${snapped / 7} periyot) uyarlandı.`,
+      }));
+    } else {
+      setTasraInvalidWarning(prev => {
+        const next = { ...prev };
+        delete next[personId];
+        return next;
+      });
+    }
+    setTasraInputDrafts(prev => {
+      const next = { ...prev };
+      delete next[personId];
+      return next;
+    });
+    onUpdatePersonField(personId, 'tasraStandbyDays', snapped);
+  };
+
   const filteredApproxAverages = useMemo(() => {
     const count = filteredPool.length;
     if (count === 0) {
@@ -229,8 +274,8 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
     handleUpdateExcuseSlot(personId, slotIndex, { date: '', reason: '' });
   };
 
-  const activeStartDate = conditions?.startDate || '2026-05-07';
-  const activeEndDate = conditions?.endDate || '2026-11-11';
+  const activeStartDate = conditions?.startDate || DEFAULT_SEASON_DATES.startDate;
+  const activeEndDate = conditions?.endDate || DEFAULT_SEASON_DATES.endDate;
 
   return (
     <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
@@ -371,6 +416,17 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
             </div>
           </div>
         )}
+
+        {filteredPool.some(isPersonnelTasra) && (
+          <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-amber-50 border border-amber-300 text-[11px] text-amber-900">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+            <span>
+              <strong>Uyarı:</strong> Taşra personeli için <strong>Ankara Bekleme</strong> günü her zaman{' '}
+              <strong>7&apos;nin katları</strong> olmalıdır (1 periyot = 7 gün · örn. 7, 14, 21,{' '}
+              <strong>28 = 4 periyot</strong>, 35, 42).
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Tablo */}
@@ -400,7 +456,12 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
                     Görev katsayısına göre yaklaşık dağılım
                   </div>
                 </th>
-                <th className="py-2.5 px-3 font-semibold w-36 text-center">Özellik</th>
+                <th className="py-2 px-3 font-semibold min-w-[200px] text-center">
+                  <div>Özellik</div>
+                  <div className="text-[10px] font-normal text-amber-700">
+                    Taşra: Ankara Bekleme (7&apos;nin katları)
+                  </div>
+                </th>
                 <th className="py-2.5 px-3 font-semibold w-36 text-center">Mazeret (1–3)</th>
                 <th className="py-2.5 px-3 font-semibold text-right w-12">Sil</th>
               </tr>
@@ -599,37 +660,140 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
                         </div>
                         {approx.isKosul2Tasra && (
                           <div className="col-span-2 text-[9.5px] font-sans font-semibold text-amber-800 border-t border-amber-200/70 pt-0.5 mt-0.5 text-center">
-                            Koşul 2 · 28G Bekleme + Maks. 14G Mesai/İzin
+                            Koşul 2 · {getTasraStandbyTargetDays(p)}G Bekleme + Maks. 14G Mesai/İzin
                           </div>
                         )}
                       </div>
                     </td>
                     <td className="py-2 px-3 text-center">
-                      <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => onUpdatePersonField(p.id, 'isTasra', false)}
-                          title="Merkez (Ankara) personeli"
-                          className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
-                            !isTasra
-                              ? 'bg-sky-600 text-white border-sky-600'
-                              : 'bg-white text-slate-500 border-slate-200 hover:border-sky-300'
-                          }`}
-                        >
-                          Merkez
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onUpdatePersonField(p.id, 'isTasra', true)}
-                          title="Taşra Ekibi (6 ayda 28G Ankara Bekleme)"
-                          className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
-                            isTasra
-                              ? 'bg-amber-500 text-white border-amber-500'
-                              : 'bg-white text-slate-500 border-slate-200 hover:border-amber-300'
-                          }`}
-                        >
-                          Taşra
-                        </button>
+                      <div className="flex flex-col items-center gap-1.5">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => onUpdatePersonField(p.id, 'isTasra', false)}
+                            title="Merkez (Ankara) personeli"
+                            className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
+                              !isTasra
+                                ? 'bg-sky-600 text-white border-sky-600'
+                                : 'bg-white text-slate-500 border-slate-200 hover:border-sky-300'
+                            }`}
+                          >
+                            Merkez
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onUpdatePersonField(p.id, 'isTasra', true)}
+                            title="Taşra Ekibi (Ankara Bekleme hedef günü düzenlenebilir, varsayılan 28G)"
+                            className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
+                              isTasra
+                                ? 'bg-amber-500 text-white border-amber-500'
+                                : 'bg-white text-slate-500 border-slate-200 hover:border-amber-300'
+                            }`}
+                          >
+                            Taşra
+                          </button>
+                        </div>
+                        {isTasra && (() => {
+                          const savedDays = getTasraStandbyTargetDays(p);
+                          const draftValue = tasraInputDrafts[p.id];
+                          const shownValue = draftValue !== undefined ? draftValue : String(savedDays);
+                          const draftNum = parseInt(shownValue, 10);
+                          const isLiveInvalid =
+                            draftValue !== undefined &&
+                            draftValue.trim() !== '' &&
+                            (isNaN(draftNum) || draftNum < 0 || draftNum % 7 !== 0);
+                          const committedWarn = tasraInvalidWarning[p.id];
+                          const periods = Math.round(savedDays / 7);
+                          return (
+                            <div className="flex flex-col items-center gap-1">
+                              <div
+                                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 ${
+                                  isLiveInvalid
+                                    ? 'border-red-300 bg-red-50'
+                                    : 'border-amber-200 bg-amber-50/90'
+                                }`}
+                                title="Taşra personeli için Ankara Bekleme hedef günü (her zaman 7'nin katları: 0, 7, 14, 21, 28, 35...)"
+                              >
+                                <span
+                                  className={`text-[10px] font-medium whitespace-nowrap ${
+                                    isLiveInvalid ? 'text-red-700' : 'text-amber-800'
+                                  }`}
+                                >
+                                  Ankara Bekleme:
+                                </span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={maxTasraMultipleOf7}
+                                  step={7}
+                                  value={shownValue}
+                                  onChange={e => {
+                                    const raw = e.target.value;
+                                    if (raw === '') {
+                                      setTasraInputDrafts(prev => ({ ...prev, [p.id]: '' }));
+                                      return;
+                                    }
+                                    const parsed = parseInt(raw, 10);
+                                    if (!isNaN(parsed) && parsed >= 0 && parsed <= maxTasraMultipleOf7 && parsed % 7 === 0) {
+                                      setTasraInputDrafts(prev => {
+                                        const next = { ...prev };
+                                        delete next[p.id];
+                                        return next;
+                                      });
+                                      setTasraInvalidWarning(prev => {
+                                        const next = { ...prev };
+                                        delete next[p.id];
+                                        return next;
+                                      });
+                                      onUpdatePersonField(p.id, 'tasraStandbyDays', parsed);
+                                    } else {
+                                      setTasraInputDrafts(prev => ({ ...prev, [p.id]: raw }));
+                                    }
+                                  }}
+                                  onBlur={e => commitTasraDays(p.id, e.target.value)}
+                                  onKeyDown={e => {
+                                    if (e.key === 'Enter') {
+                                      commitTasraDays(p.id, (e.target as HTMLInputElement).value);
+                                    }
+                                  }}
+                                  className={`w-12 text-center px-1 py-0.5 border rounded bg-white text-[11px] font-mono font-semibold tabular-nums outline-none ${
+                                    isLiveInvalid
+                                      ? 'border-red-400 text-red-700 focus:border-red-500'
+                                      : 'border-amber-300 text-amber-900 focus:border-amber-500'
+                                  }`}
+                                />
+                                <span
+                                  className={`text-[10px] font-medium ${
+                                    isLiveInvalid ? 'text-red-700' : 'text-amber-700'
+                                  }`}
+                                >
+                                  G
+                                </span>
+                              </div>
+                              <div className="text-[9.5px] font-medium text-amber-800/90">
+                                {periods} Periyot · 7&apos;nin katı
+                              </div>
+                              {isLiveInvalid && (
+                                <div
+                                  role="alert"
+                                  className="inline-flex items-center gap-1 rounded bg-red-50 border border-red-200 px-1.5 py-0.5 text-[9.5px] font-semibold text-red-700 max-w-[195px] leading-tight"
+                                >
+                                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                                  <span>7&apos;nin katı olmalı (7, 14, 21, 28, 35…)</span>
+                                </div>
+                              )}
+                              {!isLiveInvalid && committedWarn && (
+                                <div
+                                  role="alert"
+                                  className="inline-flex items-center gap-1 rounded bg-amber-100 border border-amber-300 px-1.5 py-0.5 text-[9.5px] font-medium text-amber-900 max-w-[195px] leading-tight"
+                                >
+                                  <AlertTriangle className="w-3 h-3 shrink-0 text-amber-700" />
+                                  <span>{committedWarn}</span>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </div>
                     </td>
                     <td className="py-2 px-3 text-center">

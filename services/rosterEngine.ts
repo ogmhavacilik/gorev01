@@ -8,10 +8,14 @@ import {
   RosterAssignment,
 } from '../types';
 import {
+  DEFAULT_SEASON_DATES,
   STANDARD_PLAIN_ROLES,
   TECH_MAINTENANCE_ROLES,
   getB60AmirlikSupportEntries,
+  getLocationDailyCountForDate,
+  getLocationMaxDailyCount,
   getPersonExcuses,
+  getTasraStandbyTargetDays,
   isBell429HealthPairPerson,
   isBell429StandbyRegion,
   isDaireBaskanYardimcisi,
@@ -206,8 +210,8 @@ export const generateClosedLoopRoster = async (
   if (locations.length === 0) {
     throw new Error('Planlama oluşturmak için en az 1 görev bölgesi seçilmelidir.');
   }
-  const seasonStart = conditions.startDate && conditions.startDate.trim() !== '' ? conditions.startDate : '2026-05-07';
-  const seasonEnd = conditions.endDate && conditions.endDate.trim() !== '' ? conditions.endDate : '2026-11-11';
+  const seasonStart = conditions.startDate && conditions.startDate.trim() !== '' ? conditions.startDate : DEFAULT_SEASON_DATES.startDate;
+  const seasonEnd = conditions.endDate && conditions.endDate.trim() !== '' ? conditions.endDate : DEFAULT_SEASON_DATES.endDate;
   if (seasonEnd < seasonStart) {
     throw new Error('Sezon bitiş tarihi başlangıç tarihinden küçük olamaz.');
   }
@@ -296,6 +300,9 @@ export const generateClosedLoopRoster = async (
     assignedSupportDays.set(p.id, 0);
     locationVisits.set(p.id, new Map<string, number>());
   });
+
+  const getPersonTasraStandbyTarget = (personId: string): number =>
+    getTasraStandbyTargetDays(personById.get(personId));
 
   // Secondary role & technician maintenance Ankara-presence groups
   const secondaryRoleGroup = personnel.filter(isSecondaryRolePerson);
@@ -467,6 +474,26 @@ export const generateClosedLoopRoster = async (
       } else if (totalWeeks >= 6) {
         const baseShort = Math.min(totalWeeks - 2, Math.floor(totalWeeks / 2));
         chosenOffWeeks = [useStaggeredAlt && isShortOpener ? baseShort + 1 : baseShort];
+      }
+
+      const targetOffWeeks = Math.max(0, Math.round(getTasraStandbyTargetDays(p) / 7));
+      if (targetOffWeeks === 0) {
+        chosenOffWeeks = [];
+      } else if (chosenOffWeeks.length > targetOffWeeks) {
+        chosenOffWeeks = chosenOffWeeks.slice(0, targetOffWeeks);
+      } else if (chosenOffWeeks.length < targetOffWeeks && totalWeeks >= 6) {
+        const used = new Set(chosenOffWeeks);
+        const candidates: number[] = [];
+        for (let w = 2; w < totalWeeks; w++) candidates.push(w);
+        while (chosenOffWeeks.length < targetOffWeeks) {
+          const next = candidates.find(
+            w => !used.has(w) && chosenOffWeeks.every(ow => Math.abs(ow - w) >= 2)
+          );
+          if (next === undefined) break;
+          chosenOffWeeks.push(next);
+          used.add(next);
+        }
+        chosenOffWeeks.sort((a, b) => a - b);
       }
 
       const offSet = new Set<string>();
@@ -721,8 +748,9 @@ export const generateClosedLoopRoster = async (
     extraCoverageFn?: (day: string) => number
   ) => {
     const isStandby = isBell429StandbyRegion(loc);
+    const hasSeasonalOverrides = Boolean(loc.seasonalOverrides && loc.seasonalOverrides.length > 0);
     const hasCoverage =
-      fixedCoverageByLocByDay.has(loc.id) || Boolean(extraCoverageFn);
+      fixedCoverageByLocByDay.has(loc.id) || Boolean(extraCoverageFn) || hasSeasonalOverrides;
     if (!hasCoverage) {
       pushLocWavesToQueue(
         loc,
@@ -781,8 +809,11 @@ export const generateClosedLoopRoster = async (
     };
 
     for (const d of days) {
+      const dayCapacity = hasSeasonalOverrides
+        ? getLocationDailyCountForDate(loc, d, supportsNewSplit)
+        : Number.POSITIVE_INFINITY;
       const covered = getFixedCoverage(loc.id, d) + (extraCoverageFn ? extraCoverageFn(d) : 0);
-      if (covered > seatIndex) {
+      if (seatIndex >= dayCapacity || covered > seatIndex) {
         flushUncovered();
       } else {
         if (!gapStart) gapStart = d;
@@ -1042,10 +1073,7 @@ export const generateClosedLoopRoster = async (
     locations.forEach((loc, locIdx) => {
       const isStandby = isBell429StandbyRegion(loc);
       const locRotDays = Math.max(3, loc.rotationDays || (isStandby ? 7 : rotationDays));
-      const count =
-        (loc.requiredMixed || 0) > 0
-          ? loc.requiredMixed!
-          : Math.max(0, (loc.requiredExperienced || 0) + (loc.requiredNew || 0));
+      const count = getLocationMaxDailyCount(loc, true);
 
       const localPilots = isBell429Kosul2 && !isStandby ? kosul2PilotsByLocId.get(loc.id) || [] : [];
 
@@ -1120,9 +1148,18 @@ export const generateClosedLoopRoster = async (
     locations.forEach((loc, locIdx) => {
       const isStandby = isBell429StandbyRegion(loc);
       const locRotDays = Math.max(3, loc.rotationDays || (isStandby ? 7 : rotationDays));
-      const expCount = Math.max(0, loc.requiredExperienced || 0);
+      let expCount = Math.max(0, loc.requiredExperienced || 0);
       const newCount = supportsNewSplit ? Math.max(0, loc.requiredNew || 0) : 0;
-      const mixedCount = Math.max(0, loc.requiredMixed || 0);
+      let mixedCount = Math.max(0, loc.requiredMixed || 0);
+      const baseTechSlots = expCount + newCount + mixedCount;
+      const maxTechSlots = getLocationMaxDailyCount(loc, supportsNewSplit);
+      if (maxTechSlots > baseTechSlots) {
+        if (mixedCount > 0 || baseTechSlots === 0) {
+          mixedCount += maxTechSlots - baseTechSlots;
+        } else {
+          expCount += maxTechSlots - baseTechSlots;
+        }
+      }
       const totalLocSlots = expCount + newCount + mixedCount;
       const localTechs = isBell429Kosul2 && !isStandby ? kosul2PilotsByLocId.get(loc.id) || [] : [];
 
@@ -1362,13 +1399,16 @@ export const generateClosedLoopRoster = async (
   };
 
   const totalSeasonWindowDays = Math.max(1, diffDaysInclusive(firstDutyStart, seasonEnd));
-  const tasraSoftDutyCapDays = Math.max(
-    rotationDays,
-    Math.round(
-      ((Math.max(14, totalSeasonWindowDays - 42)) * rotationDays) /
-        Math.max(1, rotationDays + fmiDays)
-    )
-  );
+  const getTasraSoftDutyCapDays = (personId: string): number => {
+    const targetSb = getPersonTasraStandbyTarget(personId);
+    return Math.max(
+      rotationDays,
+      Math.round(
+        ((Math.max(14, totalSeasonWindowDays - (targetSb + 14))) * rotationDays) /
+          Math.max(1, rotationDays + fmiDays)
+      )
+    );
+  };
 
   const isPhysicallyInAnkaraMesai = (personId: string, day: string): boolean => {
     const kind = occupancy.get(personId)?.get(day);
@@ -1745,14 +1785,16 @@ export const generateClosedLoopRoster = async (
         );
 
       const offDaysSoFar = getTasraOffDaysBefore(p.id, block.blockStart);
+      const pTargetSb = getPersonTasraStandbyTarget(p.id);
+      const pSoftDutyCap = getTasraSoftDutyCapDays(p.id);
       if (cityPartnerAbsentOnRange) {
         tasraPriorityBonus = -60.0;
-      } else if (offDaysSoFar >= 28 || currentAssigned + blockLen <= tasraSoftDutyCapDays) {
-        tasraPriorityBonus = mesaiInfo.freeStreakDays >= 7 || offDaysSoFar >= 28 ? -40.0 : -25.0;
+      } else if (offDaysSoFar >= pTargetSb || currentAssigned + blockLen <= pSoftDutyCap) {
+        tasraPriorityBonus = mesaiInfo.freeStreakDays >= 7 || offDaysSoFar >= pTargetSb ? -40.0 : -25.0;
       } else if (
         block.blockEnd >= seasonEnd &&
-        (currentAssigned < tasraSoftDutyCapDays || blockLen <= 6) &&
-        currentAssigned + blockLen <= tasraSoftDutyCapDays + 7
+        (currentAssigned < pSoftDutyCap || blockLen <= 6) &&
+        currentAssigned + blockLen <= pSoftDutyCap + 7
       ) {
         tasraPriorityBonus = -30.0;
       } else {
@@ -2103,7 +2145,8 @@ export const generateClosedLoopRoster = async (
             return !hasFirstHalf && hasSecondHalf;
           })();
         const tasraQuotaAlreadyUsed =
-          Boolean(regionalHomeLocId) && getTasraOffDaysBefore(p.id, block.blockStart) >= 28;
+          Boolean(regionalHomeLocId) &&
+          getTasraOffDaysBefore(p.id, block.blockStart) >= getPersonTasraStandbyTarget(p.id);
         const tasraAlreadyRested7 =
           Boolean(regionalHomeLocId) &&
           (tasraQuotaAlreadyUsed ||
@@ -3172,7 +3215,7 @@ export const generateClosedLoopRoster = async (
 
     const getPersonStandbyTarget = (p: Personnel): number => {
       if (tasraIdSet.has(p.id) && enforceTasra28DayStandby) {
-        return 28;
+        return getPersonTasraStandbyTarget(p.id);
       }
       const roleTrim = (p.role || '').trim();
       if (roleTrim === 'Daire Başkan Yardımcısı') {
@@ -3255,7 +3298,7 @@ export const generateClosedLoopRoster = async (
       const currentStandby = assignedStandbyDays.get(p.id) || 0;
       const personTarget = getPersonStandbyTarget(p);
       // Primary factor: keep every person proportionally balanced around the average standby load
-      const standbyRatio = (currentStandby / personTarget) * 3.0;
+      const standbyRatio = personTarget > 0 ? (currentStandby / personTarget) * 3.0 : 100.0;
       const overTargetPenalty =
         !isTasra && currentStandby >= Math.ceil(personTarget / 7) * 7 + 7 ? 16.0 : 0;
 
@@ -3269,21 +3312,21 @@ export const generateClosedLoopRoster = async (
         ? 14.0
         : -6.0;
 
-      // Bell-429 Taşra ekipleri: 6 ayda toplam 28 gün (4x7 periyot) Ankara bekleme önceliği
+      // Bell-429 Taşra ekipleri: kişi bazlı Ankara bekleme hedefi (varsayılan 28G)
       // Eğer bu bekleme haftası ardışık 2 haftalık (>14G) boşluğu bölecekse ekstra güçlü öncelik ver
       const tasraBreaks14DayMesai =
         isTasra &&
-        currentStandby < 28 &&
+        currentStandby < personTarget &&
         hasAdjacentFreeWeekBeforeOrAfter(p.id, block.blockStart, block.blockEnd)
           ? -35.0
           : 0;
       const tasraOnScheduledOffWeekBonus =
         isTasra &&
-        currentStandby < 28 &&
+        currentStandby < personTarget &&
         tasraOffReserveByPerson.get(p.id)?.has(block.blockStart)
           ? -35.0
           : 0;
-      const tasraUnder28Bonus = isTasra && currentStandby < 28 ? -20.0 : 0;
+      const tasraUnder28Bonus = isTasra && currentStandby < personTarget ? -20.0 : 0;
 
       // Ankara'da mesaide olan başka pilot varsa Daire Başkan Yardımcılarına bekleme yazma
       const dbyAvoidStandbyPenalty =
@@ -3327,17 +3370,18 @@ export const generateClosedLoopRoster = async (
       const secondaryBonus = isSecondaryOrOffice && !isDby ? -0.25 : 0;
 
       const seasonProgress = Math.min(1, Math.max(0, diffDaysInclusive(firstDutyStart, block.blockStart) / totalDutyWindowDays));
-      const expectedStandbySoFar = Math.min(28, Math.floor(seasonProgress * 4) * 7 + 7);
+      const targetPeriods = Math.max(1, Math.round(personTarget / 7));
+      const expectedStandbySoFar = Math.min(personTarget, Math.floor(seasonProgress * targetPeriods) * 7 + 7);
       const tasraPacingPenalty =
         isTasra &&
         personnelType === 'Pilot' &&
         !tasraOffReserveByPerson.get(p.id)?.has(block.blockStart) &&
         currentStandby >= expectedStandbySoFar &&
-        currentStandby < 28
+        currentStandby < personTarget
           ? 14.0
           : 0;
       const kosul2ImmediateStandbyBonus = hasRecentKosul2PostFmiReturn(p.id, block.blockStart)
-        ? isTasra && currentStandby >= 28
+        ? isTasra && currentStandby >= personTarget
           ? 0
           : personnelType !== 'Pilot'
           ? -18.0
@@ -3417,10 +3461,12 @@ export const generateClosedLoopRoster = async (
 
     const canTasraTakeStandbyBlock = (personId: string, blockStart: string, blockEnd: string): boolean => {
       if (!enforceTasra28DayStandby || !tasraIdSet.has(personId)) return true;
+      const targetSb = getPersonTasraStandbyTarget(personId);
+      if (targetSb <= 0) return false;
       const blockLen = diffDaysInclusive(blockStart, blockEnd);
       if (blockLen > 7) return false;
       const already = assignedStandbyDays.get(personId) || 0;
-      if (already + blockLen > 28) return false;
+      if (already + blockLen > targetSb) return false;
       // Ardışık olmayan bekleme haftaları (en az 7 gün ara)
       for (const a of assignments) {
         if (a.personnelId !== personId || a.type !== 'GOREV') continue;
@@ -3658,8 +3704,8 @@ export const generateClosedLoopRoster = async (
               const aDby = personnelType === 'Pilot' && dbyIdSet.has(a.id) ? 1 : 0;
               const bDby = personnelType === 'Pilot' && dbyIdSet.has(b.id) ? 1 : 0;
               if (aDby !== bDby) return aDby - bDby;
-              const aTasraNeed = tasraIdSet.has(a.id) && (assignedStandbyDays.get(a.id) || 0) < 28 ? -100 : 0;
-              const bTasraNeed = tasraIdSet.has(b.id) && (assignedStandbyDays.get(b.id) || 0) < 28 ? -100 : 0;
+              const aTasraNeed = tasraIdSet.has(a.id) && (assignedStandbyDays.get(a.id) || 0) < getPersonTasraStandbyTarget(a.id) ? -100 : 0;
+              const bTasraNeed = tasraIdSet.has(b.id) && (assignedStandbyDays.get(b.id) || 0) < getPersonTasraStandbyTarget(b.id) ? -100 : 0;
               if (aTasraNeed !== bTasraNeed) return aTasraNeed - bTasraNeed;
               const aNext = hasFieldDutyNextWeek(a.id, ex.endDate) ? 1 : 0;
               const bNext = hasFieldDutyNextWeek(b.id, ex.endDate) ? 1 : 0;
@@ -3711,8 +3757,8 @@ export const generateClosedLoopRoster = async (
             const aDby = personnelType === 'Pilot' && dbyIdSet.has(a.id) ? 1 : 0;
             const bDby = personnelType === 'Pilot' && dbyIdSet.has(b.id) ? 1 : 0;
             if (aDby !== bDby) return aDby - bDby;
-            const aUnder = tasraIdSet.has(a.id) && (assignedStandbyDays.get(a.id) || 0) < 28 ? -50 : 0;
-            const bUnder = tasraIdSet.has(b.id) && (assignedStandbyDays.get(b.id) || 0) < 28 ? -50 : 0;
+            const aUnder = tasraIdSet.has(a.id) && (assignedStandbyDays.get(a.id) || 0) < getPersonTasraStandbyTarget(a.id) ? -50 : 0;
+            const bUnder = tasraIdSet.has(b.id) && (assignedStandbyDays.get(b.id) || 0) < getPersonTasraStandbyTarget(b.id) ? -50 : 0;
             if (aUnder !== bUnder) return aUnder - bUnder;
             const aNext = hasFieldDutyNextWeek(a.id, block.blockEnd) ? 1 : 0;
             const bNext = hasFieldDutyNextWeek(b.id, block.blockEnd) ? 1 : 0;
@@ -3847,11 +3893,12 @@ export const generateClosedLoopRoster = async (
         }
       }
 
-      // Pass C: 28G altında kalan Taşra pilotu varsa, en yüksek beklemeli merkez pilotundan müsait ve ardışık olmayan 1 hafta devral
+      // Pass C: hedefinin altında kalan Taşra pilotu varsa, en yüksek beklemeli merkez pilotundan müsait ve ardışık olmayan 1 hafta devral
       for (const tPerson of bell429StandbyPool.filter(p => tasraIdSet.has(p.id))) {
-        for (let iter = 0; iter < 4; iter++) {
+        const tTargetSb = getPersonTasraStandbyTarget(tPerson.id);
+        for (let iter = 0; iter < Math.max(4, Math.ceil(tTargetSb / 7)); iter++) {
           const curSb = assignedStandbyDays.get(tPerson.id) || 0;
-          if (curSb >= 28) break;
+          if (curSb >= tTargetSb) break;
           const donorAssignments = assignments
             .filter(
               a =>
@@ -3865,7 +3912,7 @@ export const generateClosedLoopRoster = async (
           let took = false;
           for (const aDon of donorAssignments) {
             const len = diffDaysInclusive(aDon.startDate, aDon.endDate);
-            if (curSb + len > 28) continue;
+            if (curSb + len > tTargetSb) continue;
             if (!isPersonFreeExcept(tPerson.id, aDon.startDate, aDon.endDate)) continue;
             if (hasExcuseConflict(tPerson.id, aDon.startDate, aDon.endDate)) continue;
             if (violatesDbyFirstWeek(tPerson.id, aDon.startDate)) continue;
@@ -3893,7 +3940,7 @@ export const generateClosedLoopRoster = async (
             );
             slideLoop: for (const aDon of donorAssignments) {
               const len = diffDaysInclusive(aDon.startDate, aDon.endDate);
-              if (curSb + len > 28) continue;
+              if (curSb + len > tTargetSb) continue;
               if (!isPersonFreeExcept(tPerson.id, aDon.startDate, aDon.endDate)) continue;
               if (hasExcuseConflict(tPerson.id, aDon.startDate, aDon.endDate)) continue;
               if (violatesDbyFirstWeek(tPerson.id, aDon.startDate)) continue;
@@ -5128,9 +5175,10 @@ export const generateClosedLoopRoster = async (
           .reduce((s, a) => s + diffDaysInclusive(a.startDate, a.endDate), 0);
 
       for (const tPerson of tasraTargets) {
-        for (let iter = 0; iter < 3; iter++) {
+        const tTargetSb = getPersonTasraStandbyTarget(tPerson.id);
+        for (let iter = 0; iter < Math.max(3, Math.ceil(tTargetSb / 7)); iter++) {
           const curSb = countSbDays(tPerson.id);
-          if (curSb >= 28) break;
+          if (curSb >= tTargetSb) break;
           const donorsSb = assignments
             .filter(
               a =>
@@ -5145,7 +5193,7 @@ export const generateClosedLoopRoster = async (
           // Adım 1: Temiz boş haftaya doğrudan bekleme devral
           for (const aDon of donorsSb) {
             const len = diffDaysInclusive(aDon.startDate, aDon.endDate);
-            if (curSb + len > 28) continue;
+            if (curSb + len > tTargetSb) continue;
             if (countSbDays(aDon.personnelId) - len < 21) continue;
             if (!isFreeRangeClean(tPerson.id, aDon.startDate, aDon.endDate)) continue;
             if (hasExcuseConflict(tPerson.id, aDon.startDate, aDon.endDate)) continue;
@@ -5194,7 +5242,7 @@ export const generateClosedLoopRoster = async (
               if (candA.id === mySb.id) continue;
               if (candA.startDate === mySb.startDate && candA.endDate === mySb.endDate) continue;
               const lenA = diffDaysInclusive(candA.startDate, candA.endDate);
-              if (curSb - diffDaysInclusive(mySb.startDate, mySb.endDate) + lenA > 28) continue;
+              if (curSb - diffDaysInclusive(mySb.startDate, mySb.endDate) + lenA > tTargetSb) continue;
               if (!isFreeRangeClean(tPerson.id, candA.startDate, candA.endDate)) continue;
               if (hasExcuseConflict(tPerson.id, candA.startDate, candA.endDate)) continue;
               if (hasAdjSb(tPerson.id, candA.startDate, candA.endDate, mySb.id)) continue;
@@ -5202,7 +5250,7 @@ export const generateClosedLoopRoster = async (
               for (const candB of donorsSb) {
                 if (candB.id === candA.id || candB.id === mySb.id) continue;
                 const lenB = diffDaysInclusive(candB.startDate, candB.endDate);
-                if (curSb - diffDaysInclusive(mySb.startDate, mySb.endDate) + lenA + lenB > 28) continue;
+                if (curSb - diffDaysInclusive(mySb.startDate, mySb.endDate) + lenA + lenB > tTargetSb) continue;
                 if (!isFreeRangeClean(tPerson.id, candB.startDate, candB.endDate)) continue;
                 if (hasExcuseConflict(tPerson.id, candB.startDate, candB.endDate)) continue;
                 // candA ve candB kendi aralarında ardışık olmamalı
@@ -5301,7 +5349,7 @@ export const generateClosedLoopRoster = async (
                 const lenB = diffDaysInclusive(bsb.startDate, bsb.endDate);
                 // Önce tPerson bu bsb'yi alabiliyorsa doğrudan tPerson'a ver!
                 if (
-                  countSbDays(tPerson.id) + lenB <= 28 &&
+                  countSbDays(tPerson.id) + lenB <= tTargetSb &&
                   !hasExcuseConflict(tPerson.id, bsb.startDate, bsb.endDate) &&
                   !violatesHealthNoOverlap(tPerson.id, bsb.startDate, bsb.endDate, true, bsb.locationId) &&
                   !hasAdjSb(tPerson.id, bsb.startDate, bsb.endDate)
@@ -5320,7 +5368,7 @@ export const generateClosedLoopRoster = async (
                       isFreeRangeClean(r.id, bsb.startDate, bsb.endDate) &&
                       !hasExcuseConflict(r.id, bsb.startDate, bsb.endDate) &&
                       !violatesHealthNoOverlap(r.id, bsb.startDate, bsb.endDate, true, bsb.locationId) &&
-                      (!tasraIdSet.has(r.id) || (countSbDays(r.id) + lenB <= 28 && !hasAdjSb(r.id, bsb.startDate, bsb.endDate)))
+                      (!tasraIdSet.has(r.id) || (countSbDays(r.id) + lenB <= getPersonTasraStandbyTarget(r.id) && !hasAdjSb(r.id, bsb.startDate, bsb.endDate)))
                   )
                   .sort((a, b) => countSbDays(a.id) - countSbDays(b.id))[0];
                 if (!altRecip) {
@@ -5333,8 +5381,8 @@ export const generateClosedLoopRoster = async (
 
               if (sbMoveOk) {
                 Array.from(touchedIds).forEach(rebuildFmiAndOccFor);
-                // Eğer tPerson hala < 28 ise açılan hafta üzerinden diğer beklemelerden devral
-                if (countSbDays(tPerson.id) < 28) {
+                // Eğer tPerson hala hedefin altındaysa açılan hafta üzerinden diğer beklemelerden devral
+                if (countSbDays(tPerson.id) < tTargetSb) {
                   const extraDon = assignments
                     .filter(
                       a =>
@@ -5347,7 +5395,7 @@ export const generateClosedLoopRoster = async (
                     .sort((a, b) => countSbDays(b.personnelId) - countSbDays(a.personnelId))
                     .find(
                       a =>
-                        countSbDays(tPerson.id) + diffDaysInclusive(a.startDate, a.endDate) <= 28 &&
+                        countSbDays(tPerson.id) + diffDaysInclusive(a.startDate, a.endDate) <= tTargetSb &&
                         isFreeRangeClean(tPerson.id, a.startDate, a.endDate) &&
                         !hasExcuseConflict(tPerson.id, a.startDate, a.endDate) &&
                         !violatesHealthNoOverlap(tPerson.id, a.startDate, a.endDate, true, a.locationId) &&
@@ -5691,7 +5739,7 @@ export const generateClosedLoopRoster = async (
         const candidates = b429NonDbyPilots
           .filter(q => {
             if (tasraIdSet.has(q.id)) {
-              if (countSbDby(q.id) + len > 28) return false;
+              if (countSbDby(q.id) + len > getPersonTasraStandbyTarget(q.id)) return false;
               if (hasAdjSbDby(q.id, sb.startDate, sb.endDate)) return false;
             }
             const qMap = occupancy.get(q.id);

@@ -48,6 +48,7 @@ import {
   isBell429TasraPerson,
   resolveLocationFleetUnit,
   resolvePersonnelUnit,
+  DEFAULT_SEASON_DATES,
 } from '../constants/planningConfig';
 import {
   downloadStatisticsReportExcel,
@@ -188,8 +189,8 @@ const Dashboard: React.FC<DashboardProps> = ({
     personnelRowsOrdered,
     chartData,
   } = useMemo(() => {
-    let minDate = new Date((conditions.startDate || '2026-05-07') + 'T00:00:00Z');
-    let maxDate = new Date((conditions.endDate || '2026-11-11') + 'T00:00:00Z');
+    let minDate = new Date((conditions.startDate || DEFAULT_SEASON_DATES.startDate) + 'T00:00:00Z');
+    let maxDate = new Date((conditions.endDate || DEFAULT_SEASON_DATES.endDate) + 'T00:00:00Z');
 
     assignments.forEach(a => {
       const s = new Date(a.startDate + 'T00:00:00Z');

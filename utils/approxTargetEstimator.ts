@@ -7,8 +7,11 @@ import {
   PlanningConditions,
 } from '../types';
 import {
+  DEFAULT_SEASON_DATES,
   MASTER_UNIT_SORT_ORDER,
+  getLocationDailyCountForDate,
   getRegionsForDepartment,
+  getTasraStandbyTargetDays,
   isBell429StandbyRegion,
   isDaireBaskanYardimcisi,
   isPersonnelTasra,
@@ -67,8 +70,8 @@ export const estimateApproxMasterPoolBreakdown = ({
   personnelType: PersonnelType;
   conditions: Partial<PlanningConditions>;
 }): ApproxPoolSummary => {
-  const startDate = conditions.startDate || '2026-05-07';
-  const endDate = conditions.endDate || '2026-11-11';
+  const startDate = conditions.startDate || DEFAULT_SEASON_DATES.startDate;
+  const endDate = conditions.endDate || DEFAULT_SEASON_DATES.endDate;
   const totalSeasonDays = calcTotalSeasonDays(startDate, endDate);
   const rotationDays = Math.max(3, Number(conditions.rotationDays) || 14);
   const fmiPerRotation = Math.max(0, Number(conditions.fmiDays) ?? 5);
@@ -147,9 +150,6 @@ export const estimateApproxMasterPoolBreakdown = ({
     const kosul2TasraIds = new Set<string>();
     let totalKosul2TasraDuty = 0;
 
-    const tasraStandbyTarget = Math.min(totalSeasonDays, 28);
-    const tasraBaseMesaiQuota = Math.min(Math.max(0, totalSeasonDays - tasraStandbyTarget), 14);
-    const tasraCyclePool = Math.max(0, totalSeasonDays - tasraStandbyTarget - tasraBaseMesaiQuota);
     const tasraCycleLen = Math.max(1, rotationDays + fmiPerRotation);
 
     groupPersonnel.forEach(p => {
@@ -165,6 +165,9 @@ export const estimateApproxMasterPoolBreakdown = ({
         factor > 0;
 
       if (isTasraKosul2) {
+        const tasraStandbyTarget = Math.min(totalSeasonDays, getTasraStandbyTargetDays(p));
+        const tasraBaseMesaiQuota = Math.min(Math.max(0, totalSeasonDays - tasraStandbyTarget), 14);
+        const tasraCyclePool = Math.max(0, totalSeasonDays - tasraStandbyTarget - tasraBaseMesaiQuota);
         kosul2TasraIds.add(p.id);
         let dutyDays = Math.min(
           tasraCyclePool,
@@ -187,8 +190,27 @@ export const estimateApproxMasterPoolBreakdown = ({
     });
 
     // Koşul 2 Taşra personeli kendi görev günlerini aldıktan sonra kalan saha günlerini Merkez havuza dağıt
-    const totalFieldDailySlots = effectiveFieldLocs.reduce((sum, l) => sum + getLocDailySlots(l), 0);
-    const totalFieldManDays = totalFieldDailySlots * totalSeasonDays;
+    const hasFieldOverride = effectiveFieldLocs.some(
+      l => l.seasonalOverrides && l.seasonalOverrides.length > 0
+    );
+    let totalFieldManDays =
+      effectiveFieldLocs.reduce((sum, l) => sum + getLocDailySlots(l), 0) * totalSeasonDays;
+    if (hasFieldOverride) {
+      const sMs = new Date(`${startDate}T00:00:00Z`).getTime();
+      const eMs = new Date(`${endDate}T00:00:00Z`).getTime();
+      if (!Number.isNaN(sMs) && !Number.isNaN(eMs) && eMs >= sMs) {
+        let sum = 0;
+        const cur = new Date(sMs);
+        while (cur.getTime() <= eMs) {
+          const dStr = cur.toISOString().split('T')[0];
+          for (const l of effectiveFieldLocs) {
+            sum += getLocationDailyCountForDate(l, dStr, true);
+          }
+          cur.setUTCDate(cur.getUTCDate() + 1);
+        }
+        totalFieldManDays = sum;
+      }
+    }
     let remainingFieldManDays = Math.max(0, totalFieldManDays - totalKosul2TasraDuty);
     const merkezDynamicMembers: Personnel[] = [];
     let merkezDynamicFactorSum = 0;
@@ -247,7 +269,8 @@ export const estimateApproxMasterPoolBreakdown = ({
       const tasraEligible = eligible.filter(isPersonnelTasra);
       tasraEligible.forEach(p => {
         const spare = preliminary.get(p.id)!.spareDays;
-        const alloc = Math.min(spare, 28, remainingSb);
+        const pTargetSb = getTasraStandbyTargetDays(p);
+        const alloc = Math.min(spare, pTargetSb, remainingSb);
         standbyById.set(p.id, alloc);
         remainingSb -= alloc;
       });

@@ -40,6 +40,7 @@ import {
   isPersonnelTasra,
   resolveLocationFleetUnit,
   resolvePersonnelUnit,
+  DEFAULT_SEASON_DATES,
 } from '../constants/planningConfig';
 import {
   detectAnkaraMesaiLeavePeriods,
@@ -156,8 +157,8 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
   };
 
   const { allDates } = useMemo(() => {
-    let min = new Date((conditions.startDate || '2026-05-07') + 'T00:00:00Z');
-    let max = new Date((conditions.endDate || '2026-11-11') + 'T00:00:00Z');
+    let min = new Date((conditions.startDate || DEFAULT_SEASON_DATES.startDate) + 'T00:00:00Z');
+    let max = new Date((conditions.endDate || DEFAULT_SEASON_DATES.endDate) + 'T00:00:00Z');
 
     assignments.forEach(a => {
       const s = new Date(a.startDate + 'T00:00:00Z');
