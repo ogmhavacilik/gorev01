@@ -6472,15 +6472,15 @@ export const generateClosedLoopRoster = async (
         }
       }
 
-      // 3) Taşra Dış Görev Yakınlığı Koruması (gap >= 21G ise home-city koruyarak dengeleme dene)
-      if (personnelType === 'Pilot' && (department === 'TÜMÜ' || department === 'Bell-429')) {
+      // 3) Taşra Dış Görev Yakınlığı Koruması (gap >= 7G ise home-city koruyarak dengeleme dene, tüm birimler)
+      {
         const tasraPilots = personnel.filter(p => !studentPilotIdSet.has(p.id) && tasraIdSet.has(p.id));
-        for (let iter = 0; iter < 15; iter++) {
+        for (let iter = 0; iter < 50; iter++) {
           if (tasraPilots.length < 2) break;
           const ranked = [...tasraPilots].sort((a, b) => countFieldF2(a.id) - countFieldF2(b.id));
           const lowT = ranked[0];
           const highT = ranked[ranked.length - 1];
-          if (countFieldF2(highT.id) - countFieldF2(lowT.id) < 21) break;
+          if (countFieldF2(highT.id) - countFieldF2(lowT.id) < 7) break;
           const highDuties = assignments.filter(
             a =>
               a.personnelId === highT.id &&
