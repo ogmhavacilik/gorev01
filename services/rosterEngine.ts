@@ -6051,7 +6051,7 @@ export const generateClosedLoopRoster = async (
         // 1b) Alt sınır düzeltme (cur < target): doğrudan al, olmazsa 3'lü faz takası veya fazla FD devri ile 7G bekleme alanı aç
         for (const tp of allTasraF2) {
           const target = getPersonTasraStandbyTarget(tp.id);
-          for (let iter = 0; iter < 24; iter++) {
+          for (let iter = 0; iter < 60; iter++) {
             const cur = countSbF2(tp.id);
             if (cur >= target) break;
             const deficit = target - cur;
