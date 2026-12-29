@@ -2011,7 +2011,7 @@ const Dashboard: React.FC<DashboardProps> = ({
               }
 
               const code = getShortLocationCode(locName);
-              const cIdx = (a.locationId && locIdxMap.get(a.locationId)) ?? 0;
+              const cIdx = (a.locationId ? locIdxMap.get(a.locationId) : undefined) ?? 0;
               return (
                 <td
                   key={`${keyPrefix}-${p.id}-${dt}`}
@@ -2163,8 +2163,9 @@ const Dashboard: React.FC<DashboardProps> = ({
                       ))}
                     </tr>
                     {(() => {
-                      const trackDefs: Array<{ id: string; label: string; memberRows: ExcelPersonStat[] }> = [];
-                      const unitById = new Map<string, ExcelPersonStat>();
+                      type PresenceTrackRow = Pick<ExcelPersonStat, 'id' | 'fullName' | 'role' | 'assignments'>;
+                      const trackDefs: Array<{ id: string; label: string; memberRows: PresenceTrackRow[] }> = [];
+                      const unitById = new Map<string, PresenceTrackRow>();
                       unitPersonnel.forEach(p => unitById.set(p.id, p));
 
                       (conditions.ankaraPairRules || []).forEach(rule => {
@@ -2602,11 +2603,15 @@ const Dashboard: React.FC<DashboardProps> = ({
                                     {grp.members.map((m, mIdx) => (
                                       <div
                                         key={`${keyPrefix}-${wk.weekKey}-role-${roleName}-${mIdx}`}
-                                        className="text-teal-950 font-medium leading-snug"
+                                        className={`font-medium leading-snug ${
+                                          m.isB60Support
+                                            ? 'bg-amber-200/90 text-amber-950 px-1.5 py-0.5 rounded border border-amber-300'
+                                            : 'text-teal-950'
+                                        }`}
                                       >
                                         <span>{m.displayName || m.fullName}</span>
                                         {!m.isFullWeek && (
-                                          <span className="ml-1 text-[10px] font-mono text-slate-600">
+                                          <span className="ml-1 text-[10px] font-mono text-slate-700">
                                             [{m.rangeText}]
                                           </span>
                                         )}

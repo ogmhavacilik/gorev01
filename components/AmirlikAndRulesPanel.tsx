@@ -27,6 +27,7 @@ import {
 import {
   buildDateList,
   buildPersonDayStatusMap,
+  computeB60AmirlikCoverage,
   detectAnkaraMesaiLeavePeriods,
   evaluateAmirlikCompliance,
   evaluateDbyNoOverlap,
@@ -64,8 +65,8 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
   );
 
   const amirlikCompliance = useMemo(
-    () => evaluateAmirlikCompliance(personnel, assignments, locations, allDates),
-    [personnel, assignments, locations, allDates]
+    () => evaluateAmirlikCompliance(personnel, assignments, locations, allDates, personnelType),
+    [personnel, assignments, locations, allDates, personnelType]
   );
 
   const dbyResult = useMemo(
@@ -83,9 +84,14 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
     [personnel, assignments, locations]
   );
 
+  const b60CoverageMap = useMemo(
+    () => computeB60AmirlikCoverage(personnel, assignments, locations, allDates, personnelType),
+    [personnel, assignments, locations, allDates, personnelType]
+  );
+
   const allSecondaryRows = useMemo(() => {
     const list = sortPersonnelMasterPool(personnel.filter(p => isBirimAmiriOrSecondary(p)));
-    return list.map(p => {
+    const activeRows = list.map(p => {
       const dm = buildPersonDayStatusMap(p.id, assignments, locations);
       let dutyDays = 0;
       let standbyDays = 0;
@@ -99,6 +105,7 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
         else mesaiDays++;
       });
       return {
+        isB60Support: false as const,
         person: p,
         unit: resolvePersonnelUnit(p),
         dutyDays,
@@ -106,6 +113,7 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
         fmiDays,
         mesaiDays,
         totalAnkaraDays: standbyDays + mesaiDays,
+        b60BudgetDays: 0,
         leaveWeeks:
           conditions.autoDetectLeaveWeeks !== false
             ? detectAnkaraMesaiLeavePeriods(p.id, assignments, locations, allDates, 2)
@@ -113,7 +121,54 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
         excuses: getPersonExcuses(p),
       };
     });
-  }, [personnel, assignments, locations, allDates, conditions.autoDetectLeaveWeeks]);
+
+    const b60Rows: typeof activeRows extends Array<infer _T>
+      ? Array<{
+          isB60Support: true;
+          person: Personnel;
+          unit: string;
+          dutyDays: number;
+          standbyDays: number;
+          fmiDays: number;
+          mesaiDays: number;
+          totalAnkaraDays: number;
+          b60BudgetDays: number;
+          leaveWeeks: never[];
+          excuses: never[];
+        }>
+      : never = [];
+
+    b60CoverageMap.forEach(items => {
+      items.forEach(item => {
+        const syntheticPerson: Personnel = {
+          id: item.def.id,
+          orderNo: 999,
+          name: item.def.name,
+          role: 'B60 Pilotu (Görev Planı Yok)',
+          experience: 'N/F',
+          workloadFactor: 0,
+          ankaraFactor: 1,
+          amirlik: item.def.amirlik,
+          secondaryResponsibilities: [item.def.title],
+        };
+        b60Rows.push({
+          isB60Support: true,
+          person: syntheticPerson,
+          unit: item.def.unitLabel,
+          dutyDays: 0,
+          standbyDays: 0,
+          fmiDays: 0,
+          mesaiDays: item.coveredDays,
+          totalAnkaraDays: item.coveredDays,
+          b60BudgetDays: item.budgetDays,
+          leaveWeeks: [],
+          excuses: [],
+        });
+      });
+    });
+
+    return [...activeRows, ...b60Rows];
+  }, [personnel, assignments, locations, allDates, conditions.autoDetectLeaveWeeks, b60CoverageMap]);
 
   const allAutoLeaveEntries = useMemo(() => {
     if (conditions.autoDetectLeaveWeeks === false) return [];
@@ -180,7 +235,12 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
                 <div>
                   <div className="text-xs font-bold text-slate-900">{item.amirlik}</div>
                   <div className="text-[11px] text-slate-500 mt-0.5">
-                    {item.members.length} Üye
+                    {item.members.length} Havuz Üyesi
+                    {item.b60SupportMembers.length > 0 && (
+                      <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-semibold border border-amber-300">
+                        +{item.b60SupportMembers.length} B60 ({item.b60SupportMembers.map(b => `${b.coveredDays}/${b.budgetDays}G`).join(', ')})
+                      </span>
+                    )}
                   </div>
                 </div>
                 {item.members.length > 0 &&
@@ -251,9 +311,25 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {allSecondaryRows.map(row => (
-                    <tr key={row.person.id} className="hover:bg-slate-50/70">
-                      <td className="py-2 px-3 font-semibold text-slate-700 whitespace-nowrap">{row.unit}</td>
-                      <td className="py-2 px-3 font-semibold text-slate-900 whitespace-nowrap">{row.person.name}</td>
+                    <tr
+                      key={row.person.id}
+                      className={
+                        row.isB60Support
+                          ? 'bg-amber-100/90 hover:bg-amber-100'
+                          : 'hover:bg-slate-50/70'
+                      }
+                    >
+                      <td className="py-2 px-3 font-semibold text-slate-700 whitespace-nowrap">
+                        {row.unit}
+                      </td>
+                      <td className="py-2 px-3 font-semibold text-slate-900 whitespace-nowrap">
+                        <span>{row.person.name}</span>
+                        {row.isB60Support && (
+                          <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-200 text-amber-950 border border-amber-400 text-[10px] font-bold">
+                            B60 · Havuz Dışı
+                          </span>
+                        )}
+                      </td>
                       <td className="py-2 px-3 whitespace-nowrap">
                         {row.person.amirlik ? (
                           <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${AMIRLIK_COLORS[row.person.amirlik]}`}>
@@ -266,24 +342,36 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
                       <td className="py-2 px-3 text-slate-600">
                         <div>{row.person.role}</div>
                         {row.person.secondaryResponsibilities?.[0] && (
-                          <div className="text-[10px] text-slate-400">
+                          <div className="text-[10px] text-slate-500">
                             {row.person.secondaryResponsibilities[0]}
                           </div>
                         )}
                       </td>
                       <td className="py-2 px-3 text-center font-mono text-slate-700">
-                        {row.person.workloadFactor.toFixed(1)} / {row.person.ankaraFactor.toFixed(1)}
+                        {row.isB60Support
+                          ? '—'
+                          : `${row.person.workloadFactor.toFixed(1)} / ${row.person.ankaraFactor.toFixed(1)}`}
                       </td>
                       <td className="py-2 px-3 text-center font-mono font-semibold text-indigo-700">
-                        {row.dutyDays}
+                        {row.isB60Support ? '—' : row.dutyDays}
                       </td>
                       <td className="py-2 px-3 text-center font-mono text-amber-700">
                         {row.standbyDays > 0 ? row.standbyDays : '—'}
                       </td>
-                      <td className="py-2 px-3 text-center font-mono text-purple-700">{row.fmiDays}</td>
-                      <td className="py-2 px-3 text-center font-mono text-emerald-700">{row.mesaiDays}</td>
+                      <td className="py-2 px-3 text-center font-mono text-purple-700">
+                        {row.isB60Support ? '—' : row.fmiDays}
+                      </td>
+                      <td className="py-2 px-3 text-center font-mono text-emerald-700">
+                        {row.mesaiDays}
+                      </td>
                       <td className="py-2 px-3 text-center font-mono font-bold text-slate-900">
-                        {row.totalAnkaraDays}
+                        {row.isB60Support ? (
+                          <span title={`Hedef B60 Amirlik Desteği: ${row.b60BudgetDays}G`}>
+                            {row.totalAnkaraDays} / {row.b60BudgetDays}G
+                          </span>
+                        ) : (
+                          row.totalAnkaraDays
+                        )}
                       </td>
                       <td className="py-2 px-3 text-center">
                         {row.leaveWeeks.length > 0 ? (

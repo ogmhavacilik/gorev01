@@ -361,6 +361,7 @@ export const DEFAULT_CONDITIONS: PlanningConditions = {
   bell429TechSupport4DayFmi: true,
   enforceAmirlikAnkaraNorm: true,
   enforceDbyNoOverlap: true,
+  enforceBell429HealthNoOverlap: true,
   enforceTasra28DayStandby: true,
   autoDetectLeaveWeeks: true,
   fixedAssignments: [],
@@ -566,11 +567,75 @@ export const DEFAULT_PILOT_AMIRLIK_MAP: Record<string, AmirlikType> = {
   'MUSTAFA SEVİNÇ': 'Ekip Planlama Amirliği',
 };
 
+export interface B60AmirlikSupportDef {
+  id: string;
+  name: string;
+  unitLabel: string;
+  amirlik: AmirlikType;
+  role: 'Personel' | 'Ekip Planlama' | 'Harekat' | 'Kalite';
+  title: string;
+  targetAnkaraDays: number;
+  isB60Support: true;
+}
+
+export const B60_AMIRLIK_SUPPORT_PERSONNEL: B60AmirlikSupportDef[] = [
+  {
+    id: 'b60-serkan-kebapci',
+    name: 'SERKAN KEBAPÇI',
+    unitLabel: 'B60',
+    amirlik: 'Personel Amirliği',
+    role: 'Personel',
+    title: 'Personel ve İdari İşler Personeli',
+    targetAnkaraDays: 72,
+    isB60Support: true,
+  },
+  {
+    id: 'b60-a-alkan-sozen',
+    name: 'A. ALKAN SÖZEN',
+    unitLabel: 'B60',
+    amirlik: 'Ekip Planlama Amirliği',
+    role: 'Ekip Planlama',
+    title: 'Ekip Planlama Personeli',
+    targetAnkaraDays: 44,
+    isB60Support: true,
+  },
+];
+
+export const getB60AmirlikSupportEntries = (
+  personnel: Array<{ amirlik?: AmirlikType | ''; role?: string }>,
+  personnelType?: PersonnelType,
+  totalSeasonDays = 189
+): Array<{ def: B60AmirlikSupportDef; budgetDays: number }> => {
+  if (personnelType && personnelType !== 'Pilot') return [];
+  const hasRelevantAmirlik = B60_AMIRLIK_SUPPORT_PERSONNEL.some(def =>
+    personnel.some(p => p.amirlik === def.amirlik || p.role === def.role)
+  );
+  if (!hasRelevantAmirlik) return [];
+  return B60_AMIRLIK_SUPPORT_PERSONNEL.filter(def =>
+    personnel.some(p => p.amirlik === def.amirlik || p.role === def.role)
+  ).map(def => ({
+    def,
+    budgetDays: Math.max(
+      0,
+      Math.round((def.targetAnkaraDays * Math.max(1, totalSeasonDays)) / 189)
+    ),
+  }));
+};
+
 export const isDaireBaskanYardimcisi = (person: {
   role?: string;
   isDaireBaskanYrd?: boolean;
 }): boolean =>
   person.isDaireBaskanYrd === true || person.role === 'Daire Başkan Yardımcısı';
+
+export const isBell429HealthPairPerson = (person: {
+  name?: string;
+  fullName?: string;
+}): boolean => {
+  const norm = normalizePersonMatchName(person.name || person.fullName || '');
+  if (!norm) return false;
+  return norm === 'BORA KOÇ' || norm === 'SABRİ AKSOY' || norm === 'SABRI AKSOY';
+};
 
 export const isBirimAmiriOrSecondary = (person: {
   role?: string;

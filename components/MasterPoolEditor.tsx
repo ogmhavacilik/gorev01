@@ -419,6 +419,7 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
                   standbyDays: 0,
                   fmiDays: 0,
                   hasStandby: false,
+                  isKosul2Tasra: false,
                 };
                 return (
                   <tr key={p.id} className="hover:bg-slate-50/70">

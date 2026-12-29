@@ -20,6 +20,7 @@ import {
   RosterAssignment,
 } from '../types';
 import {
+  isBell429HealthPairPerson,
   isBell429StandbyRegion,
 } from '../constants/planningConfig';
 
@@ -276,6 +277,42 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
     return null;
   };
 
+  const checkHealthPairWarning = (
+    incomingPersonId: string,
+    start: string,
+    end: string,
+    isStandbyDuty: boolean,
+    locationId?: string,
+    ignoreAssignmentId?: string | null
+  ): string | null => {
+    if (conditions.enforceBell429HealthNoOverlap === false) return null;
+    const incomingPerson = sortedPersonnel.find(p => p.id === incomingPersonId);
+    if (!incomingPerson || !isBell429HealthPairPerson(incomingPerson)) return null;
+    const partners = sortedPersonnel.filter(
+      p => p.id !== incomingPersonId && isBell429HealthPairPerson(p)
+    );
+    if (partners.length === 0) return null;
+    for (const partner of partners) {
+      const ovs = assignments.filter(
+        a =>
+          a.personnelId === partner.id &&
+          a.type === 'GOREV' &&
+          a.id !== ignoreAssignmentId &&
+          a.startDate <= end &&
+          a.endDate >= start
+      );
+      for (const a of ovs) {
+        const partnerLoc = a.locationId ? locMap.get(a.locationId) : undefined;
+        const partnerIsStandby = Boolean(partnerLoc && isBell429StandbyRegion(partnerLoc));
+        const sameLoc = Boolean(locationId && a.locationId && a.locationId === locationId);
+        if ((!isStandbyDuty && !partnerIsStandby) || sameLoc) {
+          return `Sağlık kısıtı uyarısı: ${partner.name} ile Bell-429'da aynı anda görev/aynı nöbet çakışması oluşur`;
+        }
+      }
+    }
+    return null;
+  };
+
   // Step 2: All periods (GOREV + free ANKARA weeks) for selectedPerson
   const personPeriods = useMemo<PeriodOption[]>(() => {
     if (!selectedPersonId) return [];
@@ -407,6 +444,15 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
             const pairWarn = checkAnkaraPairWarning(p.id, startDate, endDate, selectedPerson.id);
             if (pairWarn) warnings.push(pairWarn);
           }
+          const healthWarn = checkHealthPairWarning(
+            p.id,
+            startDate,
+            endDate,
+            Boolean(selectedPeriod.isStandby),
+            selectedPeriod.locationId,
+            selectedPeriod.assignmentId
+          );
+          if (healthWarn) warnings.push(healthWarn);
           ankaraAvailable.push({
             key: `ank-${p.id}`,
             category: 'ANKARA_AVAILABLE',
@@ -437,6 +483,15 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
             const pairWarn = checkAnkaraPairWarning(p.id, startDate, endDate, selectedPerson.id);
             if (pairWarn) warnings.push(pairWarn);
           }
+          const healthWarn = checkHealthPairWarning(
+            p.id,
+            startDate,
+            endDate,
+            Boolean(selectedPeriod.isStandby),
+            selectedPeriod.locationId,
+            selectedPeriod.assignmentId
+          );
+          if (healthWarn) warnings.push(healthWarn);
           fmiRecall.push({
             key: `fmi-${p.id}`,
             category: 'FMI_RECALL',
@@ -486,6 +541,15 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
             const pairWarn = checkAnkaraPairWarning(selectedPerson.id, startDate, endDate, targetPerson.id);
             if (pairWarn) warnings.push(pairWarn);
           }
+          const healthWarn = checkHealthPairWarning(
+            selectedPerson.id,
+            startDate,
+            endDate,
+            Boolean(loc && isBell429StandbyRegion(loc)),
+            a.locationId,
+            a.id
+          );
+          if (healthWarn) warnings.push(healthWarn);
           dutiesInWeek.push({
             key: `dw-${a.id || `${a.personnelId}-${a.startDate}`}`,
             category: 'DUTY_IN_WEEK',
@@ -556,6 +620,15 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
         const pairWarn = checkAnkaraPairWarning(p.id, sStart, sEnd, selectedPerson.id);
         if (pairWarn) warnings.push(pairWarn);
       }
+      const healthWarn = checkHealthPairWarning(
+        p.id,
+        sStart,
+        sEnd,
+        Boolean(selectedPeriod.isStandby),
+        selectedPeriod.locationId,
+        selectedPeriod.assignmentId
+      );
+      if (healthWarn) warnings.push(healthWarn);
 
       list.push({
         key: `auto-${p.id}`,
@@ -680,6 +753,25 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
     } else if (tgtOvsOnSource.some(o => o.type === 'FMI')) {
       warnings.push(`${targetPerson.name} ${fmtRange(sStart, sEnd)} tarihinde FMI dinlenmesinde (iptal edilir)`);
     }
+
+    const hw1 = checkHealthPairWarning(
+      selectedPerson.id,
+      a.startDate,
+      a.endDate,
+      Boolean(loc && isBell429StandbyRegion(loc)),
+      a.locationId,
+      a.id
+    );
+    if (hw1) warnings.push(hw1);
+    const hw2 = checkHealthPairWarning(
+      targetPerson.id,
+      sStart,
+      sEnd,
+      Boolean(selectedPeriod.isStandby),
+      selectedPeriod.locationId,
+      selectedPeriod.assignmentId
+    );
+    if (hw2) warnings.push(hw2);
 
     const wkMatch = seasonWeeks.find(w => w.startDate <= a.startDate && w.endDate >= a.startDate);
     return {
@@ -2058,7 +2150,7 @@ const DutySwapModal: React.FC<DutySwapModalProps> = ({
             >
               Vazgeç
             </button>
-            {step === 4 && (
+            {step === 4 && selectedTarget && (
               <button
                 type="button"
                 onClick={handleConfirm}

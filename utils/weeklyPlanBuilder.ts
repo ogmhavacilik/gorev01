@@ -1,5 +1,9 @@
 import { Location, RosterAssignment } from '../types';
-import { isBell429StandbyRegion, STANDARD_PLAIN_ROLES } from '../constants/planningConfig';
+import {
+  B60_AMIRLIK_SUPPORT_PERSONNEL,
+  isBell429StandbyRegion,
+  STANDARD_PLAIN_ROLES,
+} from '../constants/planningConfig';
 
 export interface WeeklyPlanPersonInput {
   id: string;
@@ -60,6 +64,7 @@ export interface WeeklyPlanSecondaryRoleAnkaraMember {
   fullName: string;
   unitLabel?: string;
   isCrossUnit?: boolean;
+  isB60Support?: boolean;
   displayName: string;
   isFullWeek: boolean;
   rangeText: string;
@@ -220,6 +225,30 @@ export const buildWeeklyPlanRows = ({
     secondaryRolesMap.set(roleTrim, list);
   });
   const secondaryRoleEntries = Array.from(secondaryRolesMap.entries());
+
+  // B60 pilotları aktif filo listesinde değildir; Personel (Serkan Kebapçı: 72G) ve Ekip Planlama (A. Alkan Sözen: 44G)
+  // amirliklerinde boş kalan haftalık/günlük Ankara sürelerini bütçeleri dahilinde tamamlarlar.
+  const b60RemainingByRole = new Map<
+    string,
+    Array<{ name: string; unitLabel: string; remainingDays: number }>
+  >();
+  if (
+    secondaryRolesMap.has('Personel') ||
+    secondaryRolesMap.has('Ekip Planlama') ||
+    secondaryRolesMap.has('Harekat') ||
+    secondaryRolesMap.has('Kalite')
+  ) {
+    B60_AMIRLIK_SUPPORT_PERSONNEL.forEach(def => {
+      if (!secondaryRolesMap.has(def.role)) return;
+      const budget = Math.max(
+        0,
+        Math.round((def.targetAnkaraDays * Math.max(1, allDates.length)) / 189)
+      );
+      const list = b60RemainingByRole.get(def.role) || [];
+      list.push({ name: def.name, unitLabel: def.unitLabel, remainingDays: budget });
+      b60RemainingByRole.set(def.role, list);
+    });
+  }
 
   return weekSpans.map(wk => {
     const weekDates: string[] = [];
@@ -457,6 +486,36 @@ export const buildWeeklyPlanRows = ({
             });
           }
         });
+
+        // B60 amirlik desteği (Personel: Serkan Kebapçı, Ekip Planlama: A. Alkan Sözen)
+        const b60Pool = b60RemainingByRole.get(roleName);
+        if (b60Pool && b60Pool.length > 0) {
+          const uncoveredInWeek = weekDates.filter(d => !coveredDays.has(d));
+          if (uncoveredInWeek.length > 0) {
+            let cursor = 0;
+            b60Pool.forEach(b60 => {
+              if (b60.remainingDays <= 0 || cursor >= uncoveredInWeek.length) return;
+              const slice = uncoveredInWeek.slice(cursor, cursor + b60.remainingDays);
+              if (slice.length === 0) return;
+              cursor += slice.length;
+              b60.remainingDays -= slice.length;
+              slice.forEach(d => coveredDays.add(d));
+              const isFullWeek = slice.length === weekDates.length;
+              const rangeText = compressDateRanges(slice);
+              const displayName = `${b60.name} (${b60.unitLabel})`;
+              members.push({
+                fullName: b60.name,
+                unitLabel: b60.unitLabel,
+                isB60Support: true,
+                displayName,
+                isFullWeek,
+                rangeText,
+                hasStandby: false,
+                text: isFullWeek ? displayName : `${displayName} [${rangeText}]`,
+              });
+            });
+          }
+        }
 
         const missingDaysCount = Math.max(0, weekDates.length - coveredDays.size);
         return {

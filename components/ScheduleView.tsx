@@ -1337,11 +1337,15 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                               {grp.members.map((m, mIdx) => (
                                 <div
                                   key={`${wk.weekKey}-role-${roleName}-${mIdx}`}
-                                  className="text-teal-950 leading-snug"
+                                  className={`leading-snug ${
+                                    m.isB60Support
+                                      ? 'bg-amber-200/90 text-amber-950 px-1.5 py-0.5 rounded border border-amber-300'
+                                      : 'text-teal-950'
+                                  }`}
                                 >
                                   <span className="font-semibold">{m.displayName || m.fullName}</span>
                                   {!m.isFullWeek && (
-                                    <span className="ml-1 text-[10.5px] font-mono text-slate-600">
+                                    <span className="ml-1 text-[10.5px] font-mono text-slate-700">
                                       [{m.rangeText}]
                                     </span>
                                   )}

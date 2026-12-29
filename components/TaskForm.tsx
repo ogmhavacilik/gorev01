@@ -609,6 +609,22 @@ const TaskForm: React.FC<ConfigurationFormProps> = ({
                   ))}
                 </div>
               </div>
+              {personnelType === 'Pilot' && (
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={conditions.enforceBell429HealthNoOverlap !== false}
+                    onChange={e =>
+                      setConditions(prev => ({
+                        ...prev,
+                        enforceBell429HealthNoOverlap: e.target.checked,
+                      }))
+                    }
+                    className="w-3.5 h-3.5 text-rose-600 rounded border-slate-300"
+                  />
+                  <span>Sağlık kısıtı: Bora Koç &amp; Sabri Aksoy 429&apos;da aynı anda görev yapamaz</span>
+                </label>
+              )}
               {personnelType === 'Uçuş Teknisyeni' && (
                 <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
                   <input

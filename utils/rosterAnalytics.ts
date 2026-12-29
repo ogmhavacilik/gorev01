@@ -8,6 +8,8 @@ import {
 } from '../types';
 import {
   AMIRLIK_LIST,
+  B60AmirlikSupportDef,
+  getB60AmirlikSupportEntries,
   getPersonExcuses,
   isBell429StandbyRegion,
   isBirimAmiriOrSecondary,
@@ -338,9 +340,63 @@ export interface AmirlikMemberSummary {
   excuses: PilotExcuse[];
 }
 
+export interface B60AmirlikSupportCoverageItem {
+  def: B60AmirlikSupportDef;
+  budgetDays: number;
+  coveredDates: string[];
+  coveredDays: number;
+}
+
+export const computeB60AmirlikCoverage = (
+  personnel: Personnel[],
+  assignments: RosterAssignment[],
+  locations: Location[],
+  allDates: string[],
+  personnelType?: 'Pilot' | 'Uçuş Teknisyeni'
+): Map<AmirlikType, B60AmirlikSupportCoverageItem[]> => {
+  const result = new Map<AmirlikType, B60AmirlikSupportCoverageItem[]>();
+  const entries = getB60AmirlikSupportEntries(personnel, personnelType, allDates.length || 189);
+  if (entries.length === 0 || allDates.length === 0) return result;
+
+  const statusByPerson = new Map<
+    string,
+    Map<string, { kind: DayStatusKind; assignment?: RosterAssignment }>
+  >();
+  personnel.forEach(p => {
+    if (p.amirlik) {
+      statusByPerson.set(p.id, buildPersonDayStatusMap(p.id, assignments, locations));
+    }
+  });
+
+  entries.forEach(({ def, budgetDays }) => {
+    const members = personnel.filter(p => p.amirlik === def.amirlik);
+    if (members.length === 0) return;
+    const uncovered: string[] = [];
+    for (const d of allDates) {
+      const hasAnkara = members.some(m => {
+        const k = statusByPerson.get(m.id)?.get(d)?.kind || 'MESAI';
+        return k === 'MESAI' || k === 'STANDBY_ANKARA';
+      });
+      if (!hasAnkara) uncovered.push(d);
+    }
+    const coveredDates = uncovered.slice(0, budgetDays);
+    const list = result.get(def.amirlik) || [];
+    list.push({
+      def,
+      budgetDays,
+      coveredDates,
+      coveredDays: coveredDates.length,
+    });
+    result.set(def.amirlik, list);
+  });
+
+  return result;
+};
+
 export interface AmirlikComplianceItem {
   amirlik: AmirlikType;
   members: AmirlikMemberSummary[];
+  b60SupportMembers: B60AmirlikSupportCoverageItem[];
   totalDays: number;
   coveredDays: number;
   missingDates: string[];
@@ -354,17 +410,28 @@ export const evaluateAmirlikCompliance = (
   personnel: Personnel[],
   assignments: RosterAssignment[],
   locations: Location[],
-  allDates: string[]
+  allDates: string[],
+  personnelType?: 'Pilot' | 'Uçuş Teknisyeni'
 ): AmirlikComplianceItem[] => {
   const statusByPerson = new Map<string, Map<string, { kind: DayStatusKind; assignment?: RosterAssignment }>>();
   personnel.forEach(p => {
     statusByPerson.set(p.id, buildPersonDayStatusMap(p.id, assignments, locations));
   });
+  const b60CoverageMap = computeB60AmirlikCoverage(
+    personnel,
+    assignments,
+    locations,
+    allDates,
+    personnelType
+  );
 
   return AMIRLIK_LIST.map(amirlik => {
     const membersRaw = sortPersonnelMasterPool(
       personnel.filter(p => p.amirlik === amirlik)
     );
+    const b60SupportMembers = b60CoverageMap.get(amirlik) || [];
+    const b60CoveredSet = new Set<string>();
+    b60SupportMembers.forEach(b => b.coveredDates.forEach(d => b60CoveredSet.add(d)));
 
     const members: AmirlikMemberSummary[] = membersRaw.map(p => {
       const dm = statusByPerson.get(p.id)!;
@@ -399,7 +466,7 @@ export const evaluateAmirlikCompliance = (
           const k = statusByPerson.get(m.person.id)?.get(d)?.kind || 'MESAI';
           return k === 'MESAI' || k === 'STANDBY_ANKARA';
         });
-        if (!hasAnkara) missingDates.push(d);
+        if (!hasAnkara && !b60CoveredSet.has(d)) missingDates.push(d);
       }
     }
 
@@ -410,6 +477,7 @@ export const evaluateAmirlikCompliance = (
     return {
       amirlik,
       members,
+      b60SupportMembers,
       totalDays: allDates.length,
       coveredDays: members.length > 0 ? allDates.length - missingDates.length : 0,
       missingDates,
@@ -654,6 +722,7 @@ export const getAllRulesAndInstructions = (conditions?: PlanningConditions): Rul
         'Ekip Planlama Amirliği: Ankara’da her zaman en az 1 kişi.',
         'Her amirliğin bünyesinde hem T-70 hem Bell-429 personeli bulunur; ana havuzda her kişinin amirliği ve filosu birlikte tanımlanır.',
         'İlgili personelin Ankara’da "Bekleme" veya "Mesai" durumunda olması, o amirliğin Ankara bulundurma zorunluluğunu karşılamış sayılır.',
+        'B60 Pilotları (Görev Planı Dışı İkincil Amirlik Desteği): Serkan Kebapçı (Personel Amirliği · 72G) ve A. Alkan Sözen (Ekip Planlama Amirliği · 44G) aktif filo havuzuna dahil edilmez; yalnızca Amirlikler listesinde sarı dolgu ile yer alır ve Ankara amirlik devamlılığını destekler.',
         'Denge ve Öncelik: Her amirlikte Ankara’da kalma süresi kendi üyeleri arasında dengeli dağıtılır; öncelik mevcut bekleme ve mesai günlerinin kullanılmasına verilir.',
       ],
     },
@@ -667,6 +736,17 @@ export const getAllRulesAndInstructions = (conditions?: PlanningConditions): Rul
       subRules: [
         'Daire Başkan Yardımcısı olarak işaretlenen personelin varsayılan görev katsayısı 0.5 (Ankara Mesai katsayısı 1.5) olup Tek Ana Havuz üzerinden düzenlenebilir.',
         'İki Daire Başkan Yardımcısı kesinlikle aynı tarih/günlerde görevde (Dış Görev / Ankara Bekleme) olamaz.',
+      ],
+    },
+    {
+      id: 'bell429-health-rule',
+      code: '3B',
+      title: 'Bell-429 Sağlık Kısıtı (Bora Koç & Sabri Aksoy)',
+      category: 'Kesin Kısıt (Hard)',
+      summary: 'Sağlık problemleri bulunan Bora Koç ve Sabri Aksoy Bell-429 bünyesinde aynı anda görev yapamaz.',
+      active: conditions?.enforceBell429HealthNoOverlap !== false,
+      subRules: [
+        'Kesin Kısıt: Bora Koç ve Sabri Aksoy sağlık durumları nedeniyle Bell-429 dış görevlerinde aynı tarihlerde birlikte görevlendirilemez ve aynı ekip/bekleme noktasında bir araya getirilmez.',
       ],
     },
     {

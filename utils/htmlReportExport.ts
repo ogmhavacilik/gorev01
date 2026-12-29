@@ -624,7 +624,11 @@ export const downloadStatisticsReportHtml = ({
                       ${grp.members
                         .map(
                           m =>
-                            `<div><strong>${escapeHtml(m.displayName || m.fullName)}</strong>${!m.isFullWeek ? ` <span style="color:#475569;font-size:10px">[${escapeHtml(m.rangeText)}]</span>` : ''}${m.hasStandby ? ` <span style="color:#b45309;font-size:10px">(AB)</span>` : ''}</div>`
+                            `<div${
+                              m.isB60Support
+                                ? ' style="background:#fef08a;color:#78350f;padding:1px 4px;border-radius:3px;margin-top:2px;border:1px solid #eab308"'
+                                : ''
+                            }><strong>${escapeHtml(m.displayName || m.fullName)}</strong>${!m.isFullWeek ? ` <span style="color:#475569;font-size:10px">[${escapeHtml(m.rangeText)}]</span>` : ''}${m.hasStandby ? ` <span style="color:#b45309;font-size:10px">(AB)</span>` : ''}</div>`
                         )
                         .join('')}
                     </td>`;

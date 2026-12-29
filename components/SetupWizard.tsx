@@ -1875,6 +1875,28 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                   </span>
                 </label>
 
+                {isPilot && (activeDept === 'Bell-429' || activeDept === 'TÜMÜ') && (
+                  <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer p-2.5 rounded-lg bg-white border border-rose-200">
+                    <input
+                      type="checkbox"
+                      checked={conditions.enforceBell429HealthNoOverlap !== false}
+                      onChange={e =>
+                        setConditions(prev => ({
+                          ...prev,
+                          enforceBell429HealthNoOverlap: e.target.checked,
+                        }))
+                      }
+                      className="mt-0.5 w-4 h-4 text-rose-600 rounded border-slate-300"
+                    />
+                    <span>
+                      <strong className="block text-slate-900">
+                        Sağlık Kısıtı: Bora Koç &amp; Sabri Aksoy Çakışma Engeli (429)
+                      </strong>
+                      Sağlık durumları nedeniyle Bora Koç ve Sabri Aksoy Bell-429&apos;da aynı anda görev yapamaz.
+                    </span>
+                  </label>
+                )}
+
                 <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer p-2.5 rounded-lg bg-white border border-amber-200">
                   <input
                     type="checkbox"

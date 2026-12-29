@@ -27,6 +27,7 @@ import { buildAnnualLeavePlans } from './annualLeavePlanner';
 import {
   buildDateList,
   buildPersonDayStatusMap,
+  computeB60AmirlikCoverage,
   detectAnkaraMesaiLeavePeriods,
   detectPostFmiLeaveDates,
   evaluateAmirlikCompliance,
@@ -3175,8 +3176,17 @@ export const buildStatisticsWorkbookBuffer = async ({
       effectiveRawPersonnel,
       effectiveRawAssignments,
       locations,
-      amirlikDateList
+      amirlikDateList,
+      personnelType
     );
+    const b60CoverageMap = computeB60AmirlikCoverage(
+      effectiveRawPersonnel,
+      effectiveRawAssignments,
+      locations,
+      amirlikDateList,
+      personnelType
+    );
+    const b60FlatRows = Array.from(b60CoverageMap.values()).flat();
 
     const secondaryPeople = sortPersonnelMasterPool(
       effectiveRawPersonnel.filter(p => isBirimAmiriOrSecondary(p))
@@ -3283,7 +3293,7 @@ export const buildStatisticsWorkbookBuffer = async ({
     curRow += 1;
     wsAmirlik.mergeCells(curRow, 1, curRow, 15);
     const sec2 = wsAmirlik.getCell(curRow, 1);
-    sec2.value = `2. BİRİM AMİRLERİ VE İKİNCİL SORUMLU PERSONEL DAĞILIM DETAYI (${secondaryPeople.length} Kişi)`;
+    sec2.value = `2. BİRİM AMİRLERİ VE İKİNCİL SORUMLU PERSONEL DAĞILIM DETAYI (${secondaryPeople.length + b60FlatRows.length} Kişi)`;
     sec2.font = { bold: true, size: 10.5, color: { argb: 'FF1E3A8A' } };
     sec2.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDBEAFE' } };
     sec2.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
@@ -3394,6 +3404,55 @@ export const buildStatisticsWorkbookBuffer = async ({
           bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } },
           left: { style: 'thin', color: { argb: 'FFE2E8F0' } },
           right: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+        };
+      });
+      wsAmirlik.getRow(curRow).height = 20;
+      curRow++;
+    });
+
+    // B60 Pilotları (Görev planı dışı amirlik desteği — sarı dolgu ile işaretlenir)
+    b60FlatRows.forEach((b60Item, bIdx) => {
+      const vals = [
+        secondaryPeople.length + bIdx + 1,
+        b60Item.def.unitLabel,
+        b60Item.def.name,
+        b60Item.def.amirlik,
+        'B60 Pilotu (Görev Planı Yok)',
+        b60Item.def.title,
+        '—',
+        '—',
+        0,
+        0,
+        0,
+        b60Item.coveredDays,
+        b60Item.coveredDays,
+        '—',
+        `B60 Amirlik Desteği (Hedef: ${b60Item.budgetDays}G · Havuz Dışı)`,
+      ];
+      vals.forEach((v, i) => {
+        const c = wsAmirlik.getCell(curRow, i + 1);
+        c.value = v;
+        c.font = {
+          size: 9,
+          bold: i === 2 || i === 12 || i === 1,
+          color: { argb: 'FF78350F' },
+        };
+        c.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: 'FFFEF08A' }, // Sarı dolgu (Yellow highlight)
+        };
+        if (i >= 8 && i <= 12) c.numFmt = '#,##0';
+        c.alignment = {
+          vertical: 'middle',
+          horizontal: i === 2 || i === 3 || i === 4 || i === 5 || i === 14 ? 'left' : 'center',
+          wrapText: i === 14 || i === 5,
+        };
+        c.border = {
+          top: { style: 'thin', color: { argb: 'FFEAB308' } },
+          bottom: { style: 'thin', color: { argb: 'FFEAB308' } },
+          left: { style: 'thin', color: { argb: 'FFEAB308' } },
+          right: { style: 'thin', color: { argb: 'FFEAB308' } },
         };
       });
       wsAmirlik.getRow(curRow).height = 20;
