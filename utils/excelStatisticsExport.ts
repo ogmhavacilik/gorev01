@@ -18,6 +18,7 @@ import {
   isBell429StandbyRegion,
   isBell429TasraPerson,
   isBirimAmiriOrSecondary,
+  isDaireBaskanYardimcisi,
   isPersonnelTasra,
   resolveLocationFleetUnit,
   resolvePersonnelUnit,
@@ -639,15 +640,22 @@ export const buildStatisticsWorkbookBuffer = async ({
   const rawPersonById = new Map<string, Personnel>();
   (rawPersonnel || []).forEach(rp => rawPersonById.set(rp.id, rp));
 
+  const AT802_MESAI_LEAVE_NOTE =
+    'AT802 personellerinin Ankara mesaideki alanları tahmini izne dönüştürülebilir sayı olarak değerlendirilebilir.';
+
   const withUnit = personnelStats.map(p => {
     const resolvedUnit = (p.unit ||
       resolvePersonnelUnit({ id: p.id, fullName: p.fullName })) as UnitLabel;
     const rp = rawPersonById.get(p.id);
+    const isDby = isDaireBaskanYardimcisi(rp || { role: p.role });
     const isTasra =
       (department === 'Bell-429' || resolvedUnit === 'Bell-429') &&
       (rp ? isPersonnelTasra(rp) : isBell429TasraPerson({ fullName: p.fullName }));
+    const isAt802 = resolvedUnit === 'AT-802';
     const excuseSet = new Set(rp ? getPersonExcuses(rp).map(e => e.date) : []);
-    const postFmiDateSet = p.plannedLeaveDates
+    const postFmiDateSet = isAt802
+      ? new Set<string>()
+      : p.plannedLeaveDates
       ? new Set(p.plannedLeaveDates)
       : detectPostFmiLeaveDates(
           p.id,
@@ -658,18 +666,37 @@ export const buildStatisticsWorkbookBuffer = async ({
           resolvedUnit
         ).dateSet;
     const hasExplicitSplit = typeof p.plannedLeaveDays === 'number';
-    const plannedLeaveDays = hasExplicitSplit ? p.plannedLeaveDays! : postFmiDateSet.size;
-    const netAnkaraDays = hasExplicitSplit
+    const grossAnkaraFromFields = Math.max(
+      0,
+      totalSeasonDays -
+        p.dutyDays -
+        p.supportDutyDays -
+        p.fmiDays -
+        (hasStandbyLocations ? p.ankaraStandbyDays : 0)
+    );
+    const plannedLeaveDays = isAt802
+      ? grossAnkaraFromFields
+      : hasExplicitSplit
+      ? p.plannedLeaveDays!
+      : postFmiDateSet.size;
+    const netAnkaraDays = isAt802
+      ? grossAnkaraFromFields
+      : hasExplicitSplit
       ? p.ankaraDays
       : Math.max(0, p.ankaraDays - plannedLeaveDays);
+    const effectiveTotalDays = isAt802
+      ? p.dutyDays + p.supportDutyDays + p.ankaraStandbyDays + p.fmiDays + netAnkaraDays
+      : p.totalDays;
     return {
       ...p,
       ankaraDays: netAnkaraDays,
       plannedLeaveDays,
+      totalDays: effectiveTotalDays,
       postFmiDateSet,
       excuseSet,
       resolvedUnit,
       isTasra,
+      isDby,
     };
   });
   const tasraSortKey = (p: (typeof withUnit)[number]) =>
@@ -796,10 +823,18 @@ export const buildStatisticsWorkbookBuffer = async ({
     };
   };
 
+  const dbyExcludedList = sortedForExcel.filter(p => p.isDby);
+  const dbyExcludedNames = dbyExcludedList.map(p => p.fullName);
+  const dbyExclusionNote =
+    dbyExcludedNames.length > 0
+      ? `Birim ortalamalarına Daire Başkan Yardımcıları (${dbyExcludedNames.join(', ')}) dahil edilmemiştir.`
+      : '';
+  const nonDbyForAvg = sortedForExcel.filter(p => !p.isDby);
+
   const unitSummaryRows: UnitAggregateRow[] = [];
   if (isAllUnits) {
     UNIT_DISPLAY_ORDER.forEach(unit => {
-      const items = sortedForExcel.filter(p => p.resolvedUnit === unit);
+      const items = nonDbyForAvg.filter(p => p.resolvedUnit === unit);
       if (items.length === 0) return;
       if (unit === 'Bell-429') {
         const bellTasra = items.filter(p => p.isTasra);
@@ -824,7 +859,7 @@ export const buildStatisticsWorkbookBuffer = async ({
   }
 
   const overallSummaryRow = isAllUnits
-    ? buildAggregateRow('Diğer', 'TOPLAM (Genel Ortalama)', sortedForExcel)
+    ? buildAggregateRow('Diğer', 'TOPLAM (Genel Ortalama)', nonDbyForAvg)
     : null;
 
   const sheet1Name = 'Özet İstatistikler';
@@ -1029,6 +1064,8 @@ export const buildStatisticsWorkbookBuffer = async ({
       }
       vals.push(agg.fmiPeriodsAvg, agg.fmiDaysAvg, agg.plannedLeaveDaysAvg, agg.ankaraDaysAvg);
 
+      const totColLet = colIndexToLetter(totalDaysColIdx);
+      const cntColLet = colIndexToLetter(roleColIdx1);
       const dayFormulaParts = [
         `${colIndexToLetter(dutyDaysColIdx)}${rNum}`,
         ...(hasSupportDuties && supportDaysColIdx >= 0
@@ -1038,10 +1075,28 @@ export const buildStatisticsWorkbookBuffer = async ({
           ? [`${colIndexToLetter(standbyDaysColIdx)}${rNum}`]
           : []),
         `${colIndexToLetter(fmiDaysColIdx)}${rNum}`,
-        `${colIndexToLetter(plannedLeaveDaysColIdx)}${rNum}`,
+        ...(agg.unit === 'AT-802' ? [] : [`${colIndexToLetter(plannedLeaveDaysColIdx)}${rNum}`]),
         `${colIndexToLetter(ankaraDaysColIdx)}${rNum}`,
       ];
-      vals.push({ formula: dayFormulaParts.join('+'), result: agg.totalDaysAvg });
+      if (isSummary) {
+        const topLevelRows = unitSummaryRows
+          .map((u, uIdx) => ({ u, rowNum: s1FirstDataRow + uIdx }))
+          .filter(
+            x =>
+              x.u.label === 'Bell-429 (Taşra Dahil)' ||
+              x.u.unit !== 'Bell-429'
+          );
+        const wNum = topLevelRows
+          .map(x => `${cntColLet}${x.rowNum}*${totColLet}${x.rowNum}`)
+          .join('+');
+        const wDen = topLevelRows.map(x => `${cntColLet}${x.rowNum}`).join('+');
+        vals.push({
+          formula: topLevelRows.length > 0 ? `(${wNum})/(${wDen})` : dayFormulaParts.join('+'),
+          result: agg.totalDaysAvg,
+        });
+      } else {
+        vals.push({ formula: dayFormulaParts.join('+'), result: agg.totalDaysAvg });
+      }
 
       vals.forEach((val, colIdx) => {
         const cell = row.getCell(colIdx + 1);
@@ -1142,9 +1197,35 @@ export const buildStatisticsWorkbookBuffer = async ({
     });
 
     let nextSummaryRow = s1FirstDataRow + unitSummaryRows.length;
-    if (overallSummaryRow && sortedForExcel.length > 0) {
+    if (overallSummaryRow && nonDbyForAvg.length > 0) {
       s1OverallRowNum = nextSummaryRow++;
       writeUnitAggregateRow(s1OverallRowNum, 'Σ', overallSummaryRow, 'FFE2E8F0', 'FF0F172A', true);
+    }
+
+    if (dbyExclusionNote) {
+      const noteRowNum = nextSummaryRow++;
+      const lastColLet1 = colIndexToLetter(totalCols1 - 1);
+      ws1.mergeCells(`A${noteRowNum}:${lastColLet1}${noteRowNum}`);
+      const nc = ws1.getCell(`A${noteRowNum}`);
+      nc.value = `Not: ${dbyExclusionNote}`;
+      nc.font = { name: 'Calibri', size: 9.5, italic: true, bold: true, color: { argb: 'FF92400E' } };
+      nc.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+      nc.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+      nc.border = thinBorder;
+      ws1.getRow(noteRowNum).height = 20;
+    }
+
+    if (unitSummaryRows.some(u => u.unit === 'AT-802')) {
+      const atNoteRowNum = nextSummaryRow++;
+      const lastColLet1 = colIndexToLetter(totalCols1 - 1);
+      ws1.mergeCells(`A${atNoteRowNum}:${lastColLet1}${atNoteRowNum}`);
+      const ac = ws1.getCell(`A${atNoteRowNum}`);
+      ac.value = `Not (AT-802): ${AT802_MESAI_LEAVE_NOTE} Tahmini Yıllık İzin sütununda Ankara Mesaide kalan toplam gün sayısı gösterilir (Toplam Gün hesabında çift sayılmaz).`;
+      ac.font = { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF065F46' } };
+      ac.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFECFDF5' } };
+      ac.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+      ac.border = thinBorder;
+      ws1.getRow(atNoteRowNum).height = 20;
     }
 
     // Ankara 1 + Ankara 2 Kişi Bazlı Bekleme ve Ortalama Doğrulama Tablosu (TÜMÜ Sayfa 1)
@@ -1159,12 +1240,14 @@ export const buildStatisticsWorkbookBuffer = async ({
         ) || standbyLocs.find(l => l !== sb1Loc);
 
       const b429All = sortedForExcel.filter(p => p.resolvedUnit === 'Bell-429');
-      const b429Tasra = b429All.filter(p => p.isTasra);
-      const b429NonTasra = b429All.filter(p => !p.isTasra);
-      const orderedB429 = [...b429Tasra, ...b429NonTasra];
+      const b429Tasra = b429All.filter(p => p.isTasra && !p.isDby);
+      const b429NonTasraNonDby = b429All.filter(p => !p.isTasra && !p.isDby);
+      const b429Dby = b429All.filter(p => p.isDby);
+      const b429ForAvg = [...b429Tasra, ...b429NonTasraNonDby];
+      const orderedB429 = [...b429Tasra, ...b429NonTasraNonDby, ...b429Dby];
 
       if (orderedB429.length > 0) {
-        let curRow = nextSummaryRow + 2;
+        let curRow = nextSummaryRow + 1;
         ws1.mergeCells(`A${curRow}:G${curRow}`);
         const secTitle = ws1.getCell(`A${curRow}`);
         secTitle.value = 'ANKARA 1/2 BEKLEME — KİŞİ BAZLI TOPLAM VE ORTALAMA DOĞRULAMASI (BELL-429)';
@@ -1197,6 +1280,7 @@ export const buildStatisticsWorkbookBuffer = async ({
         curRow += 1;
 
         const b429StartRow = curRow;
+        const b429AvgEndRow = curRow + b429ForAvg.length - 1;
         const tasraStartRow = curRow;
         let tasraEndRow = curRow - 1;
         let nonTasraStartRow = curRow;
@@ -1211,21 +1295,34 @@ export const buildStatisticsWorkbookBuffer = async ({
 
         orderedB429.forEach((p, idx) => {
           const rNum = curRow++;
-          if (idx < b429Tasra.length) {
-            tasraEndRow = rNum;
-            nonTasraStartRow = rNum + 1;
-          } else {
-            nonTasraEndRow = rNum;
+          if (!p.isDby) {
+            if (idx < b429Tasra.length) {
+              tasraEndRow = rNum;
+              nonTasraStartRow = rNum + 1;
+            } else {
+              nonTasraEndRow = rNum;
+            }
           }
           const d1 = getLocDays(p, sb1Loc);
           const d2 = getLocDays(p, sb2Loc);
           const row = ws1.getRow(rNum);
           row.height = 19;
-          const rowBg = p.isTasra ? 'FFFFFBEB' : idx % 2 === 1 ? 'FFF8FAFC' : 'FFFFFFFF';
+          const rowBg = p.isDby
+            ? 'FFF1F5F9'
+            : p.isTasra
+            ? 'FFFFFBEB'
+            : idx % 2 === 1
+            ? 'FFF8FAFC'
+            : 'FFFFFFFF';
+          const groupLabel = p.isDby
+            ? 'DBY (Ort. Dışı)'
+            : p.isTasra
+            ? 'Taşra'
+            : 'Taşra Hariç';
           const vals: Array<number | string | { formula: string; result: number }> = [
             idx + 1,
             p.fullName,
-            p.isTasra ? 'Taşra' : 'Taşra Hariç',
+            groupLabel,
             d1,
             d2,
             { formula: `D${rNum}+E${rNum}`, result: d1 + d2 },
@@ -1237,8 +1334,9 @@ export const buildStatisticsWorkbookBuffer = async ({
             c.font = {
               name: 'Calibri',
               size: 10,
-              bold: ci === 5,
-              color: { argb: ci === 5 ? 'FF92400E' : 'FF0F172A' },
+              bold: ci === 5 && !p.isDby,
+              italic: p.isDby,
+              color: { argb: p.isDby ? 'FF64748B' : ci === 5 ? 'FF92400E' : 'FF0F172A' },
             };
             c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: rowBg } };
             c.border = thinBorder;
@@ -1250,21 +1348,20 @@ export const buildStatisticsWorkbookBuffer = async ({
           });
         });
 
-        const b429EndRow = curRow - 1;
         const avgRowSpecs: Array<{
           label: string;
           start: number;
           end: number;
-          subset: typeof orderedB429;
+          subset: typeof b429ForAvg;
           bg: string;
           fg: string;
           summaryIdx: number;
         }> = [
           {
-            label: 'Bell-429 (Taşra Dahil) Ort.',
+            label: 'Bell-429 (Taşra Dahil, DBY Hariç) Ort.',
             start: b429StartRow,
-            end: b429EndRow,
-            subset: orderedB429,
+            end: b429AvgEndRow,
+            subset: b429ForAvg,
             bg: 'FFE2E8F0',
             fg: 'FF0F172A',
             summaryIdx: unitSummaryRows.findIndex(u => u.label === 'Bell-429 (Taşra Dahil)'),
@@ -1282,13 +1379,13 @@ export const buildStatisticsWorkbookBuffer = async ({
                 },
               ]
             : []),
-          ...(b429NonTasra.length > 0
+          ...(b429NonTasraNonDby.length > 0
             ? [
                 {
-                  label: 'Bell-429 (Taşra Hariç) Ort.',
+                  label: 'Bell-429 (Taşra & DBY Hariç) Ort.',
                   start: nonTasraStartRow,
                   end: nonTasraEndRow,
-                  subset: b429NonTasra,
+                  subset: b429NonTasraNonDby,
                   bg: 'FFECFDF5',
                   fg: 'FF065F46',
                   summaryIdx: unitSummaryRows.findIndex(u => u.label === 'Bell-429 (Taşra Hariç)'),
@@ -1356,6 +1453,17 @@ export const buildStatisticsWorkbookBuffer = async ({
         if ((ws1.getColumn(4).width || 0) < 18) ws1.getColumn(4).width = 18;
         if ((ws1.getColumn(5).width || 0) < 18) ws1.getColumn(5).width = 18;
         if ((ws1.getColumn(6).width || 0) < 19) ws1.getColumn(6).width = 19;
+        if (b429Dby.length > 0) {
+          const dbySbRow = curRow++;
+          ws1.mergeCells(`A${dbySbRow}:G${dbySbRow}`);
+          const dc = ws1.getCell(`A${dbySbRow}`);
+          dc.value = `Not: Birim ortalamalarına Daire Başkan Yardımcıları (${b429Dby.map(x => x.fullName).join(', ')}) dahil edilmemiştir.`;
+          dc.font = { name: 'Calibri', size: 9, italic: true, color: { argb: 'FF92400E' } };
+          dc.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+          dc.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+          dc.border = thinBorder;
+          ws1.getRow(dbySbRow).height = 19;
+        }
       }
     }
   } else {
@@ -1395,7 +1503,7 @@ export const buildStatisticsWorkbookBuffer = async ({
           ? [`${colIndexToLetter(standbyDaysColIdx)}${rNum}`]
           : []),
         `${colIndexToLetter(fmiDaysColIdx)}${rNum}`,
-        `${colIndexToLetter(plannedLeaveDaysColIdx)}${rNum}`,
+        ...(department === 'AT-802' ? [] : [`${colIndexToLetter(plannedLeaveDaysColIdx)}${rNum}`]),
         `${colIndexToLetter(ankaraDaysColIdx)}${rNum}`,
       ];
       vals.push({ formula: dayFormulaParts.join('+'), result: d.totalDays });
@@ -1537,7 +1645,9 @@ export const buildStatisticsWorkbookBuffer = async ({
 
     ws2.mergeCells(`A2:${lastColLetter2}2`);
     const ws2Sub = ws2.getCell('A2');
-    ws2Sub.value = `Sezon: ${seasonRangeLabel} (${totalSeasonDays} Gün) · Kişi bazlı satır içermez; her birim için toplam, kişi başı ortalama, minimum ve maksimum gün dağılımı`;
+    ws2Sub.value = `Sezon: ${seasonRangeLabel} (${totalSeasonDays} Gün) · Kişi bazlı satır içermez; her birim için toplam, kişi başı ortalama, minimum ve maksimum gün dağılımı${
+      dbyExclusionNote ? ` · ${dbyExclusionNote}` : ''
+    }`;
     ws2Sub.font = { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF312E81' } };
     ws2Sub.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEEF2FF' } };
     ws2Sub.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
@@ -2144,11 +2254,20 @@ export const buildStatisticsWorkbookBuffer = async ({
     unitPersonnel: typeof sortedForExcel,
     unitFieldLocs: Location[],
     unitHasStandby: boolean,
-    unitHasSupport: boolean
+    unitHasSupport: boolean,
+    currentUnit?: string
   ) => {
     if (allDates.length === 0 || unitPersonnel.length === 0) return;
+    const isAt802Sheet = currentUnit === 'AT-802' || (!isAllUnits && department === 'AT-802');
     const ws4 = wb.addWorksheet(tabName, {
       views: [{ state: 'frozen', xSplit: 3, ySplit: 5 }],
+      ...(isAt802Sheet
+        ? {
+            headerFooter: {
+              oddHeader: `&C&KBBBBBB&12${AT802_MESAI_LEAVE_NOTE}`,
+            },
+          }
+        : {}),
     });
 
     const baseRotationDays = Math.max(1, rotationDays || 14);
@@ -2395,9 +2514,13 @@ export const buildStatisticsWorkbookBuffer = async ({
 
     const plannedLeaveColIdx4 = sumColCursor++;
     const plannedLeaveColLetter4 = colIndexToLetter(plannedLeaveColIdx4);
-    grandTotalDaySourceCols.push(plannedLeaveColLetter4);
+    if (!isAt802Sheet) {
+      grandTotalDaySourceCols.push(plannedLeaveColLetter4);
+    }
     summaryGroups.push({
-      title: 'Tahmini Yıllık İzin (FMİ Sonrası)',
+      title: isAt802Sheet
+        ? 'Tahmini Yıllık İzin (= Ankara Mesai)'
+        : 'Tahmini Yıllık İzin (FMİ Sonrası)',
       bg: 'FFD1FAE5',
       subBg: 'FFD1FAE5',
       fg: 'FF065F46',
@@ -2405,7 +2528,7 @@ export const buildStatisticsWorkbookBuffer = async ({
       columns: [
         {
           subHeader: 'Gün',
-          width: 19,
+          width: isAt802Sheet ? 22 : 19,
           kind: 'PLANNED_LEAVE_DAYS',
           colIdx: plannedLeaveColIdx4,
           colLetter: plannedLeaveColLetter4,
@@ -2470,7 +2593,9 @@ export const buildStatisticsWorkbookBuffer = async ({
       ...(unitHasStandby ? ['AB1/AB2: Ankara Bekleme'] : []),
       ...(unitHasSupport ? [`* : ${supportBarLabel}`] : []),
       'FMI: Dinlenme',
-      'İZİN: Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması)',
+      isAt802Sheet
+        ? 'Tahmini İzin: Ankara Mesaide kalan toplam gün sayısı'
+        : 'İZİN: Tahmini Yıllık İzin (FMİ Sonrası)',
       `· : ${ankaraLabel}`,
       'Sağ Tablo: EĞERSAY (COUNTIF) & TOPLA (SUM) Formüllüdür',
     ];
@@ -2748,15 +2873,16 @@ export const buildStatisticsWorkbookBuffer = async ({
       const ab1Count = codeCounts.get('AB1') || 0;
       const ab2Count = codeCounts.get('AB2') || 0;
       const fmiCount = codeCounts.get('FMI') || 0;
-      const plannedLeaveCount = codeCounts.get('İZİN') || 0;
       const ankaraCount = codeCounts.get('·') || 0;
+      const plannedLeaveCount = isAt802Sheet ? ankaraCount : codeCounts.get('İZİN') || 0;
+      const ankaraCountVal = ankaraCount;
       const grandTotalFromGrid =
         totalFieldDaysFromGrid +
         (unitHasSupport ? supportCount : 0) +
         (unitHasStandby ? ab1Count + ab2Count : 0) +
         fmiCount +
-        plannedLeaveCount +
-        ankaraCount;
+        (isAt802Sheet ? 0 : plannedLeaveCount) +
+        ankaraCountVal;
 
       summaryGroups.forEach(group => {
         group.columns.forEach(col => {
@@ -2838,7 +2964,9 @@ export const buildStatisticsWorkbookBuffer = async ({
               break;
             }
             case 'PLANNED_LEAVE_DAYS': {
-              formula = `COUNTIF(${rangeRef},"İZİN")`;
+              formula = isAt802Sheet
+                ? `COUNTIF(${rangeRef},"·")`
+                : `COUNTIF(${rangeRef},"İZİN")`;
               result = plannedLeaveCount;
               break;
             }
@@ -2962,6 +3090,18 @@ export const buildStatisticsWorkbookBuffer = async ({
               : headerBorder;
         });
       });
+
+      if (isAt802Sheet) {
+        const atNoteRowIdx = s4LastDataRow + 2;
+        ws4.mergeCells(`A${atNoteRowIdx}:${lastColLetter4}${atNoteRowIdx}`);
+        const nCell = ws4.getCell(`A${atNoteRowIdx}`);
+        nCell.value = `Not: ${AT802_MESAI_LEAVE_NOTE}`;
+        nCell.font = { name: 'Calibri', size: 10, bold: true, italic: true, color: { argb: 'FF065F46' } };
+        nCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFECFDF5' } };
+        nCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+        nCell.border = headerBorder;
+        ws4.getRow(atNoteRowIdx).height = 24;
+      }
     }
   };
 
@@ -3323,7 +3463,8 @@ export const buildStatisticsWorkbookBuffer = async ({
           s.unitPersonnel,
           s.unitFieldLocs,
           s.unitHasStandby,
-          s.unitHasSupport
+          s.unitHasSupport,
+          s.unit
         );
       });
 
@@ -3344,7 +3485,8 @@ export const buildStatisticsWorkbookBuffer = async ({
         sortedForExcel,
         fieldLocations,
         hasStandbyLocations,
-        hasSupportDuties
+        hasSupportDuties,
+        department
       );
       addWeeklyPlanWorksheet(
         sheet5Name,
@@ -4132,28 +4274,32 @@ export const buildExportStatisticsParams = ({
       0
     );
     const fmiDays = fmiAssignments.reduce((acc, c) => acc + getDaysDiff(c.startDate, c.endDate), 0);
+    const pUnit = resolvePersonnelUnit(p);
+    const isAt802 = pUnit === 'AT-802';
     const excuseSet = new Set(getPersonExcuses(p).map(e => e.date));
-    const postFmi = detectPostFmiLeaveDates(
-      p.id,
-      personAssignments,
-      locations,
-      allSeasonDates,
-      excuseSet,
-      resolvePersonnelUnit(p)
-    );
+    const postFmi = isAt802
+      ? { dateSet: new Set<string>(), periods: [], totalDays: 0 }
+      : detectPostFmiLeaveDates(
+          p.id,
+          personAssignments,
+          locations,
+          allSeasonDates,
+          excuseSet,
+          pUnit
+        );
     const grossAnkaraDays = Math.max(
       0,
       totalSeasonDays - dutyDays - supportDutyDays - fmiDays - (hasStandbyLocations ? ankaraStandbyDays : 0)
     );
-    const plannedLeaveDays = Math.min(grossAnkaraDays, postFmi.totalDays);
-    const ankaraDays = Math.max(0, grossAnkaraDays - plannedLeaveDays);
+    const plannedLeaveDays = isAt802 ? grossAnkaraDays : Math.min(grossAnkaraDays, postFmi.totalDays);
+    const ankaraDays = isAt802 ? grossAnkaraDays : Math.max(0, grossAnkaraDays - plannedLeaveDays);
 
     return {
       id: p.id,
       orderNo: p.orderNo,
       fullName: p.name,
       role: p.role,
-      unit: resolvePersonnelUnit(p),
+      unit: pUnit,
       dutyDays,
       dutyPeriods: fieldAssignments.length,
       supportDutyDays,
@@ -4165,7 +4311,9 @@ export const buildExportStatisticsParams = ({
       plannedLeaveDays,
       plannedLeaveDates: Array.from(postFmi.dateSet),
       ankaraDays,
-      totalDays: dutyDays + supportDutyDays + plannedLeaveDays + ankaraDays + fmiDays + ankaraStandbyDays,
+      totalDays: isAt802
+        ? dutyDays + supportDutyDays + ankaraDays + fmiDays + ankaraStandbyDays
+        : dutyDays + supportDutyDays + plannedLeaveDays + ankaraDays + fmiDays + ankaraStandbyDays,
       assignments: personAssignments,
     };
   });

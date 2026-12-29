@@ -273,16 +273,22 @@ const Dashboard: React.FC<DashboardProps> = ({
           fmiDays -
           (hasStandbyLocations ? ankaraStandbyDays : 0)
       );
+      const pUnit = resolvePersonnelUnit(p);
+      const isAt802 = pUnit === 'AT-802';
       const postFmiLeave = detectPostFmiLeaveDates(
         p.id,
         personAssignments,
         locations,
         datesList,
         excuseDates,
-        resolvePersonnelUnit(p)
+        pUnit
       );
-      const plannedLeaveDays = Math.min(grossAnkaraDays, postFmiLeave.totalDays);
-      const ankaraDays = Math.max(0, grossAnkaraDays - plannedLeaveDays);
+      const plannedLeaveDays = isAt802
+        ? grossAnkaraDays
+        : Math.min(grossAnkaraDays, postFmiLeave.totalDays);
+      const ankaraDays = isAt802
+        ? grossAnkaraDays
+        : Math.max(0, grossAnkaraDays - plannedLeaveDays);
 
       const isSpecialRole = p.workloadFactor < 1.0;
       const shortName = p.name.split(' ').slice(-1)[0];
@@ -315,13 +321,13 @@ const Dashboard: React.FC<DashboardProps> = ({
         fmiDays,
         fmiPeriods,
         plannedLeaveDays,
-        plannedLeaveDates: postFmiLeave.dateSet,
+        plannedLeaveDates: isAt802 ? new Set<string>() : postFmiLeave.dateSet,
         excuseDates,
         ankaraDays,
         totalDays:
           dutyDays +
           supportDutyDays +
-          plannedLeaveDays +
+          (isAt802 ? 0 : plannedLeaveDays) +
           ankaraDays +
           fmiDays +
           ankaraStandbyDays,
@@ -1955,7 +1961,7 @@ const Dashboard: React.FC<DashboardProps> = ({
                   return (
                     <td
                       key={`${keyPrefix}-${p.id}-${dt}`}
-                      title={`Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması) (${dt})`}
+                      title={`Tahmini Yıllık İzin (FMİ Sonrası) (${dt})`}
                       className="border border-emerald-400 bg-emerald-100 text-emerald-900 text-center font-mono font-bold text-[9.5px] px-1 py-1 min-w-[34px]"
                     >
                       İZİN
@@ -2056,6 +2062,11 @@ const Dashboard: React.FC<DashboardProps> = ({
             );
           });
 
+          const isAt802Card =
+            keyPrefix.includes('AT-802') ||
+            (!isAllUnits && department === 'AT-802') ||
+            (unitPersonnel.length > 0 && unitPersonnel.every(p => p.unit === 'AT-802'));
+
           return (
             <div key={keyPrefix} className="bg-white rounded-xl border border-slate-300 overflow-hidden shadow-sm">
               <div className="px-5 py-3.5 bg-slate-100 border-b border-slate-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -2070,13 +2081,27 @@ const Dashboard: React.FC<DashboardProps> = ({
                     ...(showStandbyLegend ? ['AB1/AB2: Ankara Bekleme'] : []),
                     ...(showSupportLegend ? [`* : ${supportBarLabel}`] : []),
                     'FMI: Dinlenme',
-                    'İZİN: Tahmini Yıllık İzin (FMİ Sonrası)',
+                    isAt802Card
+                      ? 'Tahmini Yıllık İzin: Ankara mesaide kalan toplam gün sayısı'
+                      : 'İZİN: Tahmini Yıllık İzin (FMİ Sonrası)',
                     `· : ${ankaraLabel}`,
                   ].join(' · ')}
                 </span>
               </div>
 
-              <div className="overflow-x-auto max-h-[540px]">
+              <div className="relative overflow-x-auto max-h-[540px]">
+                {isAt802Card && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none select-none sticky left-0 top-0 z-10 h-0 overflow-visible"
+                  >
+                    <div className="flex items-center justify-center w-full min-h-[260px] pt-24">
+                      <span className="-rotate-12 text-center text-sm md:text-lg font-extrabold tracking-wide text-emerald-800/15 uppercase whitespace-nowrap px-6">
+                        AT802 personellerinin Ankara mesaideki alanları tahmini izne dönüştürülebilir sayı olarak değerlendirilebilir.
+                      </span>
+                    </div>
+                  </div>
+                )}
                 <table className="w-full text-xs border-collapse font-sans">
                   <thead className="sticky top-0 z-20">
                     <tr className="bg-slate-100 text-slate-800">
@@ -2272,6 +2297,11 @@ const Dashboard: React.FC<DashboardProps> = ({
                   </tfoot>
                 </table>
               </div>
+              {isAt802Card && (
+                <div className="px-5 py-2.5 bg-emerald-50 border-t border-emerald-200 text-xs text-emerald-900">
+                  <strong>Not:</strong> AT802 personellerinin Ankara mesaideki alanları tahmini izne dönüştürülebilir sayı olarak değerlendirilebilir.
+                </div>
+              )}
             </div>
           );
         };

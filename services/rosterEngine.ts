@@ -18,6 +18,7 @@ import {
   getTasraStandbyTargetDays,
   isBell429HealthPairPerson,
   isBell429StandbyRegion,
+  isBirimAmiriOrSecondary,
   isDaireBaskanYardimcisi,
   isPersonnelTasra,
   normalizeBell429Pilot,
@@ -3756,7 +3757,13 @@ export const generateClosedLoopRoster = async (
           const strictTasraSafe = validFallbacks.filter(
             p => !tasraIdSet.has(p.id) || canTasraTakeStandbyBlock(p.id, block.blockStart, block.blockEnd)
           );
-          const fallbackPool = strictTasraSafe.length > 0 ? strictTasraSafe : validFallbacks;
+          const nonTasraOnly = validFallbacks.filter(p => !tasraIdSet.has(p.id));
+          const fallbackPool =
+            strictTasraSafe.length > 0
+              ? strictTasraSafe
+              : nonTasraOnly.length > 0
+              ? nonTasraOnly
+              : validFallbacks;
 
           const fallback = fallbackPool.sort((a, b) => {
             const aDby = personnelType === 'Pilot' && dbyIdSet.has(a.id) ? 1 : 0;
@@ -5832,6 +5839,678 @@ export const generateClosedLoopRoster = async (
             break;
           }
           restorePersonAssignments(oldId, q.id, snap);
+        }
+      }
+    }
+    // Pass F2: Exact Taşra Standby Equality (Pilot & Teknisyen: no under, no over) + Cross-Fleet Secondary/Amirlik Field Equalization (DBY hariç) + Taşra Field Spread Guard
+    {
+      const countSbF2 = (pid: string): number =>
+        assignments
+          .filter(a => a.personnelId === pid && a.type === 'GOREV' && a.locationId && standbyLocationIds.has(a.locationId))
+          .reduce((s, a) => s + diffDaysInclusive(a.startDate, a.endDate), 0);
+      const countFieldF2 = (pid: string): number =>
+        assignments
+          .filter(a => a.personnelId === pid && a.type === 'GOREV' && !(a.locationId && standbyLocationIds.has(a.locationId)))
+          .reduce((s, a) => s + diffDaysInclusive(a.startDate, a.endDate), 0);
+      const isFreeF2 = (pid: string, s: string, e: string): boolean => {
+        const pMap = occupancy.get(pid);
+        if (!pMap) return false;
+        return dateRange(s, e).every(d => !pMap.has(d));
+      };
+      const hasAdjSbF2 = (pid: string, bStart: string, bEnd: string, ignoreId?: string): boolean => {
+        const bS = parseDateUTC(bStart).getTime();
+        const bE = parseDateUTC(bEnd).getTime();
+        const bLen = diffDaysInclusive(bStart, bEnd);
+        for (const a of assignments) {
+          if (a.id === ignoreId) continue;
+          if (a.personnelId !== pid || a.type !== 'GOREV') continue;
+          if (!a.locationId || !standbyLocationIds.has(a.locationId)) continue;
+          const aS = parseDateUTC(a.startDate).getTime();
+          const aE = parseDateUTC(a.endDate).getTime();
+          const gA = Math.round((bS - aE) / 86400000) - 1;
+          const gB = Math.round((aS - bE) / 86400000) - 1;
+          if (gA >= -bLen && gA < 7 && bS >= aS) return true;
+          if (gB >= -bLen && gB < 7 && aS >= bS) return true;
+        }
+        return false;
+      };
+      const tasraHomeOkF2 = (locId: string | undefined, checkStart: string, checkEnd: string): boolean => {
+        if (!locId || !isBell429Kosul2 || personnelType !== 'Pilot') return true;
+        const cityPilots = kosul2PilotsByLocId.get(locId) || [];
+        if (cityPilots.length < 2) return true;
+        const cStart = maxDateStr(checkStart, firstDutyStart);
+        const cEnd = minDateStr(checkEnd, seasonEnd);
+        for (const d of dateRange(cStart, cEnd)) {
+          const hasLocal = cityPilots.some(cp =>
+            assignments.some(
+              a =>
+                a.personnelId === cp.id &&
+                a.type === 'GOREV' &&
+                a.locationId === locId &&
+                a.startDate <= d &&
+                a.endDate >= d
+            )
+          );
+          if (!hasLocal) return false;
+        }
+        return true;
+      };
+
+      // 1) Kesin Taşra Bekleme Eşitliği (Pilot ve Uçuş Teknisyeni dahil — ne altında ne üstünde):
+      if (enforceTasra28DayStandby) {
+        const allTasraF2 = personnel.filter(p => !studentPilotIdSet.has(p.id) && tasraIdSet.has(p.id));
+        const nonTasraB429 = personnel.filter(
+          q =>
+            !tasraIdSet.has(q.id) &&
+            !studentPilotIdSet.has(q.id) &&
+            (department === 'Bell-429' || resolvePersonnelUnit(q) === 'Bell-429')
+        );
+
+        // 1a) Üst sınır düzeltme (cur > target): doğrudan devir, olmazsa 3'lü faz takası (sb + tpFd <-> qFd)
+        for (const tp of allTasraF2) {
+          const target = getPersonTasraStandbyTarget(tp.id);
+          for (let iter = 0; iter < 20; iter++) {
+            const cur = countSbF2(tp.id);
+            if (cur <= target) break;
+            const excess = cur - target;
+            const mySbs = assignments
+              .filter(
+                a =>
+                  a.personnelId === tp.id &&
+                  a.type === 'GOREV' &&
+                  !a.isFixed &&
+                  a.locationId &&
+                  standbyLocationIds.has(a.locationId)
+              )
+              .sort((a, b) => {
+                const la = diffDaysInclusive(a.startDate, a.endDate);
+                const lb = diffDaysInclusive(b.startDate, b.endDate);
+                const aExact = la === excess ? 0 : la <= excess ? 1 : 2;
+                const bExact = lb === excess ? 0 : lb <= excess ? 1 : 2;
+                return aExact - bExact || Math.abs(la - excess) - Math.abs(lb - excess);
+              });
+            let trimmed = false;
+            // Direct handoff to free non-Taşra peer
+            for (const sbSnap of mySbs) {
+              const sbId = sbSnap.id;
+              const len = diffDaysInclusive(sbSnap.startDate, sbSnap.endDate);
+              if (cur - len < target && mySbs.some(x => diffDaysInclusive(x.startDate, x.endDate) <= excess)) {
+                continue;
+              }
+              const recipPool = nonTasraB429
+                .filter(
+                  q =>
+                    isFreeF2(q.id, sbSnap.startDate, sbSnap.endDate) &&
+                    !hasExcuseConflict(q.id, sbSnap.startDate, sbSnap.endDate) &&
+                    !violatesHealthNoOverlap(q.id, sbSnap.startDate, sbSnap.endDate, true, sbSnap.locationId)
+                )
+                .sort(
+                  (a, b) =>
+                    Number(dbyIdSet.has(a.id)) - Number(dbyIdSet.has(b.id)) ||
+                    countSbF2(a.id) - countSbF2(b.id)
+                );
+              for (const requireClean of [true, false]) {
+                for (const q of recipPool) {
+                  const liveSb = assignments.find(a => a.id === sbId);
+                  if (!liveSb || liveSb.personnelId !== tp.id) break;
+                  const snap = snapshotPersonAssignments(tp.id, q.id);
+                  liveSb.personnelId = q.id;
+                  rebuildFmiAndOccFor(tp.id);
+                  rebuildFmiAndOccFor(q.id);
+                  const okAmir = preservesMandatoryAmirliksOn(dateRange(sbSnap.startDate, sbSnap.endDate));
+                  const okClean = !requireClean || isPersonScheduleClean(q.id);
+                  if (okAmir && okClean) {
+                    trimmed = true;
+                    break;
+                  }
+                  restorePersonAssignments(tp.id, q.id, snap);
+                }
+                if (trimmed) break;
+              }
+              if (trimmed) break;
+            }
+            if (trimmed) continue;
+
+            // Phase-shift 3-way swap: tp (sb [s,e] + tpFd [e+1,e+14]) <-> q (qFd [s,s+13])
+            // (and mirror: tp (tpFd [s-14,s-1] + sb [s,e]) <-> q (qFd [s-7,e]))
+            const myFds = assignments.filter(
+              a =>
+                a.personnelId === tp.id &&
+                a.type === 'GOREV' &&
+                !a.isFixed &&
+                !(a.locationId && standbyLocationIds.has(a.locationId))
+            );
+            swapTrimLoop: for (const sbSnap of mySbs) {
+              const sbId = sbSnap.id;
+              const len = diffDaysInclusive(sbSnap.startDate, sbSnap.endDate);
+              if (len !== 7 || cur - len < target) continue;
+              const adjFds = myFds.filter(
+                fd => fd.startDate === addDays(sbSnap.endDate, 1) || fd.endDate === addDays(sbSnap.startDate, -1)
+              );
+              const qCandidates = [...nonTasraB429].sort(
+                (a, b) =>
+                  Number(dbyIdSet.has(a.id)) - Number(dbyIdSet.has(b.id)) ||
+                  countSbF2(a.id) - countSbF2(b.id)
+              );
+              for (const tpFdSnap of adjFds) {
+                const tpFdId = tpFdSnap.id;
+                const isAfter = tpFdSnap.startDate === addDays(sbSnap.endDate, 1);
+                const qStartTarget = isAfter ? sbSnap.startDate : addDays(sbSnap.startDate, -7);
+                const qEndTarget = isAfter ? addDays(sbSnap.startDate, 13) : sbSnap.endDate;
+                const checkDays = dateRange(
+                  minDateStr(sbSnap.startDate, minDateStr(tpFdSnap.startDate, qStartTarget)),
+                  maxDateStr(sbSnap.endDate, maxDateStr(tpFdSnap.endDate, qEndTarget))
+                );
+                for (const q of qCandidates) {
+                  const liveSb = assignments.find(a => a.id === sbId);
+                  const liveTpFd = assignments.find(a => a.id === tpFdId);
+                  const liveQFd = assignments.find(
+                    a =>
+                      a.personnelId === q.id &&
+                      a.type === 'GOREV' &&
+                      !a.isFixed &&
+                      !(a.locationId && standbyLocationIds.has(a.locationId)) &&
+                      a.startDate === qStartTarget &&
+                      a.endDate === qEndTarget
+                  );
+                  if (!liveSb || !liveTpFd || !liveQFd) continue;
+                  const tpFdLen = diffDaysInclusive(liveTpFd.startDate, liveTpFd.endDate);
+                  const qFdLen = diffDaysInclusive(liveQFd.startDate, liveQFd.endDate);
+                  if (Math.abs(tpFdLen - qFdLen) > 7) continue;
+                  const snap = snapshotPersonAssignments(tp.id, q.id);
+                  liveSb.personnelId = q.id;
+                  liveTpFd.personnelId = q.id;
+                  liveQFd.personnelId = tp.id;
+                  rebuildFmiAndOccFor(tp.id);
+                  rebuildFmiAndOccFor(q.id);
+                  const okExcuse =
+                    !hasExcuseConflict(tp.id, liveQFd.startDate, liveQFd.endDate) &&
+                    !hasExcuseConflict(q.id, liveSb.startDate, liveSb.endDate) &&
+                    !hasExcuseConflict(q.id, liveTpFd.startDate, liveTpFd.endDate);
+                  const okHealth =
+                    !violatesHealthNoOverlap(tp.id, liveQFd.startDate, liveQFd.endDate, false, liveQFd.locationId) &&
+                    !violatesHealthNoOverlap(q.id, liveSb.startDate, liveSb.endDate, true, liveSb.locationId) &&
+                    !violatesHealthNoOverlap(q.id, liveTpFd.startDate, liveTpFd.endDate, false, liveTpFd.locationId);
+                  const okHome =
+                    tasraHomeOkF2(liveTpFd.locationId, liveTpFd.startDate, liveTpFd.endDate) &&
+                    tasraHomeOkF2(liveQFd.locationId, liveQFd.startDate, liveQFd.endDate);
+                  const okClean = isPersonScheduleClean(tp.id) && isPersonScheduleClean(q.id);
+                  const okAmir = preservesMandatoryAmirliksOn(checkDays);
+                  if (okExcuse && okHealth && okHome && okClean && okAmir) {
+                    trimmed = true;
+                    break swapTrimLoop;
+                  }
+                  restorePersonAssignments(tp.id, q.id, snap);
+                }
+              }
+            }
+            if (!trimmed) break;
+          }
+        }
+
+        // 1b) Alt sınır düzeltme (cur < target): doğrudan al, olmazsa 3'lü faz takası veya fazla FD devri ile 7G bekleme alanı aç
+        for (const tp of allTasraF2) {
+          const target = getPersonTasraStandbyTarget(tp.id);
+          for (let iter = 0; iter < 24; iter++) {
+            const cur = countSbF2(tp.id);
+            if (cur >= target) break;
+            const deficit = target - cur;
+            const donorSbs = assignments
+              .filter(
+                a =>
+                  a.type === 'GOREV' &&
+                  !a.isFixed &&
+                  a.locationId &&
+                  standbyLocationIds.has(a.locationId) &&
+                  nonTasraB429.some(q => q.id === a.personnelId) &&
+                  diffDaysInclusive(a.startDate, a.endDate) <= deficit
+              )
+              .sort((a, b) => {
+                const la = diffDaysInclusive(a.startDate, a.endDate);
+                const lb = diffDaysInclusive(b.startDate, b.endDate);
+                if (la !== lb) return lb - la;
+                return (
+                  Number(dbyIdSet.has(b.personnelId)) - Number(dbyIdSet.has(a.personnelId)) ||
+                  countSbF2(b.personnelId) - countSbF2(a.personnelId)
+                );
+              });
+            let took = false;
+            // Try direct transfer (first non-adjacent, then adjacent if still under target)
+            for (const allowAdj of [false, true]) {
+              for (const sb of donorSbs) {
+                if (!allowAdj && hasAdjSbF2(tp.id, sb.startDate, sb.endDate)) continue;
+                if (!isFreeF2(tp.id, sb.startDate, sb.endDate)) continue;
+                if (hasExcuseConflict(tp.id, sb.startDate, sb.endDate)) continue;
+                if (violatesHealthNoOverlap(tp.id, sb.startDate, sb.endDate, true, sb.locationId)) continue;
+                const oldId = sb.personnelId;
+                const snap = snapshotPersonAssignments(oldId, tp.id);
+                sb.personnelId = tp.id;
+                rebuildFmiAndOccFor(oldId);
+                rebuildFmiAndOccFor(tp.id);
+                if (
+                  isPersonScheduleClean(tp.id) &&
+                  preservesMandatoryAmirliksOn(dateRange(sb.startDate, sb.endDate))
+                ) {
+                  took = true;
+                  break;
+                }
+                restorePersonAssignments(oldId, tp.id, snap);
+              }
+              if (took) break;
+            }
+            if (took) continue;
+
+            // Try freeing up a 7G window by handing off one >=7G FD shift from tp to a non-Taşra peer (then next iter grabs SB)
+            const myFds = assignments
+              .filter(
+                a =>
+                  a.personnelId === tp.id &&
+                  a.type === 'GOREV' &&
+                  !a.isFixed &&
+                  !(a.locationId && standbyLocationIds.has(a.locationId)) &&
+                  diffDaysInclusive(a.startDate, a.endDate) >= 7
+              )
+              .sort((a, b) => {
+                // Prefer shifting an FD that directly overlaps a donor SB week
+                const aOv = donorSbs.some(sb => sb.startDate >= a.startDate && sb.endDate <= a.endDate) ? 0 : 1;
+                const bOv = donorSbs.some(sb => sb.startDate >= b.startDate && sb.endDate <= b.endDate) ? 0 : 1;
+                return aOv - bOv || diffDaysInclusive(b.startDate, b.endDate) - diffDaysInclusive(a.startDate, a.endDate);
+              });
+            const fdRecips = [...nonTasraB429]
+              .filter(q => !dbyIdSet.has(q.id))
+              .sort((a, b) => countFieldF2(a.id) - countFieldF2(b.id));
+
+            // First try 3-way swap: donor (sb + qFd) <-> tp (tpFd) using live ID lookups
+            swapTakeLoop: for (const sbSnap of donorSbs) {
+              if (diffDaysInclusive(sbSnap.startDate, sbSnap.endDate) !== 7) continue;
+              const sbId = sbSnap.id;
+              const qId = sbSnap.personnelId;
+              const qFdSnaps = assignments.filter(
+                a =>
+                  a.personnelId === qId &&
+                  a.type === 'GOREV' &&
+                  !a.isFixed &&
+                  !(a.locationId && standbyLocationIds.has(a.locationId)) &&
+                  (a.startDate === addDays(sbSnap.endDate, 1) || a.endDate === addDays(sbSnap.startDate, -1))
+              );
+              for (const qFdSnap of qFdSnaps) {
+                const isAfter = qFdSnap.startDate === addDays(sbSnap.endDate, 1);
+                const tpStartTarget = isAfter ? sbSnap.startDate : addDays(sbSnap.startDate, -7);
+                const tpEndTarget = isAfter ? addDays(sbSnap.startDate, 13) : sbSnap.endDate;
+                const tpFdSnap = myFds.find(f => f.startDate === tpStartTarget && f.endDate === tpEndTarget);
+                if (!tpFdSnap) continue;
+                const qFdId = qFdSnap.id;
+                const tpFdId = tpFdSnap.id;
+                const liveSb = assignments.find(a => a.id === sbId);
+                const liveQFd = assignments.find(a => a.id === qFdId);
+                const liveTpFd = assignments.find(a => a.id === tpFdId);
+                if (!liveSb || !liveQFd || !liveTpFd) continue;
+                const checkDays = dateRange(
+                  minDateStr(liveSb.startDate, minDateStr(liveQFd.startDate, liveTpFd.startDate)),
+                  maxDateStr(liveSb.endDate, maxDateStr(liveQFd.endDate, liveTpFd.endDate))
+                );
+                const snap = snapshotPersonAssignments(qId, tp.id);
+                liveSb.personnelId = tp.id;
+                liveQFd.personnelId = tp.id;
+                liveTpFd.personnelId = qId;
+                rebuildFmiAndOccFor(qId);
+                rebuildFmiAndOccFor(tp.id);
+                const okExcuse =
+                  !hasExcuseConflict(tp.id, liveSb.startDate, liveSb.endDate) &&
+                  !hasExcuseConflict(tp.id, liveQFd.startDate, liveQFd.endDate) &&
+                  !hasExcuseConflict(qId, liveTpFd.startDate, liveTpFd.endDate);
+                const okHealth =
+                  !violatesHealthNoOverlap(tp.id, liveSb.startDate, liveSb.endDate, true, liveSb.locationId) &&
+                  !violatesHealthNoOverlap(tp.id, liveQFd.startDate, liveQFd.endDate, false, liveQFd.locationId) &&
+                  !violatesHealthNoOverlap(qId, liveTpFd.startDate, liveTpFd.endDate, false, liveTpFd.locationId);
+                const okHome =
+                  tasraHomeOkF2(liveQFd.locationId, liveQFd.startDate, liveQFd.endDate) &&
+                  tasraHomeOkF2(liveTpFd.locationId, liveTpFd.startDate, liveTpFd.endDate);
+                const okClean = isPersonScheduleClean(tp.id) && isPersonScheduleClean(qId);
+                const okAmir = preservesMandatoryAmirliksOn(checkDays);
+                if (okExcuse && okHealth && okHome && okClean && okAmir) {
+                  took = true;
+                  break swapTakeLoop;
+                }
+                restorePersonAssignments(qId, tp.id, snap);
+              }
+            }
+            if (took) continue;
+
+            // Next try: swap tp's FD (overlapping a donor SB) to a free non-Taşra peer so tp immediately takes that SB week
+            for (const sbSnap of donorSbs) {
+              const sbId = sbSnap.id;
+              const ovFdSnap = myFds.find(f => f.startDate <= sbSnap.endDate && f.endDate >= sbSnap.startDate);
+              if (!ovFdSnap) continue;
+              const ovFdId = ovFdSnap.id;
+              const winEnd = minDateStr(addDays(ovFdSnap.endDate, fmiDays), seasonEnd);
+              // Candidate 1: q is completely free during ovFd
+              for (const q of fdRecips) {
+                const liveSb = assignments.find(a => a.id === sbId);
+                const liveOvFd = assignments.find(a => a.id === ovFdId);
+                if (!liveSb || !liveOvFd) break;
+                const donorId = liveSb.personnelId;
+                if (q.id === donorId) continue;
+                if (!isFreeF2(q.id, liveOvFd.startDate, liveOvFd.endDate)) continue;
+                if (hasExcuseConflict(q.id, liveOvFd.startDate, liveOvFd.endDate)) continue;
+                if (violatesHealthNoOverlap(q.id, liveOvFd.startDate, liveOvFd.endDate, false, liveOvFd.locationId)) continue;
+                const snapTpQ = snapshotPersonAssignments(tp.id, q.id);
+                const snapDonor = assignments
+                  .filter(a => a.personnelId === donorId)
+                  .map(a => ({ ...a }));
+                liveOvFd.personnelId = q.id;
+                liveSb.personnelId = tp.id;
+                rebuildFmiAndOccFor(tp.id);
+                rebuildFmiAndOccFor(q.id);
+                rebuildFmiAndOccFor(donorId);
+                const okHome = tasraHomeOkF2(liveOvFd.locationId, liveOvFd.startDate, liveOvFd.endDate);
+                const okClean = isPersonScheduleClean(tp.id) && isPersonScheduleClean(q.id);
+                const okAmir = preservesMandatoryAmirliksOn(dateRange(liveOvFd.startDate, winEnd));
+                const okExc = !hasExcuseConflict(tp.id, liveSb.startDate, liveSb.endDate);
+                const okH = !violatesHealthNoOverlap(tp.id, liveSb.startDate, liveSb.endDate, true, liveSb.locationId);
+                if (okHome && okClean && okAmir && okExc && okH) {
+                  took = true;
+                  break;
+                }
+                // restore all 3
+                assignments.splice(
+                  0,
+                  assignments.length,
+                  ...assignments.filter(a => a.personnelId !== tp.id && a.personnelId !== q.id && a.personnelId !== donorId),
+                  ...snapTpQ,
+                  ...snapDonor
+                );
+                rebuildFmiAndOccFor(tp.id);
+                rebuildFmiAndOccFor(q.id);
+                rebuildFmiAndOccFor(donorId);
+              }
+              if (took) break;
+              // Candidate 2: direct 1:1 trade between tp (ovFd) and sb holder (sb) if ovFd covers sb and sb holder can take ovFd
+              const liveSb2 = assignments.find(a => a.id === sbId);
+              const liveOvFd2 = assignments.find(a => a.id === ovFdId);
+              if (!liveSb2 || !liveOvFd2) continue;
+              const dId = liveSb2.personnelId;
+              if (!dbyIdSet.has(dId) && !hasExcuseConflict(dId, liveOvFd2.startDate, liveOvFd2.endDate) && !violatesHealthNoOverlap(dId, liveOvFd2.startDate, liveOvFd2.endDate, false, liveOvFd2.locationId)) {
+                const snap = snapshotPersonAssignments(tp.id, dId);
+                liveOvFd2.personnelId = dId;
+                liveSb2.personnelId = tp.id;
+                rebuildFmiAndOccFor(tp.id);
+                rebuildFmiAndOccFor(dId);
+                const okHome = tasraHomeOkF2(liveOvFd2.locationId, liveOvFd2.startDate, liveOvFd2.endDate);
+                const okClean = isPersonScheduleClean(tp.id) && isPersonScheduleClean(dId);
+                const okAmir = preservesMandatoryAmirliksOn(dateRange(liveOvFd2.startDate, winEnd));
+                const okExc = !hasExcuseConflict(tp.id, liveSb2.startDate, liveSb2.endDate);
+                const okH = !violatesHealthNoOverlap(tp.id, liveSb2.startDate, liveSb2.endDate, true, liveSb2.locationId);
+                if (okHome && okClean && okAmir && okExc && okH) {
+                  took = true;
+                  break;
+                }
+                restorePersonAssignments(tp.id, dId, snap);
+              }
+            }
+            if (!took) break;
+          }
+        }
+      }
+
+      // 2) İkincil Sorumluluk / Birim Amirliği Dış Görev Eşitleme (DBY ve Taşra hariç, filodan bağımsız):
+      //    Farklı filolardaki (Bell-429, T-70) DBY dışı tüm ikincil sorumluluk sahiplerinin dış görev günlerini
+      //    (ör. 84G) birbirine eşitler; Bell-429 içinde katsayı sırasını (STD >= AMIR > DBY) korumak için
+      //    gerektiğinde hedefi Bell-429 Merkez ortalamasına kadar sınırlar.
+      if (personnelType === 'Pilot') {
+        const amirAll = personnel.filter(
+          p =>
+            !studentPilotIdSet.has(p.id) &&
+            !dbyIdSet.has(p.id) &&
+            !tasraIdSet.has(p.id) &&
+            isBirimAmiriOrSecondary(p)
+        );
+        const byUnit = new Map<string, { amirs: Personnel[]; stds: Personnel[] }>();
+        for (const p of personnel) {
+          if (studentPilotIdSet.has(p.id) || dbyIdSet.has(p.id) || tasraIdSet.has(p.id)) continue;
+          const u = department === 'TÜMÜ' ? resolvePersonnelUnit(p) : department;
+          if (!byUnit.has(u)) byUnit.set(u, { amirs: [], stds: [] });
+          const g = byUnit.get(u)!;
+          if (isBirimAmiriOrSecondary(p)) g.amirs.push(p);
+          else g.stds.push(p);
+        }
+
+        // Referans hedef: T-70 varsa T-70 ikincil sorumluluk ortalaması (7'nin katına yuvarlanmış, genelde 84G)
+        const t70Group = byUnit.get('T-70');
+        const refAmirs =
+          t70Group && t70Group.amirs.length > 0 ? t70Group.amirs : amirAll;
+        const globalTargetField =
+          refAmirs.length > 0
+            ? Math.round((refAmirs.reduce((s, p) => s + countFieldF2(p.id), 0) / refAmirs.length) / 7) * 7
+            : 84;
+
+        for (const [unitName, grp] of byUnit.entries()) {
+          if (grp.amirs.length === 0 || grp.stds.length === 0) continue;
+          const merkezAll = [...grp.amirs, ...grp.stds];
+          const merkezAvgField =
+            merkezAll.reduce((s, p) => s + countFieldF2(p.id), 0) / Math.max(1, merkezAll.length);
+          const isB429 = unitName === 'Bell-429';
+          // Bell-429'da STD < AMIR ters dönmemesi için hedefi Merkez ortalamasının 7'nin katı tabanıyla sınırla
+          const unitTargetField = isB429
+            ? Math.min(globalTargetField, Math.floor(merkezAvgField / 7) * 7)
+            : globalTargetField;
+
+          // 2a) Yüksek olan ikincil sorumludan (ör. MUSTAFA: 98, ERHAN/EMRAH: 91) STD havuza 7G/14G dış görev aktar
+          for (let iter = 0; iter < 30; iter++) {
+            const ranked = [...grp.amirs].sort((a, b) => countFieldF2(b.id) - countFieldF2(a.id));
+            const high = ranked[0];
+            const hField = countFieldF2(high.id);
+            if (hField <= unitTargetField) break;
+            const excess = hField - unitTargetField;
+            const myFds = assignments
+              .filter(
+                a =>
+                  a.personnelId === high.id &&
+                  a.type === 'GOREV' &&
+                  !a.isFixed &&
+                  !(a.locationId && standbyLocationIds.has(a.locationId)) &&
+                  diffDaysInclusive(a.startDate, a.endDate) <= excess
+              )
+              .sort((a, b) => diffDaysInclusive(b.startDate, b.endDate) - diffDaysInclusive(a.startDate, a.endDate));
+            const stdRecips = [...grp.stds].sort((a, b) => countFieldF2(a.id) - countFieldF2(b.id));
+            let moved = false;
+            outerDonateFd: for (const fd of myFds) {
+              const winEnd = minDateStr(addDays(fd.endDate, fmiDays), seasonEnd);
+              for (const q of stdRecips) {
+                if (countFieldF2(q.id) + diffDaysInclusive(fd.startDate, fd.endDate) < unitTargetField) continue;
+                if (!isFreeF2(q.id, fd.startDate, fd.endDate)) continue;
+                if (hasExcuseConflict(q.id, fd.startDate, fd.endDate)) continue;
+                if (violatesHealthNoOverlap(q.id, fd.startDate, fd.endDate, false, fd.locationId)) continue;
+                const snap = snapshotPersonAssignments(high.id, q.id);
+                fd.personnelId = q.id;
+                rebuildFmiAndOccFor(high.id);
+                rebuildFmiAndOccFor(q.id);
+                if (
+                  isPersonScheduleClean(q.id) &&
+                  preservesMandatoryAmirliksOn(dateRange(fd.startDate, winEnd))
+                ) {
+                  moved = true;
+                  break outerDonateFd;
+                }
+                restorePersonAssignments(high.id, q.id, snap);
+              }
+            }
+            if (!moved) {
+              // 7G partial split if excess === 7 and only 14G FDs exist
+              if (excess === 7) {
+                const fd14Snap = assignments.find(
+                  a =>
+                    a.personnelId === high.id &&
+                    a.type === 'GOREV' &&
+                    !a.isFixed &&
+                    !(a.locationId && standbyLocationIds.has(a.locationId)) &&
+                    diffDaysInclusive(a.startDate, a.endDate) === 14
+                );
+                if (fd14Snap) {
+                  const fd14Id = fd14Snap.id;
+                  const mid = addDays(fd14Snap.startDate, 6);
+                  const secondStart = addDays(fd14Snap.startDate, 7);
+                  for (const [partS, partE, keepS, keepE] of [
+                    [fd14Snap.startDate, mid, secondStart, fd14Snap.endDate],
+                    [secondStart, fd14Snap.endDate, fd14Snap.startDate, mid],
+                  ] as const) {
+                    for (const q of stdRecips) {
+                      const liveFd14 = assignments.find(a => a.id === fd14Id);
+                      if (!liveFd14 || liveFd14.personnelId !== high.id) break;
+                      if (!isFreeF2(q.id, partS, partE)) continue;
+                      if (hasExcuseConflict(q.id, partS, partE)) continue;
+                      if (violatesHealthNoOverlap(q.id, partS, partE, false, liveFd14.locationId)) continue;
+                      const snap = snapshotPersonAssignments(high.id, q.id);
+                      const splitPart: RosterAssignment = {
+                        ...liveFd14,
+                        id: crypto.randomUUID(),
+                        personnelId: q.id,
+                        startDate: partS,
+                        endDate: partE,
+                      };
+                      liveFd14.startDate = keepS;
+                      liveFd14.endDate = keepE;
+                      assignments.push(splitPart);
+                      rebuildFmiAndOccFor(high.id);
+                      rebuildFmiAndOccFor(q.id);
+                      if (
+                        isPersonScheduleClean(high.id) &&
+                        isPersonScheduleClean(q.id) &&
+                        preservesMandatoryAmirliksOn(dateRange(fd14Snap.startDate, minDateStr(addDays(partE, fmiDays), seasonEnd)))
+                      ) {
+                        moved = true;
+                        break;
+                      }
+                      restorePersonAssignments(high.id, q.id, snap);
+                    }
+                    if (moved) break;
+                  }
+                }
+              }
+            }
+            if (!moved) break;
+          }
+
+          // 2b) Düşük olan ikincil sorumluya (ör. Bell-429 70G -> 84G) STD havuzdan 7G/14G dış görev aktar
+          for (let iter = 0; iter < 30; iter++) {
+            const ranked = [...grp.amirs].sort((a, b) => countFieldF2(a.id) - countFieldF2(b.id));
+            const low = ranked[0];
+            const lField = countFieldF2(low.id);
+            if (lField >= unitTargetField) break;
+            const deficit = unitTargetField - lField;
+            const stdFds = assignments
+              .filter(
+                a =>
+                  a.type === 'GOREV' &&
+                  !a.isFixed &&
+                  !(a.locationId && standbyLocationIds.has(a.locationId)) &&
+                  grp.stds.some(s => s.id === a.personnelId) &&
+                  diffDaysInclusive(a.startDate, a.endDate) <= deficit
+              )
+              .sort((a, b) => countFieldF2(b.personnelId) - countFieldF2(a.personnelId));
+            let took = false;
+            for (const fd of stdFds) {
+              const oldId = fd.personnelId;
+              const fdLen = diffDaysInclusive(fd.startDate, fd.endDate);
+              if (countFieldF2(oldId) - fdLen < unitTargetField) continue;
+              if (hasExcuseConflict(low.id, fd.startDate, fd.endDate)) continue;
+              if (violatesHealthNoOverlap(low.id, fd.startDate, fd.endDate, false, fd.locationId)) continue;
+              const winEnd = minDateStr(addDays(fd.endDate, fmiDays), seasonEnd);
+              // Direct if free
+              if (isFreeF2(low.id, fd.startDate, fd.endDate)) {
+                const snap = snapshotPersonAssignments(oldId, low.id);
+                fd.personnelId = low.id;
+                rebuildFmiAndOccFor(oldId);
+                rebuildFmiAndOccFor(low.id);
+                if (
+                  isPersonScheduleClean(low.id) &&
+                  preservesMandatoryAmirliksOn(dateRange(fd.startDate, winEnd))
+                ) {
+                  took = true;
+                  break;
+                }
+                restorePersonAssignments(oldId, low.id, snap);
+              } else if (isB429) {
+                // If low is only blocked by own SB during fd, trade fd <-> low's overlapping SB
+                const ovSbs = assignments.filter(
+                  a =>
+                    a.personnelId === low.id &&
+                    a.type === 'GOREV' &&
+                    !a.isFixed &&
+                    a.locationId &&
+                    standbyLocationIds.has(a.locationId) &&
+                    a.startDate <= fd.endDate &&
+                    a.endDate >= fd.startDate
+                );
+                const otherBlocking = assignments.some(
+                  a =>
+                    a.personnelId === low.id &&
+                    a.startDate <= fd.endDate &&
+                    a.endDate >= fd.startDate &&
+                    !(a.type === 'GOREV' && a.locationId && standbyLocationIds.has(a.locationId))
+                );
+                if (!otherBlocking && ovSbs.length > 0 && !ovSbs.some(s => s.isFixed)) {
+                  const snap = snapshotPersonAssignments(oldId, low.id);
+                  fd.personnelId = low.id;
+                  for (const s of ovSbs) s.personnelId = oldId;
+                  rebuildFmiAndOccFor(oldId);
+                  rebuildFmiAndOccFor(low.id);
+                  const okClean = isPersonScheduleClean(low.id) && isPersonScheduleClean(oldId);
+                  const okAmir = preservesMandatoryAmirliksOn(dateRange(fd.startDate, winEnd));
+                  const okExc = ovSbs.every(s => !hasExcuseConflict(oldId, s.startDate, s.endDate));
+                  const okH = ovSbs.every(s => !violatesHealthNoOverlap(oldId, s.startDate, s.endDate, true, s.locationId));
+                  if (okClean && okAmir && okExc && okH) {
+                    took = true;
+                    break;
+                  }
+                  restorePersonAssignments(oldId, low.id, snap);
+                }
+              }
+            }
+            if (!took) break;
+          }
+        }
+      }
+
+      // 3) Taşra Dış Görev Yakınlığı Koruması (gap >= 21G ise home-city koruyarak dengeleme dene)
+      if (personnelType === 'Pilot' && (department === 'TÜMÜ' || department === 'Bell-429')) {
+        const tasraPilots = personnel.filter(p => !studentPilotIdSet.has(p.id) && tasraIdSet.has(p.id));
+        for (let iter = 0; iter < 15; iter++) {
+          if (tasraPilots.length < 2) break;
+          const ranked = [...tasraPilots].sort((a, b) => countFieldF2(a.id) - countFieldF2(b.id));
+          const lowT = ranked[0];
+          const highT = ranked[ranked.length - 1];
+          if (countFieldF2(highT.id) - countFieldF2(lowT.id) < 21) break;
+          const highDuties = assignments.filter(
+            a =>
+              a.personnelId === highT.id &&
+              a.type === 'GOREV' &&
+              !a.isFixed &&
+              !(a.locationId && standbyLocationIds.has(a.locationId)) &&
+              diffDaysInclusive(a.startDate, a.endDate) >= 7
+          );
+          let movedT = false;
+          for (const hd of highDuties) {
+            const winEnd = minDateStr(addDays(hd.endDate, fmiDays), seasonEnd);
+            if (!isFreeF2(lowT.id, hd.startDate, winEnd)) continue;
+            if (hasExcuseConflict(lowT.id, hd.startDate, winEnd)) continue;
+            if (violatesHealthNoOverlap(lowT.id, hd.startDate, winEnd, false, hd.locationId)) continue;
+            const snap = snapshotPersonAssignments(highT.id, lowT.id);
+            hd.personnelId = lowT.id;
+            rebuildFmiAndOccFor(highT.id);
+            rebuildFmiAndOccFor(lowT.id);
+            if (
+              tasraHomeOkF2(hd.locationId, hd.startDate, hd.endDate) &&
+              isPersonScheduleClean(lowT.id) &&
+              isPersonScheduleClean(highT.id) &&
+              preservesMandatoryAmirliksOn(dateRange(hd.startDate, winEnd))
+            ) {
+              movedT = true;
+              break;
+            }
+            restorePersonAssignments(highT.id, lowT.id, snap);
+          }
+          if (!movedT) break;
         }
       }
     }

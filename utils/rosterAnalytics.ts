@@ -10,13 +10,11 @@ import {
   AMIRLIK_LIST,
   B60AmirlikSupportDef,
   getB60AmirlikSupportEntries,
-  getLocationBaseDailyCount,
   getPersonExcuses,
   isBell429StandbyRegion,
   isBirimAmiriOrSecondary,
   isDaireBaskanYardimcisi,
   isPersonnelTasra,
-  resolveLocationFleetUnit,
   resolvePersonnelUnit,
   sortPersonnelMasterPool,
 } from '../constants/planningConfig';
@@ -189,7 +187,7 @@ export const detectPostFmiLeaveDates = (
 ): PostFmiLeaveResult => {
   const dateSet = new Set<string>();
   const periods: PostFmiLeavePeriod[] = [];
-  if (allDates.length === 0) {
+  if (allDates.length === 0 || personnelUnit === 'AT-802') {
     return { dateSet, periods, totalDays: 0 };
   }
 
@@ -248,77 +246,6 @@ export const detectPostFmiLeaveDates = (
     }
 
     i = m;
-  }
-
-  // Aralık ekleme (sayı düşürme) sonucu rahatlayan günlerdeki Ankara Mesai boşluklarını
-  // takvim/grid üzerinde doğrudan yeşil dolgulu "Tahmini Yıllık İzin" (İZİN) olarak işaretle.
-  const reducedRanges: Array<{ startDate: string; endDate: string }> = [];
-  for (const loc of locations) {
-    if (!loc.seasonalOverrides || loc.seasonalOverrides.length === 0) continue;
-    if (personnelUnit) {
-      const locUnit = resolveLocationFleetUnit(loc);
-      if (locUnit && locUnit !== personnelUnit) continue;
-    }
-    const baseCount = getLocationBaseDailyCount(loc);
-    for (const ov of loc.seasonalOverrides) {
-      if (
-        ov.startDate &&
-        ov.endDate &&
-        ov.startDate <= ov.endDate &&
-        typeof ov.count === 'number' &&
-        ov.count < baseCount
-      ) {
-        reducedRanges.push({ startDate: ov.startDate, endDate: ov.endDate });
-      }
-    }
-  }
-
-  if (reducedRanges.length > 0) {
-    const isReducedDate = (dt: string) =>
-      reducedRanges.some(r => dt >= r.startDate && dt <= r.endDate);
-
-    let rIdx = 0;
-    while (rIdx < sortedDates.length) {
-      const dt = sortedDates[rIdx];
-      const kind = dayMap.get(dt)?.kind || 'MESAI';
-      if (
-        kind !== 'MESAI' ||
-        !isReducedDate(dt) ||
-        dateSet.has(dt) ||
-        (excuseDates && excuseDates.has(dt))
-      ) {
-        rIdx += 1;
-        continue;
-      }
-      const run: string[] = [dt];
-      dateSet.add(dt);
-      let nextIdx = rIdx + 1;
-      while (nextIdx < sortedDates.length) {
-        const nd = sortedDates[nextIdx];
-        const nk = dayMap.get(nd)?.kind || 'MESAI';
-        if (
-          !isNextDayUtc(sortedDates[nextIdx - 1], nd) ||
-          nk !== 'MESAI' ||
-          !isReducedDate(nd) ||
-          dateSet.has(nd) ||
-          (excuseDates && excuseDates.has(nd))
-        ) {
-          break;
-        }
-        run.push(nd);
-        dateSet.add(nd);
-        nextIdx += 1;
-      }
-      periods.push({
-        startDate: run[0],
-        endDate: run[run.length - 1],
-        days: run.length,
-        dates: run,
-      });
-      rIdx = nextIdx;
-    }
-
-    periods.sort((a, b) => a.startDate.localeCompare(b.startDate));
   }
 
   return {

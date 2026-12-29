@@ -96,7 +96,10 @@ export const downloadStatisticsReportHtml = ({
   const enriched: EnrichedStat[] = personnelStats.map(p => {
     const excuseDateSet = excuseDatesByPerson.get(p.id) || new Set<string>();
     const resolvedUnit = p.unit || resolvePersonnelUnit({ id: p.id, fullName: p.fullName });
-    const postFmiDateSet = p.plannedLeaveDates
+    const isAt802 = resolvedUnit === 'AT-802';
+    const postFmiDateSet = isAt802
+      ? new Set<string>()
+      : p.plannedLeaveDates
       ? new Set(p.plannedLeaveDates)
       : detectPostFmiLeaveDates(
           p.id,
@@ -107,15 +110,31 @@ export const downloadStatisticsReportHtml = ({
           resolvedUnit
         ).dateSet;
     const hasPreSplit = typeof p.plannedLeaveDays === 'number';
-    const plannedLeaveDaysVal = hasPreSplit
+    const grossAnk = Math.max(
+      0,
+      totalSeasonDays -
+        p.dutyDays -
+        p.supportDutyDays -
+        p.fmiDays -
+        (hasStandbyLocations ? p.ankaraStandbyDays : 0)
+    );
+    const plannedLeaveDaysVal = isAt802
+      ? grossAnk
+      : hasPreSplit
       ? p.plannedLeaveDays!
       : Math.min(p.ankaraDays, postFmiDateSet.size);
-    const netAnkaraDaysVal = hasPreSplit
+    const netAnkaraDaysVal = isAt802
+      ? grossAnk
+      : hasPreSplit
       ? p.ankaraDays
       : Math.max(0, p.ankaraDays - plannedLeaveDaysVal);
+    const totalDaysVal = isAt802
+      ? p.dutyDays + p.supportDutyDays + p.ankaraStandbyDays + p.fmiDays + netAnkaraDaysVal
+      : p.totalDays;
     return {
       ...p,
-      resolvedUnit: p.unit || resolvePersonnelUnit({ id: p.id, fullName: p.fullName }),
+      resolvedUnit,
+      totalDays: totalDaysVal,
       plannedLeaveDaysVal,
       netAnkaraDaysVal,
       postFmiDateSet,
@@ -242,7 +261,7 @@ export const downloadStatisticsReportHtml = ({
           ? [{ val: p.ankaraStandbyDays, color: '#d97706', label: standbyBarLabel }]
           : []),
         { val: p.fmiDays, color: '#9333ea', label: 'FMI Dinlenme' },
-        { val: p.plannedLeaveDaysVal, color: '#10b981', label: 'Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması)' },
+        { val: p.plannedLeaveDaysVal, color: '#10b981', label: 'Tahmini Yıllık İzin (FMİ Sonrası)' },
         { val: p.netAnkaraDaysVal, color: '#0ea5e9', label: ankaraLabel },
       ];
       const titlePrefix = isAllUnits ? `${p.resolvedUnit} · ` : '';
@@ -449,7 +468,7 @@ export const downloadStatisticsReportHtml = ({
                         return `<td class="gcell gmaz" title="Mazeret / İzinli (${dt})">MAZ</td>`;
                       }
                       if (p.postFmiDateSet.has(dt)) {
-                        return `<td class="gcell gizin" title="Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması) (${dt})">İZİN</td>`;
+                        return `<td class="gcell gizin" title="Tahmini Yıllık İzin (FMİ Sonrası) (${dt})">İZİN</td>`;
                       }
                       return `<td class="gcell ${isWk ? 'gwk' : 'gank'}">·</td>`;
                     }
@@ -481,14 +500,31 @@ export const downloadStatisticsReportHtml = ({
               })
               .join('');
 
+            const isAt802Slice =
+              slice.unitLabel === 'AT-802' || (!isAllUnits && department === 'AT-802');
+            const at802NoteText =
+              'AT802 personellerinin Ankara mesaideki alanları tahmini izne dönüştürülebilir sayı olarak değerlendirilebilir.';
             const gridCardTitle = isAllUnits
-              ? `Sayfa 4 · ${escapeHtml(slice.unitLabel)} · Program Takvimi (Günlük Grid · ${slice.rows.length} Personel) — İZİN: Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması) · ·: ${escapeHtml(ankaraLabel)}`
-              : `Sayfa 4 · Program Takvimi (Günlük Grid) — İZİN: Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması) · ·: ${escapeHtml(ankaraLabel)}`;
+              ? `Sayfa 4 · ${escapeHtml(slice.unitLabel)} · Program Takvimi (Günlük Grid · ${slice.rows.length} Personel) — ${
+                  isAt802Slice
+                    ? 'Tahmini İzin: Ankara Mesaide kalan toplam gün sayısı'
+                    : 'İZİN: Tahmini Yıllık İzin (FMİ Sonrası)'
+                } · ·: ${escapeHtml(ankaraLabel)}`
+              : `Sayfa 4 · Program Takvimi (Günlük Grid) — ${
+                  isAt802Slice
+                    ? 'Tahmini İzin: Ankara Mesaide kalan toplam gün sayısı'
+                    : 'İZİN: Tahmini Yıllık İzin (FMİ Sonrası)'
+                } · ·: ${escapeHtml(ankaraLabel)}`;
 
             return `
-  <div class="card">
+  <div class="card" style="position:relative;">
     <div class="card-head">${gridCardTitle}</div>
-    <div class="scroll">
+    <div class="scroll" style="position:relative;">
+      ${
+        isAt802Slice
+          ? `<div style="position:absolute;inset:0;pointer-events:none;z-index:5;display:flex;align-items:center;justify-content:center;overflow:hidden;"><span style="transform:rotate(-12deg);color:rgba(6,95,70,0.14);font-size:16px;font-weight:700;text-align:center;max-width:640px;">${escapeHtml(at802NoteText)}</span></div>`
+          : ''
+      }
       <table>
         <thead>
           <tr>
@@ -524,6 +560,11 @@ export const downloadStatisticsReportHtml = ({
         </tfoot>
       </table>
     </div>
+    ${
+      isAt802Slice
+        ? `<div style="padding:10px 16px;background:#ecfdf5;border-top:1px solid #a7f3d0;color:#065f46;font-size:12px;font-style:italic;"><strong>Not:</strong> ${escapeHtml(at802NoteText)}</div>`
+        : ''
+    }
   </div>`;
           })
           .join('')
@@ -867,7 +908,7 @@ export const downloadStatisticsReportHtml = ({
       ${hasSupportDuties ? `<span class="legend-item"><span class="dot" style="background:#0891b2"></span>${escapeHtml(supportBarLabel)}</span>` : ''}
       ${hasStandbyLocations ? `<span class="legend-item"><span class="dot" style="background:#d97706"></span>${escapeHtml(standbyBarLabel)}</span>` : ''}
       <span class="legend-item"><span class="dot" style="background:#9333ea"></span>FMI Dinlenme</span>
-      <span class="legend-item"><span class="dot" style="background:#10b981"></span>Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması)</span>
+      <span class="legend-item"><span class="dot" style="background:#10b981"></span>Tahmini Yıllık İzin (FMİ Sonrası)</span>
       <span class="legend-item"><span class="dot" style="background:#0ea5e9"></span>${escapeHtml(ankaraLabel)}</span>
     </div>
     ${isAllUnits ? `

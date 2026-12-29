@@ -560,7 +560,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
         const label = excuseReason
           ? `Mazeret (${excuseReason})`
           : isPostFmiLeave
-          ? 'Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması)'
+          ? 'Tahmini Yıllık İzin (FMİ Sonrası)'
           : `${status.label}${status.isFixed ? ' (Sabit)' : ''}`;
         row += `;"${label}"`;
       });
@@ -865,7 +865,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
             </div>
             <div className="flex items-center gap-1.5">
               <span className="inline-block w-3 h-3 rounded-sm border bg-emerald-100 border-emerald-400" />
-              <span className="font-medium text-emerald-800">Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması)</span>
+              <span className="font-medium text-emerald-800">Tahmini Yıllık İzin (FMİ Sonrası)</span>
             </div>
             <div className="flex items-center gap-1.5">
               <Pin className="w-3 h-3 text-sky-600" />
@@ -888,9 +888,21 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
 
           <div
             id="schedule-container"
-            className="bg-white rounded-xl border border-slate-200 overflow-hidden print:border-0"
+            className="relative bg-white rounded-xl border border-slate-200 overflow-hidden print:border-0"
           >
-            <div className="overflow-auto max-h-[580px] print-full-width">
+            {(department === 'AT-802' ||
+              scopeFilter === 'AT-802' ||
+              displayedPersonnel.some(p => resolvePersonnelUnit(p) === 'AT-802')) && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none select-none absolute inset-0 z-10 flex items-center justify-center overflow-hidden"
+              >
+                <span className="-rotate-12 text-center text-sm sm:text-base font-bold tracking-wide text-emerald-800/15 px-8 max-w-2xl leading-snug">
+                  AT802 personellerinin Ankara mesaideki alanları tahmini izne dönüştürülebilir sayı olarak değerlendirilebilir.
+                </span>
+              </div>
+            )}
+            <div className="relative overflow-auto max-h-[580px] print-full-width">
               <table className="w-full text-sm border-collapse">
                 <thead className="sticky top-0 z-20">
                   <tr>
@@ -1046,7 +1058,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                         const isSelected = selectedSwapId && status.id === selectedSwapId;
                         const canClick = isSwapMode;
                         const baseLabel = isPostFmiLeave
-                          ? 'Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması)'
+                          ? 'Tahmini Yıllık İzin (FMİ Sonrası)'
                           : status.label;
 
                         return (
@@ -1149,6 +1161,13 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                 )}
               </table>
             </div>
+            {(department === 'AT-802' ||
+              scopeFilter === 'AT-802' ||
+              displayedPersonnel.some(p => resolvePersonnelUnit(p) === 'AT-802')) && (
+              <div className="px-4 py-2.5 bg-emerald-50 border-t border-emerald-200 text-xs font-medium text-emerald-900 italic">
+                <strong>Not:</strong> AT802 personellerinin Ankara mesaideki alanları tahmini izne dönüştürülebilir sayı olarak değerlendirilebilir.
+              </div>
+            )}
             {renderBottomScopeTabs()}
           </div>
         </>
