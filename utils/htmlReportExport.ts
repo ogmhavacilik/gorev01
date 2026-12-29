@@ -96,10 +96,7 @@ export const downloadStatisticsReportHtml = ({
   const enriched: EnrichedStat[] = personnelStats.map(p => {
     const excuseDateSet = excuseDatesByPerson.get(p.id) || new Set<string>();
     const resolvedUnit = p.unit || resolvePersonnelUnit({ id: p.id, fullName: p.fullName });
-    const isAt802 = resolvedUnit === 'AT-802';
-    const postFmiDateSet = isAt802
-      ? new Set<string>()
-      : p.plannedLeaveDates
+    const postFmiDateSet = p.plannedLeaveDates
       ? new Set(p.plannedLeaveDates)
       : detectPostFmiLeaveDates(
           p.id,
@@ -110,27 +107,13 @@ export const downloadStatisticsReportHtml = ({
           resolvedUnit
         ).dateSet;
     const hasPreSplit = typeof p.plannedLeaveDays === 'number';
-    const grossAnk = Math.max(
-      0,
-      totalSeasonDays -
-        p.dutyDays -
-        p.supportDutyDays -
-        p.fmiDays -
-        (hasStandbyLocations ? p.ankaraStandbyDays : 0)
-    );
-    const plannedLeaveDaysVal = isAt802
-      ? grossAnk
-      : hasPreSplit
+    const plannedLeaveDaysVal = hasPreSplit
       ? p.plannedLeaveDays!
       : Math.min(p.ankaraDays, postFmiDateSet.size);
-    const netAnkaraDaysVal = isAt802
-      ? grossAnk
-      : hasPreSplit
+    const netAnkaraDaysVal = hasPreSplit
       ? p.ankaraDays
       : Math.max(0, p.ankaraDays - plannedLeaveDaysVal);
-    const totalDaysVal = isAt802
-      ? p.dutyDays + p.supportDutyDays + p.ankaraStandbyDays + p.fmiDays + netAnkaraDaysVal
-      : p.totalDays;
+    const totalDaysVal = p.totalDays;
     return {
       ...p,
       resolvedUnit,
@@ -505,16 +488,8 @@ export const downloadStatisticsReportHtml = ({
             const at802NoteText =
               'AT802 personellerinin Ankara mesaideki alanları tahmini izne dönüştürülebilir sayı olarak değerlendirilebilir.';
             const gridCardTitle = isAllUnits
-              ? `Sayfa 4 · ${escapeHtml(slice.unitLabel)} · Program Takvimi (Günlük Grid · ${slice.rows.length} Personel) — ${
-                  isAt802Slice
-                    ? 'Tahmini İzin: Ankara Mesaide kalan toplam gün sayısı'
-                    : 'İZİN: Tahmini Yıllık İzin (FMİ Sonrası)'
-                } · ·: ${escapeHtml(ankaraLabel)}`
-              : `Sayfa 4 · Program Takvimi (Günlük Grid) — ${
-                  isAt802Slice
-                    ? 'Tahmini İzin: Ankara Mesaide kalan toplam gün sayısı'
-                    : 'İZİN: Tahmini Yıllık İzin (FMİ Sonrası)'
-                } · ·: ${escapeHtml(ankaraLabel)}`;
+              ? `Sayfa 4 · ${escapeHtml(slice.unitLabel)} · Program Takvimi (Günlük Grid · ${slice.rows.length} Personel) — İZİN: Tahmini Yıllık İzin (FMİ Sonrası) · ·: ${escapeHtml(ankaraLabel)}`
+              : `Sayfa 4 · Program Takvimi (Günlük Grid) — İZİN: Tahmini Yıllık İzin (FMİ Sonrası) · ·: ${escapeHtml(ankaraLabel)}`;
 
             return `
   <div class="card" style="position:relative;">

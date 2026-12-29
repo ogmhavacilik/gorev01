@@ -258,8 +258,22 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
     const map = new Map<string, number>();
     if (conditions.autoDetectLeaveWeeks === false) return map;
     personnel.forEach(p => {
-      const wks = detectAnkaraMesaiLeavePeriods(p.id, assignments, locations, allDates, 2);
-      if (wks.length > 0) map.set(p.id, wks.length);
+      const pUnit = resolvePersonnelUnit(p);
+      if (pUnit === 'AT-802') {
+        const pExcuseDates = new Set(getPersonExcuses(p).map(exc => exc.date));
+        const res = detectPostFmiLeaveDates(
+          p.id,
+          assignments,
+          locations,
+          allDates,
+          pExcuseDates,
+          pUnit
+        );
+        if (res.periods.length > 0) map.set(p.id, res.periods.length);
+      } else {
+        const wks = detectAnkaraMesaiLeavePeriods(p.id, assignments, locations, allDates, 2);
+        if (wks.length > 0) map.set(p.id, wks.length);
+      }
     });
     return map;
   }, [personnel, assignments, locations, allDates, conditions.autoDetectLeaveWeeks]);

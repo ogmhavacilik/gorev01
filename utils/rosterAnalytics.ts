@@ -183,11 +183,11 @@ export const detectPostFmiLeaveDates = (
   locations: Location[],
   allDates: string[],
   excuseDates?: Set<string>,
-  personnelUnit?: string
+  _personnelUnit?: string
 ): PostFmiLeaveResult => {
   const dateSet = new Set<string>();
   const periods: PostFmiLeavePeriod[] = [];
-  if (allDates.length === 0 || personnelUnit === 'AT-802') {
+  if (allDates.length === 0) {
     return { dateSet, periods, totalDays: 0 };
   }
 

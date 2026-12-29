@@ -651,11 +651,8 @@ export const buildStatisticsWorkbookBuffer = async ({
     const isTasra =
       (department === 'Bell-429' || resolvedUnit === 'Bell-429') &&
       (rp ? isPersonnelTasra(rp) : isBell429TasraPerson({ fullName: p.fullName }));
-    const isAt802 = resolvedUnit === 'AT-802';
     const excuseSet = new Set(rp ? getPersonExcuses(rp).map(e => e.date) : []);
-    const postFmiDateSet = isAt802
-      ? new Set<string>()
-      : p.plannedLeaveDates
+    const postFmiDateSet = p.plannedLeaveDates
       ? new Set(p.plannedLeaveDates)
       : detectPostFmiLeaveDates(
           p.id,
@@ -666,27 +663,13 @@ export const buildStatisticsWorkbookBuffer = async ({
           resolvedUnit
         ).dateSet;
     const hasExplicitSplit = typeof p.plannedLeaveDays === 'number';
-    const grossAnkaraFromFields = Math.max(
-      0,
-      totalSeasonDays -
-        p.dutyDays -
-        p.supportDutyDays -
-        p.fmiDays -
-        (hasStandbyLocations ? p.ankaraStandbyDays : 0)
-    );
-    const plannedLeaveDays = isAt802
-      ? grossAnkaraFromFields
-      : hasExplicitSplit
+    const plannedLeaveDays = hasExplicitSplit
       ? p.plannedLeaveDays!
       : postFmiDateSet.size;
-    const netAnkaraDays = isAt802
-      ? grossAnkaraFromFields
-      : hasExplicitSplit
+    const netAnkaraDays = hasExplicitSplit
       ? p.ankaraDays
       : Math.max(0, p.ankaraDays - plannedLeaveDays);
-    const effectiveTotalDays = isAt802
-      ? p.dutyDays + p.supportDutyDays + p.ankaraStandbyDays + p.fmiDays + netAnkaraDays
-      : p.totalDays;
+    const effectiveTotalDays = p.totalDays;
     return {
       ...p,
       ankaraDays: netAnkaraDays,
@@ -1075,7 +1058,7 @@ export const buildStatisticsWorkbookBuffer = async ({
           ? [`${colIndexToLetter(standbyDaysColIdx)}${rNum}`]
           : []),
         `${colIndexToLetter(fmiDaysColIdx)}${rNum}`,
-        ...(agg.unit === 'AT-802' ? [] : [`${colIndexToLetter(plannedLeaveDaysColIdx)}${rNum}`]),
+        `${colIndexToLetter(plannedLeaveDaysColIdx)}${rNum}`,
         `${colIndexToLetter(ankaraDaysColIdx)}${rNum}`,
       ];
       if (isSummary) {
@@ -1220,7 +1203,7 @@ export const buildStatisticsWorkbookBuffer = async ({
       const lastColLet1 = colIndexToLetter(totalCols1 - 1);
       ws1.mergeCells(`A${atNoteRowNum}:${lastColLet1}${atNoteRowNum}`);
       const ac = ws1.getCell(`A${atNoteRowNum}`);
-      ac.value = `Not (AT-802): ${AT802_MESAI_LEAVE_NOTE} Tahmini Yıllık İzin sütununda Ankara Mesaide kalan toplam gün sayısı gösterilir (Toplam Gün hesabında çift sayılmaz).`;
+      ac.value = `Not (AT-802): ${AT802_MESAI_LEAVE_NOTE}`;
       ac.font = { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF065F46' } };
       ac.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFECFDF5' } };
       ac.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
@@ -1503,7 +1486,7 @@ export const buildStatisticsWorkbookBuffer = async ({
           ? [`${colIndexToLetter(standbyDaysColIdx)}${rNum}`]
           : []),
         `${colIndexToLetter(fmiDaysColIdx)}${rNum}`,
-        ...(department === 'AT-802' ? [] : [`${colIndexToLetter(plannedLeaveDaysColIdx)}${rNum}`]),
+        `${colIndexToLetter(plannedLeaveDaysColIdx)}${rNum}`,
         `${colIndexToLetter(ankaraDaysColIdx)}${rNum}`,
       ];
       vals.push({ formula: dayFormulaParts.join('+'), result: d.totalDays });
@@ -2514,13 +2497,9 @@ export const buildStatisticsWorkbookBuffer = async ({
 
     const plannedLeaveColIdx4 = sumColCursor++;
     const plannedLeaveColLetter4 = colIndexToLetter(plannedLeaveColIdx4);
-    if (!isAt802Sheet) {
-      grandTotalDaySourceCols.push(plannedLeaveColLetter4);
-    }
+    grandTotalDaySourceCols.push(plannedLeaveColLetter4);
     summaryGroups.push({
-      title: isAt802Sheet
-        ? 'Tahmini Yıllık İzin (= Ankara Mesai)'
-        : 'Tahmini Yıllık İzin (FMİ Sonrası)',
+      title: 'Tahmini Yıllık İzin (FMİ Sonrası)',
       bg: 'FFD1FAE5',
       subBg: 'FFD1FAE5',
       fg: 'FF065F46',
@@ -2528,7 +2507,7 @@ export const buildStatisticsWorkbookBuffer = async ({
       columns: [
         {
           subHeader: 'Gün',
-          width: isAt802Sheet ? 22 : 19,
+          width: 19,
           kind: 'PLANNED_LEAVE_DAYS',
           colIdx: plannedLeaveColIdx4,
           colLetter: plannedLeaveColLetter4,
@@ -2593,9 +2572,7 @@ export const buildStatisticsWorkbookBuffer = async ({
       ...(unitHasStandby ? ['AB1/AB2: Ankara Bekleme'] : []),
       ...(unitHasSupport ? [`* : ${supportBarLabel}`] : []),
       'FMI: Dinlenme',
-      isAt802Sheet
-        ? 'Tahmini İzin: Ankara Mesaide kalan toplam gün sayısı'
-        : 'İZİN: Tahmini Yıllık İzin (FMİ Sonrası)',
+      'İZİN: Tahmini Yıllık İzin (FMİ Sonrası)',
       `· : ${ankaraLabel}`,
       'Sağ Tablo: EĞERSAY (COUNTIF) & TOPLA (SUM) Formüllüdür',
     ];
@@ -2874,14 +2851,14 @@ export const buildStatisticsWorkbookBuffer = async ({
       const ab2Count = codeCounts.get('AB2') || 0;
       const fmiCount = codeCounts.get('FMI') || 0;
       const ankaraCount = codeCounts.get('·') || 0;
-      const plannedLeaveCount = isAt802Sheet ? ankaraCount : codeCounts.get('İZİN') || 0;
+      const plannedLeaveCount = codeCounts.get('İZİN') || 0;
       const ankaraCountVal = ankaraCount;
       const grandTotalFromGrid =
         totalFieldDaysFromGrid +
         (unitHasSupport ? supportCount : 0) +
         (unitHasStandby ? ab1Count + ab2Count : 0) +
         fmiCount +
-        (isAt802Sheet ? 0 : plannedLeaveCount) +
+        plannedLeaveCount +
         ankaraCountVal;
 
       summaryGroups.forEach(group => {
@@ -2964,9 +2941,7 @@ export const buildStatisticsWorkbookBuffer = async ({
               break;
             }
             case 'PLANNED_LEAVE_DAYS': {
-              formula = isAt802Sheet
-                ? `COUNTIF(${rangeRef},"·")`
-                : `COUNTIF(${rangeRef},"İZİN")`;
+              formula = `COUNTIF(${rangeRef},"İZİN")`;
               result = plannedLeaveCount;
               break;
             }
@@ -4275,24 +4250,21 @@ export const buildExportStatisticsParams = ({
     );
     const fmiDays = fmiAssignments.reduce((acc, c) => acc + getDaysDiff(c.startDate, c.endDate), 0);
     const pUnit = resolvePersonnelUnit(p);
-    const isAt802 = pUnit === 'AT-802';
     const excuseSet = new Set(getPersonExcuses(p).map(e => e.date));
-    const postFmi = isAt802
-      ? { dateSet: new Set<string>(), periods: [], totalDays: 0 }
-      : detectPostFmiLeaveDates(
-          p.id,
-          personAssignments,
-          locations,
-          allSeasonDates,
-          excuseSet,
-          pUnit
-        );
+    const postFmi = detectPostFmiLeaveDates(
+      p.id,
+      personAssignments,
+      locations,
+      allSeasonDates,
+      excuseSet,
+      pUnit
+    );
     const grossAnkaraDays = Math.max(
       0,
       totalSeasonDays - dutyDays - supportDutyDays - fmiDays - (hasStandbyLocations ? ankaraStandbyDays : 0)
     );
-    const plannedLeaveDays = isAt802 ? grossAnkaraDays : Math.min(grossAnkaraDays, postFmi.totalDays);
-    const ankaraDays = isAt802 ? grossAnkaraDays : Math.max(0, grossAnkaraDays - plannedLeaveDays);
+    const plannedLeaveDays = Math.min(grossAnkaraDays, postFmi.totalDays);
+    const ankaraDays = Math.max(0, grossAnkaraDays - plannedLeaveDays);
 
     return {
       id: p.id,
@@ -4311,9 +4283,7 @@ export const buildExportStatisticsParams = ({
       plannedLeaveDays,
       plannedLeaveDates: Array.from(postFmi.dateSet),
       ankaraDays,
-      totalDays: isAt802
-        ? dutyDays + supportDutyDays + ankaraDays + fmiDays + ankaraStandbyDays
-        : dutyDays + supportDutyDays + plannedLeaveDays + ankaraDays + fmiDays + ankaraStandbyDays,
+      totalDays: dutyDays + supportDutyDays + plannedLeaveDays + ankaraDays + fmiDays + ankaraStandbyDays,
       assignments: personAssignments,
     };
   });

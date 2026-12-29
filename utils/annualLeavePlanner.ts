@@ -1,5 +1,6 @@
 import { FleetDepartment, Location, Personnel, RosterAssignment } from '../types';
 import {
+  getPersonExcuses,
   resolvePersonnelUnit,
   sortPersonnelMasterPool,
 } from '../constants/planningConfig';
@@ -9,6 +10,7 @@ import {
   buildPersonDayStatusMap,
   DayStatusKind,
   detectAnkaraMesaiLeavePeriods,
+  detectPostFmiLeaveDates,
 } from './rosterAnalytics';
 
 export interface EstimatedLeavePeriod {
@@ -127,14 +129,35 @@ export const buildAnnualLeavePlans = ({
       : [];
 
     // Görev, Ankara Bekleme ve FMİ haricindeki tüm kesintisiz Ankara mesai boşlukları (2, 3, 4, 5, 6, 7+ gün)
-    // (Koşul 2'deki taşra personelinin 2×7G = 14G Ankara mesai haftaları dahil)
-    const autoWeeks: AutoLeaveWeek[] = detectAnkaraMesaiLeavePeriods(
-      p.id,
-      assignments,
-      locations,
-      allDates,
-      2
-    );
+    // (AT-802 için yalnızca aradaki 2-3 günlük FMİ sonrası köprü günleri izin sayılır;
+    // aralık daraltmasıyla rahatlatılan diğer günler Ankara mesai olarak kalır.)
+    const pUnit = resolvePersonnelUnit(p);
+    const autoWeeks: AutoLeaveWeek[] =
+      pUnit === 'AT-802'
+        ? detectPostFmiLeaveDates(
+            p.id,
+            assignments,
+            locations,
+            allDates,
+            new Set(getPersonExcuses(p).map(exc => exc.date)),
+            pUnit
+          ).periods.map((per, idx) => ({
+            weekStart: per.startDate,
+            weekEnd: per.endDate,
+            weekIndex: idx + 1,
+            mesaiDaysCount: per.days,
+            maxConsecutiveMesai: per.days,
+            dates: [...per.dates],
+            mesaiDates: [...per.dates],
+            label: 'Tahmini Yıllık İzin (FMİ Sonrası)',
+          }))
+        : detectAnkaraMesaiLeavePeriods(
+            p.id,
+            assignments,
+            locations,
+            allDates,
+            2
+          );
 
     const estimatedLeavePeriods: EstimatedLeavePeriod[] = autoWeeks.map((wk, idx) => {
       let amirlikConflictDays = 0;

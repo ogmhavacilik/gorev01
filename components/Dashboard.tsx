@@ -274,7 +274,6 @@ const Dashboard: React.FC<DashboardProps> = ({
           (hasStandbyLocations ? ankaraStandbyDays : 0)
       );
       const pUnit = resolvePersonnelUnit(p);
-      const isAt802 = pUnit === 'AT-802';
       const postFmiLeave = detectPostFmiLeaveDates(
         p.id,
         personAssignments,
@@ -283,12 +282,8 @@ const Dashboard: React.FC<DashboardProps> = ({
         excuseDates,
         pUnit
       );
-      const plannedLeaveDays = isAt802
-        ? grossAnkaraDays
-        : Math.min(grossAnkaraDays, postFmiLeave.totalDays);
-      const ankaraDays = isAt802
-        ? grossAnkaraDays
-        : Math.max(0, grossAnkaraDays - plannedLeaveDays);
+      const plannedLeaveDays = Math.min(grossAnkaraDays, postFmiLeave.totalDays);
+      const ankaraDays = Math.max(0, grossAnkaraDays - plannedLeaveDays);
 
       const isSpecialRole = p.workloadFactor < 1.0;
       const shortName = p.name.split(' ').slice(-1)[0];
@@ -321,13 +316,13 @@ const Dashboard: React.FC<DashboardProps> = ({
         fmiDays,
         fmiPeriods,
         plannedLeaveDays,
-        plannedLeaveDates: isAt802 ? new Set<string>() : postFmiLeave.dateSet,
+        plannedLeaveDates: postFmiLeave.dateSet,
         excuseDates,
         ankaraDays,
         totalDays:
           dutyDays +
           supportDutyDays +
-          (isAt802 ? 0 : plannedLeaveDays) +
+          plannedLeaveDays +
           ankaraDays +
           fmiDays +
           ankaraStandbyDays,
@@ -2081,9 +2076,7 @@ const Dashboard: React.FC<DashboardProps> = ({
                     ...(showStandbyLegend ? ['AB1/AB2: Ankara Bekleme'] : []),
                     ...(showSupportLegend ? [`* : ${supportBarLabel}`] : []),
                     'FMI: Dinlenme',
-                    isAt802Card
-                      ? 'Tahmini Yıllık İzin: Ankara mesaide kalan toplam gün sayısı'
-                      : 'İZİN: Tahmini Yıllık İzin (FMİ Sonrası)',
+                    'İZİN: Tahmini Yıllık İzin (FMİ Sonrası)',
                     `· : ${ankaraLabel}`,
                   ].join(' · ')}
                 </span>
