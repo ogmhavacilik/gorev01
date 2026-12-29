@@ -226,7 +226,7 @@ export const buildWeeklyPlanRows = ({
   });
   const secondaryRoleEntries = Array.from(secondaryRolesMap.entries());
 
-  // B60 pilotları aktif filo listesinde değildir; Personel (Serkan Kebapçı: 72G) ve Ekip Planlama (A. Alkan Sözen: 44G)
+  // B360 pilotları aktif filo listesinde değildir; Personel (Serkan Kebapçı: 72G) ve Ekip Planlama (A. Alkan Sözen: 44G)
   // amirliklerinde boş kalan haftalık/günlük Ankara sürelerini bütçeleri dahilinde tamamlarlar.
   const b60RemainingByRole = new Map<
     string,
@@ -487,7 +487,7 @@ export const buildWeeklyPlanRows = ({
           }
         });
 
-        // B60 amirlik desteği (Personel: Serkan Kebapçı, Ekip Planlama: A. Alkan Sözen)
+        // B360 amirlik desteği (Personel: Serkan Kebapçı, Ekip Planlama: A. Alkan Sözen)
         const b60Pool = b60RemainingByRole.get(roleName);
         if (b60Pool && b60Pool.length > 0) {
           const uncoveredInWeek = weekDates.filter(d => !coveredDays.has(d));

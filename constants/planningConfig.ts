@@ -582,7 +582,7 @@ export const B60_AMIRLIK_SUPPORT_PERSONNEL: B60AmirlikSupportDef[] = [
   {
     id: 'b60-serkan-kebapci',
     name: 'SERKAN KEBAPÇI',
-    unitLabel: 'B60',
+    unitLabel: 'B360',
     amirlik: 'Personel Amirliği',
     role: 'Personel',
     title: 'Personel ve İdari İşler Personeli',
@@ -592,7 +592,7 @@ export const B60_AMIRLIK_SUPPORT_PERSONNEL: B60AmirlikSupportDef[] = [
   {
     id: 'b60-a-alkan-sozen',
     name: 'A. ALKAN SÖZEN',
-    unitLabel: 'B60',
+    unitLabel: 'B360',
     amirlik: 'Ekip Planlama Amirliği',
     role: 'Ekip Planlama',
     title: 'Ekip Planlama Personeli',

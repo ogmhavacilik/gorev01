@@ -722,7 +722,7 @@ export const getAllRulesAndInstructions = (conditions?: PlanningConditions): Rul
         'Ekip Planlama Amirliği: Ankara’da her zaman en az 1 kişi.',
         'Her amirliğin bünyesinde hem T-70 hem Bell-429 personeli bulunur; ana havuzda her kişinin amirliği ve filosu birlikte tanımlanır.',
         'İlgili personelin Ankara’da "Bekleme" veya "Mesai" durumunda olması, o amirliğin Ankara bulundurma zorunluluğunu karşılamış sayılır.',
-        'B60 Pilotları (Görev Planı Dışı İkincil Amirlik Desteği): Serkan Kebapçı (Personel Amirliği · 72G) ve A. Alkan Sözen (Ekip Planlama Amirliği · 44G) aktif filo havuzuna dahil edilmez; yalnızca Amirlikler listesinde sarı dolgu ile yer alır ve Ankara amirlik devamlılığını destekler.',
+        'B360 Pilotları (Görev Planı Dışı İkincil Amirlik Desteği): Serkan Kebapçı (Personel Amirliği · 72G) ve A. Alkan Sözen (Ekip Planlama Amirliği · 44G) aktif filo havuzuna dahil edilmez; yalnızca Amirlikler listesinde sarı dolgu ile yer alır ve Ankara amirlik devamlılığını destekler.',
         'Denge ve Öncelik: Her amirlikte Ankara’da kalma süresi kendi üyeleri arasında dengeli dağıtılır; öncelik mevcut bekleme ve mesai günlerinin kullanılmasına verilir.',
       ],
     },

@@ -334,7 +334,7 @@ export const generateClosedLoopRoster = async (
     amirlikMembersByKey.set(p.amirlik, list);
   }
 
-  // B60 Pilotları İkincil Amirlik Desteği (Serkan Kebapçı: Personel 72G, A. Alkan Sözen: Ekip Planlama 44G)
+  // B360 Pilotları İkincil Amirlik Desteği (Serkan Kebapçı: Personel 72G, A. Alkan Sözen: Ekip Planlama 44G)
   const allSeasonDatesForAmirlik = dateRange(seasonStart, seasonEnd);
   const b60SupportEntries = getB60AmirlikSupportEntries(
     personnel,
@@ -1477,7 +1477,7 @@ export const generateClosedLoopRoster = async (
     const isHardEnforcedGroup = (members: Personnel[], budget: number): boolean => {
       if (members.length < 2) return false;
       if (department === 'TÜMÜ') return true;
-      // Tekil filo görünümünde (ör. yalnızca Bell-429) T-70'te kalan üyeleri olan ve B60 bütçesi bulunmayan
+      // Tekil filo görünümünde (ör. yalnızca Bell-429) T-70'te kalan üyeleri olan ve B360 bütçesi bulunmayan
       // cross-fleet amirlik/rol grupları (örn. Kalite: 1 merkez + 2 taşra + 1 DBY), tek merkez pilotu
       // Ankara'ya kilitleyip 0.5 < 0.7 oranını ve taşra 28G dengesini bozmamalıdır.
       if (budget > 0) return true;
@@ -1487,7 +1487,7 @@ export const generateClosedLoopRoster = async (
       return nonTasraCenterCount >= 2;
     };
 
-    // 1. Birim Amirliği Ankara bulundurma normu (Harekat, Personel, Kalite, Ekip Planlama + B60 destek bütçesi)
+    // 1. Birim Amirliği Ankara bulundurma normu (Harekat, Personel, Kalite, Ekip Planlama + B360 destek bütçesi)
     if (enforceAmirlikNorm && person.amirlik) {
       const sameAmirlik = amirlikMembersByKey.get(person.amirlik);
       const b60Budget = b60BudgetByAmirlik.get(person.amirlik) || 0;
@@ -5897,7 +5897,7 @@ export const generateClosedLoopRoster = async (
   }
 
   // 7. Hard post-generation verification for mandatory Amirlik Ankara presence
-  // (Harekat Amirliği ve Ekip Planlama Amirliği istisna kuralı ASLA atlanamaz! B60 destek bütçesi dahil.)
+  // (Harekat Amirliği ve Ekip Planlama Amirliği istisna kuralı ASLA atlanamaz! B360 destek bütçesi dahil.)
   if (enforceAmirlikNorm) {
     const mandatoryAmirliks = ['Harekat Amirliği', 'Ekip Planlama Amirliği'];
     const seasonDates = dateRange(seasonStart, seasonEnd);
@@ -5922,7 +5922,7 @@ export const generateClosedLoopRoster = async (
       }
       if (uncoveredCount > b60Budget) {
         throw new Error(
-          `${amirlikName} için Ankara'da en az 1 kişi bulundurma kuralı ${firstUncoveredDate} tarihinde (${uncoveredCount}G > B60 sınırı ${b60Budget}G) sağlanamadığından kurulum tamamlanamamıştır. Lütfen personel sayısı, katsayı veya mazeret tarihlerini kontrol edin.`
+          `${amirlikName} için Ankara'da en az 1 kişi bulundurma kuralı ${firstUncoveredDate} tarihinde (${uncoveredCount}G > B360 sınırı ${b60Budget}G) sağlanamadığından kurulum tamamlanamamıştır. Lütfen personel sayısı, katsayı veya mazeret tarihlerini kontrol edin.`
         );
       }
     }

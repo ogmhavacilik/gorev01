@@ -3410,14 +3410,14 @@ export const buildStatisticsWorkbookBuffer = async ({
       curRow++;
     });
 
-    // B60 Pilotları (Görev planı dışı amirlik desteği — sarı dolgu ile işaretlenir)
+    // B360 Pilotları (Görev planı dışı amirlik desteği — sarı dolgu ile işaretlenir)
     b60FlatRows.forEach((b60Item, bIdx) => {
       const vals = [
         secondaryPeople.length + bIdx + 1,
         b60Item.def.unitLabel,
         b60Item.def.name,
         b60Item.def.amirlik,
-        'B60 Pilotu (Görev Planı Yok)',
+        'B360 Pilotu (Görev Planı Yok)',
         b60Item.def.title,
         '—',
         '—',
@@ -3427,7 +3427,7 @@ export const buildStatisticsWorkbookBuffer = async ({
         b60Item.coveredDays,
         b60Item.coveredDays,
         '—',
-        `B60 Amirlik Desteği (Hedef: ${b60Item.budgetDays}G · Havuz Dışı)`,
+        `B360 Amirlik Desteği (Hedef: ${b60Item.budgetDays}G · Havuz Dışı)`,
       ];
       vals.forEach((v, i) => {
         const c = wsAmirlik.getCell(curRow, i + 1);

@@ -144,7 +144,7 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
           id: item.def.id,
           orderNo: 999,
           name: item.def.name,
-          role: 'B60 Pilotu (Görev Planı Yok)',
+          role: 'B360 Pilotu (Görev Planı Yok)',
           experience: 'N/F',
           workloadFactor: 0,
           ankaraFactor: 1,
@@ -238,7 +238,7 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
                     {item.members.length} Havuz Üyesi
                     {item.b60SupportMembers.length > 0 && (
                       <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-semibold border border-amber-300">
-                        +{item.b60SupportMembers.length} B60 ({item.b60SupportMembers.map(b => `${b.coveredDays}/${b.budgetDays}G`).join(', ')})
+                        +{item.b60SupportMembers.length} B360 ({item.b60SupportMembers.map(b => `${b.coveredDays}/${b.budgetDays}G`).join(', ')})
                       </span>
                     )}
                   </div>
@@ -326,7 +326,7 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
                         <span>{row.person.name}</span>
                         {row.isB60Support && (
                           <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-200 text-amber-950 border border-amber-400 text-[10px] font-bold">
-                            B60 · Havuz Dışı
+                            B360 · Havuz Dışı
                           </span>
                         )}
                       </td>
@@ -366,7 +366,7 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
                       </td>
                       <td className="py-2 px-3 text-center font-mono font-bold text-slate-900">
                         {row.isB60Support ? (
-                          <span title={`Hedef B60 Amirlik Desteği: ${row.b60BudgetDays}G`}>
+                          <span title={`Hedef B360 Amirlik Desteği: ${row.b60BudgetDays}G`}>
                             {row.totalAnkaraDays} / {row.b60BudgetDays}G
                           </span>
                         ) : (
