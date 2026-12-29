@@ -23,6 +23,7 @@ export interface ApproxPersonDayBreakdown {
   totalSeasonDays: number;
   dutyDays: number;
   ankaraMesaiDays: number;
+  plannedLeaveDays: number;
   standbyDays: number;
   fmiDays: number;
   hasStandby: boolean;
@@ -33,6 +34,7 @@ export interface ApproxPoolSummary {
   totalSeasonDays: number;
   avgDutyDays: number;
   avgAnkaraMesaiDays: number;
+  avgPlannedLeaveDays: number;
   avgStandbyDays: number;
   avgFmiDays: number;
   byPersonId: Record<string, ApproxPersonDayBreakdown>;
@@ -77,6 +79,7 @@ export const estimateApproxMasterPoolBreakdown = ({
       totalSeasonDays,
       avgDutyDays: 0,
       avgAnkaraMesaiDays: totalSeasonDays,
+      avgPlannedLeaveDays: 0,
       avgStandbyDays: 0,
       avgFmiDays: 0,
       byPersonId,
@@ -265,20 +268,35 @@ export const estimateApproxMasterPoolBreakdown = ({
       });
     }
 
-    // 3) Kalan günler -> Ankara Mesai (toplam her zaman totalSeasonDays'e eşit)
+    // 3) Kalan günler -> Planlı İzin (FMİ sonrası 2-3G boşluklar) + Net Ankara Mesai
+    const bridgePerCycle =
+      fmiPerRotation <= 0
+        ? 0
+        : Math.min(3, Math.max(1, fmiPerRotation % 7 === 0 ? 2 : 7 - (fmiPerRotation % 7)));
+
     groupPersonnel.forEach(p => {
       const pre = preliminary.get(p.id)!;
       const standbyDays = standbyById.get(p.id) || 0;
-      const ankaraMesaiDays = Math.max(
+      const grossAnkaraMesaiDays = Math.max(
         0,
         totalSeasonDays - pre.dutyDays - pre.fmiDays - standbyDays
       );
+      const estFmiCycles =
+        fmiPerRotation > 0 && pre.fmiDays > 0
+          ? Math.round(pre.fmiDays / fmiPerRotation)
+          : 0;
+      const plannedLeaveDays = Math.min(
+        grossAnkaraMesaiDays,
+        Math.max(0, estFmiCycles * bridgePerCycle)
+      );
+      const ankaraMesaiDays = Math.max(0, grossAnkaraMesaiDays - plannedLeaveDays);
       byPersonId[p.id] = {
         personId: p.id,
         unit: resolvePersonnelUnit(p),
         totalSeasonDays,
         dutyDays: pre.dutyDays,
         ankaraMesaiDays,
+        plannedLeaveDays,
         standbyDays,
         fmiDays: pre.fmiDays,
         hasStandby,
@@ -293,6 +311,7 @@ export const estimateApproxMasterPoolBreakdown = ({
     totalSeasonDays,
     avgDutyDays: Math.round(allValues.reduce((s, v) => s + v.dutyDays, 0) / count),
     avgAnkaraMesaiDays: Math.round(allValues.reduce((s, v) => s + v.ankaraMesaiDays, 0) / count),
+    avgPlannedLeaveDays: Math.round(allValues.reduce((s, v) => s + v.plannedLeaveDays, 0) / count),
     avgStandbyDays: Math.round(allValues.reduce((s, v) => s + v.standbyDays, 0) / count),
     avgFmiDays: Math.round(allValues.reduce((s, v) => s + v.fmiDays, 0) / count),
     byPersonId,

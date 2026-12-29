@@ -28,6 +28,7 @@ import {
   buildDateList,
   buildPersonDayStatusMap,
   detectAnkaraMesaiLeavePeriods,
+  detectPostFmiLeaveDates,
   evaluateAmirlikCompliance,
   formatTrDateShort,
 } from './rosterAnalytics';
@@ -46,6 +47,8 @@ export interface ExcelPersonStat {
   ankaraStandbyPeriods: number;
   fmiDays: number;
   fmiPeriods: number;
+  plannedLeaveDays?: number;
+  plannedLeaveDates?: string[];
   ankaraDays: number;
   totalDays: number;
   assignments: RosterAssignment[];
@@ -458,7 +461,8 @@ const renderStackedBarChartPngBase64 = (
         ...(hasSupportDuties ? [{ val: p.supportDutyDays, color: '#0891b2' }] : []),
         ...(hasStandbyLocations ? [{ val: p.ankaraStandbyDays, color: '#d97706' }] : []),
         { val: p.fmiDays, color: '#9333ea' },
-        { val: p.ankaraDays, color: '#10b981' },
+        { val: p.plannedLeaveDays || 0, color: '#10b981' },
+        { val: p.ankaraDays, color: '#0ea5e9' },
       ];
 
       segments.forEach(seg => {
@@ -513,7 +517,8 @@ const renderStackedBarChartPngBase64 = (
       ...(hasSupportDuties ? [{ label: supportBarLabel, color: '#0891b2' }] : []),
       ...(hasStandbyLocations ? [{ label: standbyBarLabel, color: '#d97706' }] : []),
       { label: 'FMI Dinlenme', color: '#9333ea' },
-      { label: ankaraLabel, color: '#10b981' },
+      { label: 'Tahmini Yıllık İzin', color: '#10b981' },
+      { label: ankaraLabel, color: '#0ea5e9' },
     ];
     let lx = padLeft;
     const ly = height - 28;
@@ -627,14 +632,32 @@ export const buildStatisticsWorkbookBuffer = async ({
   conditions,
 }: ExportStatisticsParams): Promise<Uint8Array> => {
   const isAllUnits = department === 'TÜMÜ';
+  const allDates = computeAllSeasonDates(personnelStats, seasonStartDate, seasonEndDate);
+  const rawPersonById = new Map<string, Personnel>();
+  (rawPersonnel || []).forEach(rp => rawPersonById.set(rp.id, rp));
+
   const withUnit = personnelStats.map(p => {
     const resolvedUnit = (p.unit ||
       resolvePersonnelUnit({ id: p.id, fullName: p.fullName })) as UnitLabel;
     const isTasra =
       (department === 'Bell-429' || resolvedUnit === 'Bell-429') &&
       isBell429TasraPerson({ fullName: p.fullName });
+    const rp = rawPersonById.get(p.id);
+    const excuseSet = new Set(rp ? getPersonExcuses(rp).map(e => e.date) : []);
+    const postFmiDateSet = p.plannedLeaveDates
+      ? new Set(p.plannedLeaveDates)
+      : detectPostFmiLeaveDates(p.id, p.assignments, locations, allDates, excuseSet).dateSet;
+    const hasExplicitSplit = typeof p.plannedLeaveDays === 'number';
+    const plannedLeaveDays = hasExplicitSplit ? p.plannedLeaveDays! : postFmiDateSet.size;
+    const netAnkaraDays = hasExplicitSplit
+      ? p.ankaraDays
+      : Math.max(0, p.ankaraDays - plannedLeaveDays);
     return {
       ...p,
+      ankaraDays: netAnkaraDays,
+      plannedLeaveDays,
+      postFmiDateSet,
+      excuseSet,
       resolvedUnit,
       isTasra,
     };
@@ -698,6 +721,7 @@ export const buildStatisticsWorkbookBuffer = async ({
     ankaraStandbyDaysAvg: number;
     fmiPeriodsAvg: number;
     fmiDaysAvg: number;
+    plannedLeaveDaysAvg: number;
     ankaraDaysAvg: number;
     totalDaysAvg: number;
     items: typeof sortedForExcel;
@@ -738,6 +762,7 @@ export const buildStatisticsWorkbookBuffer = async ({
     const ankaraStandbyDaysAvg = avgOf(p => p.ankaraStandbyDays);
     const fmiPeriodsAvg = avgOf(p => p.fmiPeriods);
     const fmiDaysAvg = avgOf(p => p.fmiDays);
+    const plannedLeaveDaysAvg = avgOf(p => p.plannedLeaveDays || 0);
     const ankaraDaysAvg = avgOf(p => p.ankaraDays);
     const totalDaysAvg = avgOf(p => p.totalDays);
 
@@ -754,6 +779,7 @@ export const buildStatisticsWorkbookBuffer = async ({
       ankaraStandbyDaysAvg,
       fmiPeriodsAvg,
       fmiDaysAvg,
+      plannedLeaveDaysAvg,
       ankaraDaysAvg,
       totalDaysAvg,
       items,
@@ -822,7 +848,7 @@ export const buildStatisticsWorkbookBuffer = async ({
     (hasSupportDuties ? 2 : 0) +
     (hasStandbyLocations ? 2 : 0) +
     2 +
-    2;
+    3;
   const lastColLetter1 = colIndexToLetter(totalCols1 - 1);
 
   // Row 1: Title Banner
@@ -921,12 +947,21 @@ export const buildStatisticsWorkbookBuffer = async ({
   const fmiDaysColIdx = cPtr + 1;
   setGroupedRegionHeader('FMI Dinlenme', 'FFF3E8FF', 'FFFAF5FF', 'FF581C87');
 
+  const plannedLeaveDaysColIdx = cPtr;
+  setMergedVerticalHeader(
+    plannedLeaveDaysColIdx,
+    isAllUnits ? 'Tahmini Yıllık İzin (Ort. Gün)' : 'Tahmini Yıllık İzin (Gün)',
+    'FFD1FAE5',
+    'FF065F46'
+  );
+  cPtr += 1;
+
   const ankaraDaysColIdx = cPtr;
   setMergedVerticalHeader(
     ankaraDaysColIdx,
     isAllUnits ? `${ankaraLabel} (Ort. Gün)` : `${ankaraLabel} (Gün)`,
-    'FFD1FAE5',
-    'FF065F46'
+    'FFE0F2FE',
+    'FF0369A1'
   );
   cPtr += 1;
 
@@ -948,7 +983,7 @@ export const buildStatisticsWorkbookBuffer = async ({
     ws1.getColumn(roleColIdx1 + 1).width = 24;
   }
   for (let i = fixedCols1; i < totalCols1; i++) {
-    ws1.getColumn(i + 1).width = i >= ankaraDaysColIdx ? 22 : isAllUnits ? 13 : 12;
+    ws1.getColumn(i + 1).width = i >= plannedLeaveDaysColIdx ? 22 : isAllUnits ? 13 : 12;
   }
 
   // Data rows start at Row 5
@@ -982,7 +1017,7 @@ export const buildStatisticsWorkbookBuffer = async ({
       if (hasStandbyLocations) {
         vals.push(agg.ankaraStandbyPeriodsAvg, agg.ankaraStandbyDaysAvg);
       }
-      vals.push(agg.fmiPeriodsAvg, agg.fmiDaysAvg, agg.ankaraDaysAvg);
+      vals.push(agg.fmiPeriodsAvg, agg.fmiDaysAvg, agg.plannedLeaveDaysAvg, agg.ankaraDaysAvg);
 
       const dayFormulaParts = [
         `${colIndexToLetter(dutyDaysColIdx)}${rNum}`,
@@ -993,6 +1028,7 @@ export const buildStatisticsWorkbookBuffer = async ({
           ? [`${colIndexToLetter(standbyDaysColIdx)}${rNum}`]
           : []),
         `${colIndexToLetter(fmiDaysColIdx)}${rNum}`,
+        `${colIndexToLetter(plannedLeaveDaysColIdx)}${rNum}`,
         `${colIndexToLetter(ankaraDaysColIdx)}${rNum}`,
       ];
       vals.push({ formula: dayFormulaParts.join('+'), result: agg.totalDaysAvg });
@@ -1071,9 +1107,13 @@ export const buildStatisticsWorkbookBuffer = async ({
             bg = 'FFFAF5FF';
             fg = 'FF6B21A8';
             bold = colIdx === fmiDaysColIdx;
-          } else if (colIdx === ankaraDaysColIdx) {
+          } else if (colIdx === plannedLeaveDaysColIdx) {
             bg = 'FFECFDF5';
             fg = 'FF065F46';
+            bold = true;
+          } else if (colIdx === ankaraDaysColIdx) {
+            bg = 'FFF0F9FF';
+            fg = 'FF0369A1';
             bold = true;
           } else if (colIdx === totalDaysColIdx) {
             bg = 'FFF1F5F9';
@@ -1122,7 +1162,7 @@ export const buildStatisticsWorkbookBuffer = async ({
       if (hasStandbyLocations) {
         vals.push(d.ankaraStandbyPeriods, d.ankaraStandbyDays);
       }
-      vals.push(d.fmiPeriods, d.fmiDays, d.ankaraDays);
+      vals.push(d.fmiPeriods, d.fmiDays, d.plannedLeaveDays, d.ankaraDays);
 
       const dayFormulaParts = [
         `${colIndexToLetter(dutyDaysColIdx)}${rNum}`,
@@ -1133,6 +1173,7 @@ export const buildStatisticsWorkbookBuffer = async ({
           ? [`${colIndexToLetter(standbyDaysColIdx)}${rNum}`]
           : []),
         `${colIndexToLetter(fmiDaysColIdx)}${rNum}`,
+        `${colIndexToLetter(plannedLeaveDaysColIdx)}${rNum}`,
         `${colIndexToLetter(ankaraDaysColIdx)}${rNum}`,
       ];
       vals.push({ formula: dayFormulaParts.join('+'), result: d.totalDays });
@@ -1181,9 +1222,13 @@ export const buildStatisticsWorkbookBuffer = async ({
           bg = 'FFFAF5FF';
           fg = 'FF6B21A8';
           bold = colIdx === fmiDaysColIdx;
-        } else if (colIdx === ankaraDaysColIdx) {
+        } else if (colIdx === plannedLeaveDaysColIdx) {
           bg = 'FFECFDF5';
           fg = 'FF065F46';
+          bold = true;
+        } else if (colIdx === ankaraDaysColIdx) {
+          bg = 'FFF0F9FF';
+          fg = 'FF0369A1';
           bold = true;
         } else if (colIdx === totalDaysColIdx) {
           bg = 'FFF1F5F9';
@@ -1308,7 +1353,8 @@ export const buildStatisticsWorkbookBuffer = async ({
         ? [{ label: standbyBarLabel, bg: 'FFFEF3C7', fg: 'FF92400E', pick: (p: (typeof sortedForExcel)[number]) => p.ankaraStandbyDays }]
         : []),
       { label: 'FMI Dinlenme', bg: 'FFF3E8FF', fg: 'FF6B21A8', pick: p => p.fmiDays },
-      { label: ankaraLabel, bg: 'FFECFDF5', fg: 'FF065F46', pick: p => p.ankaraDays },
+      { label: 'Tahmini Yıllık İzin (FMİ Sonrası)', bg: 'FFD1FAE5', fg: 'FF065F46', pick: p => p.plannedLeaveDays || 0 },
+      { label: ankaraLabel, bg: 'FFE0F2FE', fg: 'FF0369A1', pick: p => p.ankaraDays },
     ];
 
     let rPtr = 4;
@@ -1523,7 +1569,7 @@ export const buildStatisticsWorkbookBuffer = async ({
     : ['Personel Adı', 'Dış Görev Günü'];
   if (hasSupportDuties) sheet3Headers.push(supportBarLabel);
   if (hasStandbyLocations) sheet3Headers.push(standbyBarLabel);
-  sheet3Headers.push('FMI Dinlenme', ankaraLabel);
+  sheet3Headers.push('FMI Dinlenme', 'Tahmini Yıllık İzin', ankaraLabel);
 
   const s3UnitCol = isAllUnits ? 0 : -1;
   const s3CountCol = isAllUnits ? 1 : -1;
@@ -1565,6 +1611,7 @@ export const buildStatisticsWorkbookBuffer = async ({
     ...(hasStandbyLocations ? [{ bg: 'FFFEF3C7', fg: 'FF78350F' }] : []),
     { bg: 'FFF3E8FF', fg: 'FF581C87' },
     { bg: 'FFD1FAE5', fg: 'FF065F46' },
+    { bg: 'FFE0F2FE', fg: 'FF0369A1' },
   ];
   sheet3Headers.forEach((h, idx) => {
     const cell = ws3HeaderRow.getCell(idx + 1);
@@ -1587,6 +1634,7 @@ export const buildStatisticsWorkbookBuffer = async ({
   const s1SupportCol = supportDaysColIdx >= 0 ? colIndexToLetter(supportDaysColIdx) : '';
   const s1StandbyCol = standbyDaysColIdx >= 0 ? colIndexToLetter(standbyDaysColIdx) : '';
   const s1FmiCol = colIndexToLetter(fmiDaysColIdx);
+  const s1PlannedLeaveCol = colIndexToLetter(plannedLeaveDaysColIdx);
   const s1AnkaraCol = colIndexToLetter(ankaraDaysColIdx);
 
   const s3FirstDataRow = 5;
@@ -1608,6 +1656,7 @@ export const buildStatisticsWorkbookBuffer = async ({
         ankaraStandbyPeriods: u.ankaraStandbyPeriodsAvg,
         fmiDays: u.fmiDaysAvg,
         fmiPeriods: u.fmiPeriodsAvg,
+        plannedLeaveDays: u.plannedLeaveDaysAvg,
         ankaraDays: u.ankaraDaysAvg,
         totalDays: u.totalDaysAvg,
         assignments: [],
@@ -1639,6 +1688,7 @@ export const buildStatisticsWorkbookBuffer = async ({
       }
       formulas.push(
         { formula: `'${sheet1Name}'!${s1FmiCol}${s1RowNum}`, result: agg.fmiDaysAvg },
+        { formula: `'${sheet1Name}'!${s1PlannedLeaveCol}${s1RowNum}`, result: agg.plannedLeaveDaysAvg },
         { formula: `'${sheet1Name}'!${s1AnkaraCol}${s1RowNum}`, result: agg.ankaraDaysAvg }
       );
 
@@ -1706,6 +1756,7 @@ export const buildStatisticsWorkbookBuffer = async ({
       }
       formulas.push(
         { formula: `'${sheet1Name}'!${s1FmiCol}${s1Row}`, result: d.fmiDays },
+        { formula: `'${sheet1Name}'!${s1PlannedLeaveCol}${s1Row}`, result: d.plannedLeaveDays || 0 },
         { formula: `'${sheet1Name}'!${s1AnkaraCol}${s1Row}`, result: d.ankaraDays }
       );
 
@@ -1748,6 +1799,7 @@ export const buildStatisticsWorkbookBuffer = async ({
         ...(hasSupportDuties ? [(d: ExcelPersonStat) => d.supportDutyDays] : []),
         ...(hasStandbyLocations ? [(d: ExcelPersonStat) => d.ankaraStandbyDays] : []),
         d => d.fmiDays,
+        d => d.plannedLeaveDays || 0,
         d => d.ankaraDays,
       ];
 
@@ -1864,7 +1916,6 @@ export const buildStatisticsWorkbookBuffer = async ({
   // =========================================================================
   // SHEET 4 HELPER: PROGRAM TAKVİMİ (GRİD) — Added AFTER ws3 so sheet3/drawing1 indices remain fixed
   // =========================================================================
-  const allDates = computeAllSeasonDates(sortedForExcel, seasonStartDate, seasonEndDate);
   const addGridWorksheet = (
     tabName: string,
     bannerTitle: string,
@@ -1906,6 +1957,7 @@ export const buildStatisticsWorkbookBuffer = async ({
           | 'AB2_PERIOD'
           | 'FMI_DAYS'
           | 'FMI_PERIOD'
+          | 'PLANNED_LEAVE_DAYS'
           | 'ANKARA_DAYS'
           | 'GRAND_TOTAL_DAYS';
         code?: string;
@@ -2119,14 +2171,34 @@ export const buildStatisticsWorkbookBuffer = async ({
       ],
     });
 
+    const plannedLeaveColIdx4 = sumColCursor++;
+    const plannedLeaveColLetter4 = colIndexToLetter(plannedLeaveColIdx4);
+    grandTotalDaySourceCols.push(plannedLeaveColLetter4);
+    summaryGroups.push({
+      title: 'Tahmini Yıllık İzin (FMİ Sonrası)',
+      bg: 'FFD1FAE5',
+      subBg: 'FFD1FAE5',
+      fg: 'FF065F46',
+      mergedSingle: true,
+      columns: [
+        {
+          subHeader: 'Gün',
+          width: 19,
+          kind: 'PLANNED_LEAVE_DAYS',
+          colIdx: plannedLeaveColIdx4,
+          colLetter: plannedLeaveColLetter4,
+        },
+      ],
+    });
+
     const ankaraColIdx4 = sumColCursor++;
     const ankaraColLetter4 = colIndexToLetter(ankaraColIdx4);
     grandTotalDaySourceCols.push(ankaraColLetter4);
     summaryGroups.push({
       title: `${ankaraLabel} (Gün)`,
-      bg: 'FFD1FAE5',
-      subBg: 'FFD1FAE5',
-      fg: 'FF065F46',
+      bg: 'FFE0F2FE',
+      subBg: 'FFE0F2FE',
+      fg: 'FF0369A1',
       mergedSingle: true,
       columns: [
         {
@@ -2176,6 +2248,7 @@ export const buildStatisticsWorkbookBuffer = async ({
       ...(unitHasStandby ? ['AB1/AB2: Ankara Bekleme'] : []),
       ...(unitHasSupport ? [`* : ${supportBarLabel}`] : []),
       'FMI: Dinlenme',
+      'İZİN: Tahmini Yıllık İzin (FMİ Sonrası)',
       `· : ${ankaraLabel}`,
       'Sağ Tablo: EĞERSAY (COUNTIF) & TOPLA (SUM) Formüllüdür',
     ];
@@ -2418,6 +2491,11 @@ export const buildStatisticsWorkbookBuffer = async ({
               bold = true;
             }
           }
+        } else if (!p.excuseSet.has(dateStr) && p.postFmiDateSet.has(dateStr)) {
+          val = 'İZİN';
+          bg = 'FFD1FAE5';
+          fg = 'FF065F46';
+          bold = true;
         }
 
         gridRowCodes.push(val);
@@ -2448,12 +2526,14 @@ export const buildStatisticsWorkbookBuffer = async ({
       const ab1Count = codeCounts.get('AB1') || 0;
       const ab2Count = codeCounts.get('AB2') || 0;
       const fmiCount = codeCounts.get('FMI') || 0;
+      const plannedLeaveCount = codeCounts.get('İZİN') || 0;
       const ankaraCount = codeCounts.get('·') || 0;
       const grandTotalFromGrid =
         totalFieldDaysFromGrid +
         (unitHasSupport ? supportCount : 0) +
         (unitHasStandby ? ab1Count + ab2Count : 0) +
         fmiCount +
+        plannedLeaveCount +
         ankaraCount;
 
       summaryGroups.forEach(group => {
@@ -2535,6 +2615,11 @@ export const buildStatisticsWorkbookBuffer = async ({
               result = Number((fmiCount / div).toFixed(4));
               break;
             }
+            case 'PLANNED_LEAVE_DAYS': {
+              formula = `COUNTIF(${rangeRef},"İZİN")`;
+              result = plannedLeaveCount;
+              break;
+            }
             case 'ANKARA_DAYS': {
               formula = `COUNTIF(${rangeRef},"·")`;
               result = ankaraCount;
@@ -2563,8 +2648,10 @@ export const buildStatisticsWorkbookBuffer = async ({
               ? 'FFEEF2FF'
               : col.kind === 'GRAND_TOTAL_DAYS'
               ? 'FFF1F5F9'
-              : col.kind === 'ANKARA_DAYS'
+              : col.kind === 'PLANNED_LEAVE_DAYS'
               ? 'FFECFDF5'
+              : col.kind === 'ANKARA_DAYS'
+              ? 'FFF0F9FF'
               : col.kind === 'FMI_DAYS' || col.kind === 'FMI_PERIOD'
               ? 'FFFAF5FF'
               : (col.kind === 'AB1_DAYS' ||
@@ -2581,8 +2668,10 @@ export const buildStatisticsWorkbookBuffer = async ({
               ? 'FF94A3B8'
               : col.kind === 'TOTAL_FIELD_DAYS' || col.kind === 'TOTAL_FIELD_PERIOD'
               ? 'FF312E81'
-              : col.kind === 'ANKARA_DAYS'
+              : col.kind === 'PLANNED_LEAVE_DAYS'
               ? 'FF065F46'
+              : col.kind === 'ANKARA_DAYS'
+              ? 'FF0369A1'
               : col.kind === 'FMI_DAYS' || col.kind === 'FMI_PERIOD'
               ? 'FF6B21A8'
               : 'FF0F172A';
@@ -2624,7 +2713,7 @@ export const buildStatisticsWorkbookBuffer = async ({
         const cLet = colIndexToLetter(3 + dIdx);
         const fc = footRow.getCell(4 + dIdx);
         fc.value = {
-          formula: `COUNTIFS(${cLet}${s4FirstDataRow}:${cLet}${s4LastDataRow},"<>·",${cLet}${s4FirstDataRow}:${cLet}${s4LastDataRow},"<>FMI")`,
+          formula: `COUNTIFS(${cLet}${s4FirstDataRow}:${cLet}${s4LastDataRow},"<>·",${cLet}${s4FirstDataRow}:${cLet}${s4LastDataRow},"<>FMI",${cLet}${s4FirstDataRow}:${cLet}${s4LastDataRow},"<>İZİN")`,
           result: activeFieldPerDay[dIdx],
         };
         fc.font = { name: 'Calibri', size: 9, bold: true, color: { argb: 'FF1E1B4B' } };
@@ -3541,9 +3630,15 @@ export const buildStatisticsWorkbookBuffer = async ({
     values: chartDataRows.map(d => d.fmiDays),
   });
   seriesSpecs.push({
-    title: ankaraLabel,
+    title: 'Tahmini Yıllık İzin',
     colLetter: colIndexToLetter(nextCol++),
     hexColor: '10B981',
+    values: chartDataRows.map(d => d.plannedLeaveDays || 0),
+  });
+  seriesSpecs.push({
+    title: ankaraLabel,
+    colLetter: colIndexToLetter(nextCol++),
+    hexColor: '0EA5E9',
     values: chartDataRows.map(d => d.ankaraDays),
   });
 
@@ -3701,6 +3796,28 @@ export const buildExportStatisticsParams = ({
     timeZone: 'UTC',
   });
 
+  const allSeasonDates = computeAllSeasonDates(
+    personnel.map(p => ({
+      id: p.id,
+      orderNo: p.orderNo,
+      fullName: p.name,
+      role: p.role,
+      dutyDays: 0,
+      dutyPeriods: 0,
+      supportDutyDays: 0,
+      supportDutyPeriods: 0,
+      ankaraStandbyDays: 0,
+      ankaraStandbyPeriods: 0,
+      fmiDays: 0,
+      fmiPeriods: 0,
+      ankaraDays: 0,
+      totalDays: 0,
+      assignments: assignments.filter(a => a.personnelId === p.id),
+    })),
+    conditions.startDate,
+    conditions.endDate
+  );
+
   const personnelStats: ExcelPersonStat[] = sortPersonnelMasterPool(personnel).map(p => {
     const personAssignments = assignments
       .filter(a => a.personnelId === p.id)
@@ -3731,10 +3848,20 @@ export const buildExportStatisticsParams = ({
       0
     );
     const fmiDays = fmiAssignments.reduce((acc, c) => acc + getDaysDiff(c.startDate, c.endDate), 0);
-    const ankaraDays = Math.max(
+    const excuseSet = new Set(getPersonExcuses(p).map(e => e.date));
+    const postFmi = detectPostFmiLeaveDates(
+      p.id,
+      personAssignments,
+      locations,
+      allSeasonDates,
+      excuseSet
+    );
+    const grossAnkaraDays = Math.max(
       0,
       totalSeasonDays - dutyDays - supportDutyDays - fmiDays - (hasStandbyLocations ? ankaraStandbyDays : 0)
     );
+    const plannedLeaveDays = Math.min(grossAnkaraDays, postFmi.totalDays);
+    const ankaraDays = Math.max(0, grossAnkaraDays - plannedLeaveDays);
 
     return {
       id: p.id,
@@ -3750,8 +3877,10 @@ export const buildExportStatisticsParams = ({
       ankaraStandbyPeriods,
       fmiDays,
       fmiPeriods: fmiAssignments.length,
+      plannedLeaveDays,
+      plannedLeaveDates: Array.from(postFmi.dateSet),
       ankaraDays,
-      totalDays: dutyDays + supportDutyDays + ankaraDays + fmiDays + ankaraStandbyDays,
+      totalDays: dutyDays + supportDutyDays + plannedLeaveDays + ankaraDays + fmiDays + ankaraStandbyDays,
       assignments: personAssignments,
     };
   });

@@ -41,6 +41,7 @@ import {
   TECH_MAINTENANCE_ROLES,
   WEEKDAY_OPTIONS,
   getBell429TasraCityRank,
+  getPersonExcuses,
   getRegionsForDepartment,
   getShortLocationCode,
   isBell429StandbyRegion,
@@ -54,6 +55,7 @@ import {
   ExportStatisticsParams,
 } from '../utils/excelStatisticsExport';
 import { downloadStatisticsReportHtml } from '../utils/htmlReportExport';
+import { detectPostFmiLeaveDates } from '../utils/rosterAnalytics';
 import { buildWeeklyPlanRows, WeeklyPlanRowData } from '../utils/weeklyPlanBuilder';
 import AmirlikAndRulesPanel from './AmirlikAndRulesPanel';
 
@@ -257,7 +259,8 @@ const Dashboard: React.FC<DashboardProps> = ({
       );
       const fmiPeriods = fmiAssignments.length;
 
-      const ankaraDays = Math.max(
+      const excuseDates = new Set(getPersonExcuses(p).map(e => e.date));
+      const grossAnkaraDays = Math.max(
         0,
         totalDays -
           dutyDays -
@@ -265,6 +268,15 @@ const Dashboard: React.FC<DashboardProps> = ({
           fmiDays -
           (hasStandbyLocations ? ankaraStandbyDays : 0)
       );
+      const postFmiLeave = detectPostFmiLeaveDates(
+        p.id,
+        personAssignments,
+        locations,
+        datesList,
+        excuseDates
+      );
+      const plannedLeaveDays = Math.min(grossAnkaraDays, postFmiLeave.totalDays);
+      const ankaraDays = Math.max(0, grossAnkaraDays - plannedLeaveDays);
 
       const isSpecialRole = p.workloadFactor < 1.0;
       const shortName = p.name.split(' ').slice(-1)[0];
@@ -296,8 +308,17 @@ const Dashboard: React.FC<DashboardProps> = ({
         ankaraStandbyPeriods,
         fmiDays,
         fmiPeriods,
+        plannedLeaveDays,
+        plannedLeaveDates: postFmiLeave.dateSet,
+        excuseDates,
         ankaraDays,
-        totalDays: dutyDays + supportDutyDays + ankaraDays + fmiDays + ankaraStandbyDays,
+        totalDays:
+          dutyDays +
+          supportDutyDays +
+          plannedLeaveDays +
+          ankaraDays +
+          fmiDays +
+          ankaraStandbyDays,
         assignments: personAssignments,
         fieldAssignments,
         byLocation,
@@ -510,6 +531,8 @@ const Dashboard: React.FC<DashboardProps> = ({
       ankaraStandbyPeriods: d.ankaraStandbyPeriods,
       fmiDays: d.fmiDays,
       fmiPeriods: d.fmiPeriods,
+      plannedLeaveDays: d.plannedLeaveDays,
+      plannedLeaveDates: Array.from(d.plannedLeaveDates),
       ankaraDays: d.ankaraDays,
       totalDays: d.totalDays,
       assignments: d.assignments,
@@ -564,6 +587,7 @@ const Dashboard: React.FC<DashboardProps> = ({
     (hasStandbyLocations ? 2 : 0) +
     2 +
     1 +
+    1 +
     1;
 
   // Sheet 1 column totals
@@ -592,6 +616,7 @@ const Dashboard: React.FC<DashboardProps> = ({
     ankaraStandbyDays: personnelRowsOrdered.reduce((s, r) => s + r.ankaraStandbyDays, 0),
     fmiPeriods: personnelRowsOrdered.reduce((s, r) => s + r.fmiPeriods, 0),
     fmiDays: personnelRowsOrdered.reduce((s, r) => s + r.fmiDays, 0),
+    plannedLeaveDays: personnelRowsOrdered.reduce((s, r) => s + r.plannedLeaveDays, 0),
     ankaraDays: personnelRowsOrdered.reduce((s, r) => s + r.ankaraDays, 0),
     totalDays: personnelRowsOrdered.reduce((s, r) => s + r.totalDays, 0),
   };
@@ -972,6 +997,12 @@ const Dashboard: React.FC<DashboardProps> = ({
                     rowSpan={2}
                     className="py-2 px-2.5 border border-slate-300 text-center font-bold bg-emerald-50 text-emerald-950 whitespace-nowrap"
                   >
+                    Tahmini Yıllık İzin (Gün)
+                  </th>
+                  <th
+                    rowSpan={2}
+                    className="py-2 px-2.5 border border-slate-300 text-center font-bold bg-sky-50 text-sky-950 whitespace-nowrap"
+                  >
                     {ankaraLabel} (Gün)
                   </th>
                   <th
@@ -1158,7 +1189,10 @@ const Dashboard: React.FC<DashboardProps> = ({
                       <td className="py-2 px-2 border border-slate-200 text-right font-mono tabular-nums text-purple-800 font-semibold">
                         {person.fmiDays}
                       </td>
-                      <td className="py-2 px-2.5 border border-slate-200 text-right font-mono tabular-nums text-emerald-700 font-semibold">
+                      <td className="py-2 px-2.5 border border-slate-200 text-right font-mono tabular-nums text-emerald-700 font-semibold bg-emerald-50/30">
+                        {person.plannedLeaveDays}
+                      </td>
+                      <td className="py-2 px-2.5 border border-slate-200 text-right font-mono tabular-nums text-sky-700 font-semibold">
                         {person.ankaraDays}
                       </td>
                       <td className="py-2 px-2.5 border border-slate-200 text-right font-mono tabular-nums font-bold text-slate-900 bg-slate-100/70">
@@ -1237,7 +1271,10 @@ const Dashboard: React.FC<DashboardProps> = ({
                   <td className="py-2.5 px-2 border border-slate-300 text-right font-mono tabular-nums text-purple-900">
                     {sheet1Totals.fmiDays}
                   </td>
-                  <td className="py-2.5 px-2.5 border border-slate-300 text-right font-mono tabular-nums text-emerald-800">
+                  <td className="py-2.5 px-2.5 border border-slate-300 text-right font-mono tabular-nums text-emerald-800 bg-emerald-100/40">
+                    {sheet1Totals.plannedLeaveDays}
+                  </td>
+                  <td className="py-2.5 px-2.5 border border-slate-300 text-right font-mono tabular-nums text-sky-800">
                     {sheet1Totals.ankaraDays}
                   </td>
                   <td className="py-2.5 px-2.5 border border-slate-300 text-right font-mono tabular-nums text-slate-950 bg-slate-200/70">
@@ -1333,6 +1370,10 @@ const Dashboard: React.FC<DashboardProps> = ({
                               </div>
                             )}
                             <div className="flex justify-between gap-4 text-emerald-600">
+                              <span>Tahmini Yıllık İzin:</span>
+                              <span>{data.plannedLeaveDays} Gün</span>
+                            </div>
+                            <div className="flex justify-between gap-4 text-sky-600">
                               <span>{ankaraLabel}:</span>
                               <span>{data.ankaraDays} Gün</span>
                             </div>
@@ -1391,9 +1432,17 @@ const Dashboard: React.FC<DashboardProps> = ({
                   onClick={handleBarSelect}
                 />
                 <Bar
-                  dataKey="ankaraDays"
+                  dataKey="plannedLeaveDays"
                   stackId="a"
                   fill="#10b981"
+                  name="Tahmini Yıllık İzin"
+                  cursor="pointer"
+                  onClick={handleBarSelect}
+                />
+                <Bar
+                  dataKey="ankaraDays"
+                  stackId="a"
+                  fill="#0ea5e9"
                   name={ankaraLabel}
                   cursor="pointer"
                   onClick={handleBarSelect}
@@ -1421,7 +1470,8 @@ const Dashboard: React.FC<DashboardProps> = ({
                         <th className="py-2 px-2.5 border border-slate-200 text-right font-bold bg-amber-50 text-amber-900">{standbyBarLabel}</th>
                       )}
                       <th className="py-2 px-2.5 border border-slate-200 text-right font-bold bg-purple-50 text-purple-900">FMI Dinlenme</th>
-                      <th className="py-2 px-2.5 border border-slate-200 text-right font-bold bg-emerald-50 text-emerald-900">{ankaraLabel}</th>
+                      <th className="py-2 px-2.5 border border-slate-200 text-right font-bold bg-emerald-50 text-emerald-900">Tahmini Yıllık İzin</th>
+                      <th className="py-2 px-2.5 border border-slate-200 text-right font-bold bg-sky-50 text-sky-900">{ankaraLabel}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1455,7 +1505,10 @@ const Dashboard: React.FC<DashboardProps> = ({
                         <td className="py-1.5 px-2.5 border border-slate-200 text-right font-mono tabular-nums text-purple-800">
                           {p.fmiDays}
                         </td>
-                        <td className="py-1.5 px-2.5 border border-slate-200 text-right font-mono tabular-nums text-emerald-800">
+                        <td className="py-1.5 px-2.5 border border-slate-200 text-right font-mono tabular-nums font-semibold text-emerald-800 bg-emerald-50/30">
+                          {p.plannedLeaveDays}
+                        </td>
+                        <td className="py-1.5 px-2.5 border border-slate-200 text-right font-mono tabular-nums text-sky-800">
                           {p.ankaraDays}
                         </td>
                       </tr>
@@ -1518,8 +1571,12 @@ const Dashboard: React.FC<DashboardProps> = ({
                       ({selectedPersonData.ankaraStandbyPeriods} Periyot)
                     </>
                   ) : null}
-                  {' '}· {ankaraLabel}:{' '}
+                  {' '}· Tahmini Yıllık İzin:{' '}
                   <strong className="text-emerald-700 font-mono">
+                    {selectedPersonData.plannedLeaveDays} Gün
+                  </strong>{' '}
+                  · {ankaraLabel}:{' '}
+                  <strong className="text-sky-700 font-mono">
                     {selectedPersonData.ankaraDays} Gün
                   </strong>{' '}
                   · FMI:{' '}
@@ -1876,6 +1933,28 @@ const Dashboard: React.FC<DashboardProps> = ({
               const isWk = d.getUTCDay() === 0 || d.getUTCDay() === 6;
 
               if (!a) {
+                if (p.excuseDates.has(dt)) {
+                  return (
+                    <td
+                      key={`${keyPrefix}-${p.id}-${dt}`}
+                      title={`Mazeret / İzinli (${dt})`}
+                      className="border border-red-300 bg-red-100 text-red-900 text-center font-mono font-bold text-[9.5px] px-1 py-1 min-w-[34px]"
+                    >
+                      MAZ
+                    </td>
+                  );
+                }
+                if (p.plannedLeaveDates.has(dt)) {
+                  return (
+                    <td
+                      key={`${keyPrefix}-${p.id}-${dt}`}
+                      title={`Tahmini Yıllık İzin (FMİ Sonrası) (${dt})`}
+                      className="border border-emerald-400 bg-emerald-100 text-emerald-900 text-center font-mono font-bold text-[9.5px] px-1 py-1 min-w-[34px]"
+                    >
+                      İZİN
+                    </td>
+                  );
+                }
                 return (
                   <td
                     key={`${keyPrefix}-${p.id}-${dt}`}
@@ -1984,6 +2063,7 @@ const Dashboard: React.FC<DashboardProps> = ({
                     ...(showStandbyLegend ? ['AB1/AB2: Ankara Bekleme'] : []),
                     ...(showSupportLegend ? [`* : ${supportBarLabel}`] : []),
                     'FMI: Dinlenme',
+                    'İZİN: Tahmini Yıllık İzin (FMİ Sonrası)',
                     `· : ${ankaraLabel}`,
                   ].join(' · ')}
                 </span>

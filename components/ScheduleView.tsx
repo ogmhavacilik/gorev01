@@ -41,7 +41,10 @@ import {
   resolveLocationFleetUnit,
   resolvePersonnelUnit,
 } from '../constants/planningConfig';
-import { detectAnkaraMesaiLeavePeriods } from '../utils/rosterAnalytics';
+import {
+  detectAnkaraMesaiLeavePeriods,
+  detectPostFmiLeaveDates,
+} from '../utils/rosterAnalytics';
 import { buildWeeklyPlanRows } from '../utils/weeklyPlanBuilder';
 import DutySwapModal, { SwapPlanPayload } from './DutySwapModal';
 
@@ -259,6 +262,24 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
     });
     return map;
   }, [personnel, assignments, locations, allDates, conditions.autoDetectLeaveWeeks]);
+
+  const postFmiLeaveDatesByPerson = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    personnel.forEach(p => {
+      const pExcuseDates = new Set(getPersonExcuses(p).map(exc => exc.date));
+      const res = detectPostFmiLeaveDates(
+        p.id,
+        assignments,
+        locations,
+        allDates,
+        pExcuseDates
+      );
+      if (res.dateSet.size > 0) {
+        map.set(p.id, res.dateSet);
+      }
+    });
+    return map;
+  }, [personnel, assignments, locations, allDates]);
 
   const locMap = useMemo(() => {
     const map = new Map<string, Location>();
@@ -529,7 +550,17 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
       let row = `"${p.orderNo}";"${resolvePersonnelUnit(p)}";"${p.name}";"${p.role}"`;
       allDates.forEach(date => {
         const status = getStatusForPerson(p.id, date);
-        row += `;"${status.label}${status.isFixed ? ' (Sabit)' : ''}"`;
+        const excuseReason = excuseReasonMap.get(`${p.id}::${date}`);
+        const isPostFmiLeave =
+          status.type === 'ANKARA' &&
+          !excuseReason &&
+          Boolean(postFmiLeaveDatesByPerson.get(p.id)?.has(date));
+        const label = excuseReason
+          ? `Mazeret (${excuseReason})`
+          : isPostFmiLeave
+          ? 'Tahmini Yıllık İzin (FMİ Sonrası)'
+          : `${status.label}${status.isFixed ? ' (Sabit)' : ''}`;
+        row += `;"${label}"`;
       });
       csvContent += row + '\n';
     });
@@ -831,6 +862,10 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
               <span>FMI Dinlenme</span>
             </div>
             <div className="flex items-center gap-1.5">
+              <span className="inline-block w-3 h-3 rounded-sm border bg-emerald-100 border-emerald-400" />
+              <span className="font-medium text-emerald-800">Tahmini Yıllık İzin (FMİ Sonrası)</span>
+            </div>
+            <div className="flex items-center gap-1.5">
               <Pin className="w-3 h-3 text-sky-600" />
               <span>Sabit Atama</span>
             </div>
@@ -954,6 +989,10 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                         const d = new Date(date + 'T00:00:00Z');
                         const isWeekend = d.getUTCDay() === 0 || d.getUTCDay() === 6;
                         const excuseReason = excuseReasonMap.get(`${p.id}::${date}`);
+                        const isPostFmiLeave =
+                          status.type === 'ANKARA' &&
+                          !excuseReason &&
+                          Boolean(postFmiLeaveDatesByPerson.get(p.id)?.has(date));
 
                         let styleClass = '';
                         let cellContent = '';
@@ -986,28 +1025,40 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                             break;
                           case 'ANKARA':
                           default:
-                            styleClass = excuseReason
-                              ? 'bg-red-50 text-red-700 border-red-300 font-bold'
-                              : isWeekend
-                              ? 'bg-slate-100 text-slate-300'
-                              : 'bg-white text-slate-300';
-                            cellContent = excuseReason ? 'MAZ' : 'ANK';
+                            if (excuseReason) {
+                              styleClass = 'bg-red-50 text-red-700 border-red-300 font-bold';
+                              cellContent = 'MAZ';
+                            } else if (isPostFmiLeave) {
+                              styleClass =
+                                'bg-emerald-100 text-emerald-900 border-emerald-400 font-bold';
+                              cellContent = 'İZİN';
+                            } else {
+                              styleClass = isWeekend
+                                ? 'bg-slate-100 text-slate-300'
+                                : 'bg-white text-slate-300';
+                              cellContent = 'ANK';
+                            }
                             break;
                         }
 
                         const isSelected = selectedSwapId && status.id === selectedSwapId;
                         const canClick = isSwapMode;
+                        const baseLabel = isPostFmiLeave
+                          ? 'Tahmini Yıllık İzin (FMİ Sonrası Boşluk)'
+                          : status.label;
 
                         return (
                           <td
                             key={`${p.id}-${date}`}
                             className={`p-0.5 border-r border-slate-100 last:border-r-0 align-middle text-center h-11 ${
-                              isWeekend && status.type === 'ANKARA' ? 'bg-slate-50/30' : ''
+                              isWeekend && status.type === 'ANKARA' && !isPostFmiLeave
+                                ? 'bg-slate-50/30'
+                                : ''
                             }`}
                             onClick={() => handleCellClick(p.id, date, status.id)}
                           >
                             <div
-                              title={`${status.label}${
+                              title={`${baseLabel}${
                                 excuseReason ? ` · MAZERET: ${excuseReason}` : ''
                               }${
                                 status.isFixed ? ' (Sabit Atama)' : ''
@@ -1015,7 +1066,9 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                                 status.isSupportDuty ? ' (Bell-429 Dış Görev Destekleme)' : ''
                               } (${date})`}
                               className={`relative h-full w-full flex items-center justify-center text-[10px] font-mono font-semibold rounded border transition-all ${styleClass} ${
-                                status.type === 'ANKARA' && !excuseReason ? 'border-transparent font-normal' : ''
+                                status.type === 'ANKARA' && !excuseReason && !isPostFmiLeave
+                                  ? 'border-transparent font-normal'
+                                  : ''
                               } ${canClick ? 'cursor-pointer hover:opacity-80' : ''} ${
                                 isSelected ? 'ring-2 ring-indigo-600 ring-offset-1 z-10' : ''
                               } ${excuseReason ? 'ring-1 ring-red-400' : ''}`}
@@ -1026,7 +1079,9 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                               {excuseReason && (
                                 <CalendarX className="w-2.5 h-2.5 text-red-600 absolute top-0.5 left-0.5" />
                               )}
-                              {status.type === 'ANKARA' && !excuseReason ? '·' : cellContent}
+                              {status.type === 'ANKARA' && !excuseReason && !isPostFmiLeave
+                                ? '·'
+                                : cellContent}
                             </div>
                           </td>
                         );

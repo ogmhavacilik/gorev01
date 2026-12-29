@@ -156,6 +156,102 @@ export const detectAnkaraMesaiLeavePeriods = (
   return periods;
 };
 
+export interface PostFmiLeavePeriod {
+  startDate: string;
+  endDate: string;
+  days: number;
+  dates: string[];
+}
+
+export interface PostFmiLeaveResult {
+  dateSet: Set<string>;
+  periods: PostFmiLeavePeriod[];
+  totalDays: number;
+}
+
+/**
+ * Her FMI (dinlenme) periyodunun hemen ardından gelen kesintisiz Ankara Mesai
+ * boşluklarındaki ilk 1-3 günlük (FMI-rotasyon arası köprü) günleri "Tahmini Yıllık İzin"
+ * olarak tespit eder.
+ * Örn: 5G FMI sonrası 2G Mesai (2G'nin tamamı) veya 9G Mesai (ilk 2G köprü + 7G tam hafta Mesai).
+ */
+export const detectPostFmiLeaveDates = (
+  personnelId: string,
+  assignments: RosterAssignment[],
+  locations: Location[],
+  allDates: string[],
+  excuseDates?: Set<string>
+): PostFmiLeaveResult => {
+  const dateSet = new Set<string>();
+  const periods: PostFmiLeavePeriod[] = [];
+  if (allDates.length === 0) {
+    return { dateSet, periods, totalDays: 0 };
+  }
+
+  const dayMap = buildPersonDayStatusMap(personnelId, assignments, locations);
+  const sortedDates = [...allDates].sort();
+
+  let i = 0;
+  while (i < sortedDates.length) {
+    const k = dayMap.get(sortedDates[i])?.kind || 'MESAI';
+    if (k !== 'FMI') {
+      i += 1;
+      continue;
+    }
+
+    let j = i;
+    while (
+      j + 1 < sortedDates.length &&
+      isNextDayUtc(sortedDates[j], sortedDates[j + 1]) &&
+      (dayMap.get(sortedDates[j + 1])?.kind || 'MESAI') === 'FMI'
+    ) {
+      j += 1;
+    }
+
+    const fmiLen = j - i + 1;
+    const mesaiRun: string[] = [];
+    let m = j + 1;
+    while (
+      m < sortedDates.length &&
+      isNextDayUtc(sortedDates[m - 1], sortedDates[m]) &&
+      (dayMap.get(sortedDates[m])?.kind || 'MESAI') === 'MESAI'
+    ) {
+      mesaiRun.push(sortedDates[m]);
+      m += 1;
+    }
+
+    if (mesaiRun.length > 0) {
+      const bridgeCap =
+        fmiLen <= 0
+          ? 0
+          : Math.min(3, Math.max(1, fmiLen % 7 === 0 ? 2 : 7 - (fmiLen % 7)));
+      const takeLen =
+        mesaiRun.length <= 3 ? mesaiRun.length : Math.min(bridgeCap, mesaiRun.length);
+      const picked = mesaiRun
+        .slice(0, takeLen)
+        .filter(dt => !(excuseDates && excuseDates.has(dt)));
+
+      if (picked.length > 0) {
+        picked.forEach(dt => dateSet.add(dt));
+        periods.push({
+          startDate: picked[0],
+          endDate: picked[picked.length - 1],
+          days: picked.length,
+          dates: picked,
+        });
+      }
+    }
+
+    i = m;
+  }
+
+  return {
+    dateSet,
+    periods,
+    totalDays: dateSet.size,
+  };
+};
+
 /**
  * Geriye dönük uyumluluk için haftalık tespit yardımcısı.
  * Birincil mantık olarak tüm kesintisiz Ankara Mesai boşluklarını (2+ gün) döndürür.

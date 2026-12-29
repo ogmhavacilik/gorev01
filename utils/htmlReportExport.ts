@@ -1,5 +1,6 @@
 import { FleetDepartment, Location } from '../types';
 import {
+  getPersonExcuses,
   getRegionsForDepartment,
   getShortLocationCode,
   isBell429StandbyRegion,
@@ -7,6 +8,7 @@ import {
   resolvePersonnelUnit,
 } from '../constants/planningConfig';
 import { ExcelPersonStat, ExportStatisticsParams } from './excelStatisticsExport';
+import { detectPostFmiLeaveDates } from './rosterAnalytics';
 import { buildWeeklyPlanRows } from './weeklyPlanBuilder';
 
 type UnitLabel = FleetDepartment | 'Diğer';
@@ -24,6 +26,10 @@ const UNIT_HTML_CLASS: Record<UnitLabel, string> = {
 
 interface EnrichedStat extends ExcelPersonStat {
   resolvedUnit: UnitLabel;
+  plannedLeaveDaysVal: number;
+  netAnkaraDaysVal: number;
+  postFmiDateSet: Set<string>;
+  excuseDateSet: Set<string>;
 }
 
 const escapeHtml = (str: string): string =>
@@ -51,14 +57,63 @@ export const downloadStatisticsReportHtml = ({
   personnelStats,
   getDaysDiff,
   formatDateRange,
+  rawPersonnel,
 }: ExportStatisticsParams): void => {
   const isAllUnits = department === 'TÜMÜ';
   const deptDisplayLabel = isAllUnits ? 'Tüm Birimler' : department;
 
-  const enriched: EnrichedStat[] = personnelStats.map(p => ({
-    ...p,
-    resolvedUnit: p.unit || resolvePersonnelUnit({ id: p.id, fullName: p.fullName }),
-  }));
+  // Date sequence across season (built early so post-FMI leave gaps can be derived when needed)
+  const allDates: string[] = [];
+  {
+    let minD = seasonStartDate ? new Date(seasonStartDate + 'T00:00:00Z') : null;
+    let maxD = seasonEndDate ? new Date(seasonEndDate + 'T00:00:00Z') : null;
+    if (minD && isNaN(minD.getTime())) minD = null;
+    if (maxD && isNaN(maxD.getTime())) maxD = null;
+    personnelStats.forEach(p => {
+      p.assignments.forEach(a => {
+        const s = new Date(a.startDate + 'T00:00:00Z');
+        const e = new Date(a.endDate + 'T00:00:00Z');
+        if (!isNaN(s.getTime()) && (!minD || s < minD)) minD = s;
+        if (!isNaN(e.getTime()) && (!maxD || e > maxD)) maxD = e;
+      });
+    });
+    if (minD && maxD) {
+      const cur = new Date(minD);
+      while (cur <= maxD && allDates.length < 400) {
+        allDates.push(cur.toISOString().split('T')[0]);
+        cur.setUTCDate(cur.getUTCDate() + 1);
+      }
+    }
+  }
+
+  const excuseDatesByPerson = new Map<string, Set<string>>();
+  (rawPersonnel || []).forEach(rp => {
+    const set = new Set<string>();
+    getPersonExcuses(rp).forEach(exc => set.add(exc.date));
+    excuseDatesByPerson.set(rp.id, set);
+  });
+
+  const enriched: EnrichedStat[] = personnelStats.map(p => {
+    const excuseDateSet = excuseDatesByPerson.get(p.id) || new Set<string>();
+    const postFmiDateSet = p.plannedLeaveDates
+      ? new Set(p.plannedLeaveDates)
+      : detectPostFmiLeaveDates(p.id, p.assignments, locations, allDates, excuseDateSet).dateSet;
+    const hasPreSplit = typeof p.plannedLeaveDays === 'number';
+    const plannedLeaveDaysVal = hasPreSplit
+      ? p.plannedLeaveDays!
+      : Math.min(p.ankaraDays, postFmiDateSet.size);
+    const netAnkaraDaysVal = hasPreSplit
+      ? p.ankaraDays
+      : Math.max(0, p.ankaraDays - plannedLeaveDaysVal);
+    return {
+      ...p,
+      resolvedUnit: p.unit || resolvePersonnelUnit({ id: p.id, fullName: p.fullName }),
+      plannedLeaveDaysVal,
+      netAnkaraDaysVal,
+      postFmiDateSet,
+      excuseDateSet,
+    };
+  });
 
   const ordered = [...enriched].sort((a, b) => {
     if (isAllUnits) {
@@ -112,7 +167,8 @@ export const downloadStatisticsReportHtml = ({
   const sumSbD = ordered.reduce((s, p) => s + p.ankaraStandbyDays, 0);
   const sumFmiP = ordered.reduce((s, p) => s + p.fmiPeriods, 0);
   const sumFmiD = ordered.reduce((s, p) => s + p.fmiDays, 0);
-  const sumAnkD = ordered.reduce((s, p) => s + p.ankaraDays, 0);
+  const sumPlanD = ordered.reduce((s, p) => s + p.plannedLeaveDaysVal, 0);
+  const sumAnkD = ordered.reduce((s, p) => s + p.netAnkaraDaysVal, 0);
   const sumTotD = ordered.reduce((s, p) => s + p.totalDays, 0);
 
   // Build SVG Stacked Bar Chart for Sheet 3
@@ -178,7 +234,8 @@ export const downloadStatisticsReportHtml = ({
           ? [{ val: p.ankaraStandbyDays, color: '#d97706', label: standbyBarLabel }]
           : []),
         { val: p.fmiDays, color: '#9333ea', label: 'FMI Dinlenme' },
-        { val: p.ankaraDays, color: '#10b981', label: ankaraLabel },
+        { val: p.plannedLeaveDaysVal, color: '#10b981', label: 'Tahmini Yıllık İzin (FMİ Sonrası)' },
+        { val: p.netAnkaraDaysVal, color: '#0ea5e9', label: ankaraLabel },
       ];
       const titlePrefix = isAllUnits ? `${p.resolvedUnit} · ` : '';
       const rects = segs
@@ -240,7 +297,8 @@ export const downloadStatisticsReportHtml = ({
           ${standbyCells}
           <td class="num purple">${p.fmiPeriods}</td>
           <td class="num bold purple">${p.fmiDays}</td>
-          <td class="num bold emerald">${p.ankaraDays}</td>
+          <td class="num bold emerald">${p.plannedLeaveDaysVal}</td>
+          <td class="num bold sky">${p.netAnkaraDaysVal}</td>
           <td class="num bold total-col">${p.totalDays}</td>
         </tr>`;
     })
@@ -256,7 +314,8 @@ export const downloadStatisticsReportHtml = ({
             ${hasSupportDuties ? `<td class="num bold cyan">${p.supportDutyDays}</td>` : ''}
             ${hasStandbyLocations ? `<td class="num bold amber">${p.ankaraStandbyDays}</td>` : ''}
             <td class="num bold purple">${p.fmiDays}</td>
-            <td class="num bold emerald">${p.ankaraDays}</td>
+            <td class="num bold emerald">${p.plannedLeaveDaysVal}</td>
+            <td class="num bold sky">${p.netAnkaraDaysVal}</td>
             <td class="num bold total-col">${p.totalDays}</td>
           </tr>`)
         .join('')
@@ -304,29 +363,7 @@ export const downloadStatisticsReportHtml = ({
     )
     .join('');
 
-  // Date sequence across season
-  const allDates: string[] = [];
-  {
-    let minD = seasonStartDate ? new Date(seasonStartDate + 'T00:00:00Z') : null;
-    let maxD = seasonEndDate ? new Date(seasonEndDate + 'T00:00:00Z') : null;
-    if (minD && isNaN(minD.getTime())) minD = null;
-    if (maxD && isNaN(maxD.getTime())) maxD = null;
-    ordered.forEach(p => {
-      p.assignments.forEach(a => {
-        const s = new Date(a.startDate + 'T00:00:00Z');
-        const e = new Date(a.endDate + 'T00:00:00Z');
-        if (!isNaN(s.getTime()) && (!minD || s < minD)) minD = s;
-        if (!isNaN(e.getTime()) && (!maxD || e > maxD)) maxD = e;
-      });
-    });
-    if (minD && maxD) {
-      const cur = new Date(minD);
-      while (cur <= maxD && allDates.length < 400) {
-        allDates.push(cur.toISOString().split('T')[0]);
-        cur.setUTCDate(cur.getUTCDate() + 1);
-      }
-    }
-  }
+  // Month grouping for Sayfa 4 grid
 
   const monthSpans: Array<{ label: string; count: number }> = [];
   allDates.forEach(dt => {
@@ -400,6 +437,12 @@ export const downloadStatisticsReportHtml = ({
                     const d = new Date(dt + 'T00:00:00Z');
                     const isWk = d.getUTCDay() === 0 || d.getUTCDay() === 6;
                     if (!a) {
+                      if (p.excuseDateSet.has(dt)) {
+                        return `<td class="gcell gmaz" title="Mazeret / İzinli (${dt})">MAZ</td>`;
+                      }
+                      if (p.postFmiDateSet.has(dt)) {
+                        return `<td class="gcell gizin" title="Tahmini Yıllık İzin (FMİ Sonrası) (${dt})">İZİN</td>`;
+                      }
                       return `<td class="gcell ${isWk ? 'gwk' : 'gank'}">·</td>`;
                     }
                     if (a.type === 'FMI') {
@@ -431,8 +474,8 @@ export const downloadStatisticsReportHtml = ({
               .join('');
 
             const gridCardTitle = isAllUnits
-              ? `Sayfa 4 · ${escapeHtml(slice.unitLabel)} · Program Takvimi (Günlük Grid · ${slice.rows.length} Personel)`
-              : 'Sayfa 4 · Program Takvimi (Günlük Grid)';
+              ? `Sayfa 4 · ${escapeHtml(slice.unitLabel)} · Program Takvimi (Günlük Grid · ${slice.rows.length} Personel) — İZİN: Tahmini Yıllık İzin (FMİ Sonrası) · ·: ${escapeHtml(ankaraLabel)}`
+              : `Sayfa 4 · Program Takvimi (Günlük Grid) — İZİN: Tahmini Yıllık İzin (FMİ Sonrası) · ·: ${escapeHtml(ankaraLabel)}`;
 
             return `
   <div class="card">
@@ -690,6 +733,7 @@ export const downloadStatisticsReportHtml = ({
   .grp-amber { background: #fef3c7 !important; color: #78350f; }
   .grp-purple { background: #f3e8ff !important; color: #581c87; }
   .grp-emerald { background: #d1fae5 !important; color: #065f46; }
+  .grp-sky { background: #e0f2fe !important; color: #0369a1; }
   .grp-slate { background: #cbd5e1 !important; color: #0f172a; }
   tr.zebra td { background: #f8fafc; }
   tr.unit-divider td { border-top: 2px solid #475569 !important; }
@@ -711,6 +755,7 @@ export const downloadStatisticsReportHtml = ({
   .amber { background: #fffbeb !important; color: #92400e; }
   .purple { background: #faf5ff !important; color: #6b21a8; }
   .emerald { background: #ecfdf5 !important; color: #065f46; }
+  .sky { background: #f0f9ff !important; color: #0369a1; }
   .total-col { background: #f1f5f9 !important; color: #0f172a; }
   .legend { display: flex; gap: 18px; flex-wrap: wrap; padding: 12px 18px 18px; font-size: 12px; font-weight: 600; }
   .legend-item { display: inline-flex; align-items: center; gap: 7px; }
@@ -718,6 +763,8 @@ export const downloadStatisticsReportHtml = ({
   .gcell { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 10px; font-weight: 700; text-align: center; padding: 4px 3px; min-width: 34px; }
   .gwk { background: #f1f5f9 !important; color: #cbd5e1; font-weight: 400; }
   .gank { background: #ffffff; color: #cbd5e1; font-weight: 400; }
+  .gizin { background: #d1fae5 !important; color: #065f46; }
+  .gmaz { background: #fee2e2 !important; color: #991b1b; }
   .gfmi { background: #f3e8ff !important; color: #6b21a8; }
   .gsup { background: #cffafe !important; color: #155e75; }
   .gsb { background: #fef3c7 !important; color: #92400e; }
@@ -757,7 +804,8 @@ export const downloadStatisticsReportHtml = ({
             ${hasSupportDuties ? `<th colspan="2" class="grp-cyan">${escapeHtml(supportBarLabel)}</th>` : ''}
             ${hasStandbyLocations ? `<th colspan="2" class="grp-amber">${escapeHtml(standbyBarLabel)}</th>` : ''}
             <th colspan="2" class="grp-purple">FMI Dinlenme</th>
-            <th rowspan="2" class="grp-emerald">${escapeHtml(ankaraLabel)} (Gün)</th>
+            <th rowspan="2" class="grp-emerald">Tahmini Yıllık İzin (Gün)</th>
+            <th rowspan="2" class="grp-sky">${escapeHtml(ankaraLabel)} (Gün)</th>
             <th rowspan="2" class="grp-slate">Toplam Gün Sayısı</th>
           </tr>
           <tr>
@@ -782,6 +830,7 @@ export const downloadStatisticsReportHtml = ({
             ${hasStandbyLocations ? `<td class="num">${sumSbP}</td><td class="num">${sumSbD}</td>` : ''}
             <td class="num">${sumFmiP}</td>
             <td class="num">${sumFmiD}</td>
+            <td class="num">${sumPlanD}</td>
             <td class="num">${sumAnkD}</td>
             <td class="num">${sumTotD}</td>
           </tr>
@@ -806,7 +855,8 @@ export const downloadStatisticsReportHtml = ({
       ${hasSupportDuties ? `<span class="legend-item"><span class="dot" style="background:#0891b2"></span>${escapeHtml(supportBarLabel)}</span>` : ''}
       ${hasStandbyLocations ? `<span class="legend-item"><span class="dot" style="background:#d97706"></span>${escapeHtml(standbyBarLabel)}</span>` : ''}
       <span class="legend-item"><span class="dot" style="background:#9333ea"></span>FMI Dinlenme</span>
-      <span class="legend-item"><span class="dot" style="background:#10b981"></span>${escapeHtml(ankaraLabel)}</span>
+      <span class="legend-item"><span class="dot" style="background:#10b981"></span>Tahmini Yıllık İzin (FMİ Sonrası)</span>
+      <span class="legend-item"><span class="dot" style="background:#0ea5e9"></span>${escapeHtml(ankaraLabel)}</span>
     </div>
     ${isAllUnits ? `
     <div class="scroll" style="border-top: 1px solid #cbd5e1;">
@@ -819,7 +869,8 @@ export const downloadStatisticsReportHtml = ({
             ${hasSupportDuties ? `<th class="grp-cyan">${escapeHtml(supportBarLabel)} (Gün)</th>` : ''}
             ${hasStandbyLocations ? `<th class="grp-amber">${escapeHtml(standbyBarLabel)} (Gün)</th>` : ''}
             <th class="grp-purple">FMI Dinlenme (Gün)</th>
-            <th class="grp-emerald">${escapeHtml(ankaraLabel)} (Gün)</th>
+            <th class="grp-emerald">Tahmini Yıllık İzin (Gün)</th>
+            <th class="grp-sky">${escapeHtml(ankaraLabel)} (Gün)</th>
             <th class="grp-slate">Toplam Gün</th>
           </tr>
         </thead>

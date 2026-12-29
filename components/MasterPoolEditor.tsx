@@ -159,12 +159,14 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
         count: 0,
         dutyDays: 0,
         ankaraMesaiDays: 0,
+        plannedLeaveDays: 0,
         standbyDays: 0,
         fmiDays: 0,
       };
     }
     let duty = 0;
     let mesai = 0;
+    let plannedLeave = 0;
     let standby = 0;
     let fmi = 0;
     filteredPool.forEach(p => {
@@ -172,6 +174,7 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
       if (!item) return;
       duty += item.dutyDays;
       mesai += item.ankaraMesaiDays;
+      plannedLeave += item.plannedLeaveDays;
       standby += item.standbyDays;
       fmi += item.fmiDays;
     });
@@ -179,6 +182,7 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
       count,
       dutyDays: Math.round(duty / count),
       ankaraMesaiDays: Math.round(mesai / count),
+      plannedLeaveDays: Math.round(plannedLeave / count),
       standbyDays: Math.round(standby / count),
       fmiDays: Math.round(fmi / count),
     };
@@ -355,6 +359,9 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
               <span className="text-sky-700">
                 Ankara Mesai: <strong>≈{filteredApproxAverages.ankaraMesaiDays}G</strong>
               </span>
+              <span className="text-emerald-700" title="FMİ sonrası oluşan 2–3 günlük tahmini yıllık izin boşlukları">
+                Planlı İzin: <strong>≈{filteredApproxAverages.plannedLeaveDays}G</strong>
+              </span>
               <span className="text-amber-700">
                 Bekleme: <strong>≈{filteredApproxAverages.standbyDays}G</strong>
               </span>
@@ -408,6 +415,7 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
                   totalSeasonDays: approxSummary.totalSeasonDays,
                   dutyDays: 0,
                   ankaraMesaiDays: approxSummary.totalSeasonDays,
+                  plannedLeaveDays: 0,
                   standbyDays: 0,
                   fmiDays: 0,
                   hasStandby: false,
@@ -552,8 +560,8 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
                       className="py-1.5 px-3"
                       title={
                         approx.isKosul2Tasra
-                          ? `Koşul 2 Taşra takribi ${approx.totalSeasonDays} gün dağılımı (kesin değildir): 28G Ankara Bekleme + Maks. 14G (2×7G) Ankara Mesai; kalan tüm süre kendi taşra görevinde ve FMİ dönüşlerinde (≈${approx.dutyDays}G Görev + ≈${approx.ankaraMesaiDays}G Ankara Mesai + ≈${approx.standbyDays}G Bekleme + ≈${approx.fmiDays}G FMI)`
-                          : `Görev katsayısına göre takribi ${approx.totalSeasonDays} gün dağılımı (kesin değildir): ≈${approx.dutyDays}G Görev + ≈${approx.ankaraMesaiDays}G Ankara Mesai + ≈${approx.standbyDays}G Bekleme + ≈${approx.fmiDays}G FMI`
+                          ? `Koşul 2 Taşra takribi ${approx.totalSeasonDays} gün dağılımı (kesin değildir): 28G Ankara Bekleme + Maks. 14G Ankara Mesai/Planlı İzin; kalan tüm süre kendi taşra görevinde ve FMİ dönüşlerinde (≈${approx.dutyDays}G Görev + ≈${approx.ankaraMesaiDays}G Ankara Mesai + ≈${approx.plannedLeaveDays}G Planlı İzin + ≈${approx.standbyDays}G Bekleme + ≈${approx.fmiDays}G FMI)`
+                          : `Görev katsayısına göre takribi ${approx.totalSeasonDays} gün dağılımı (kesin değildir): ≈${approx.dutyDays}G Görev + ≈${approx.ankaraMesaiDays}G Ankara Mesai + ≈${approx.plannedLeaveDays}G Planlı İzin (FMİ sonrası 2–3G boşluklar) + ≈${approx.standbyDays}G Bekleme + ≈${approx.fmiDays}G FMI`
                       }
                     >
                       <div
@@ -581,9 +589,16 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
                           <span className="text-slate-500 font-sans">FMI</span>
                           <strong className="text-slate-600">≈{approx.fmiDays}G</strong>
                         </div>
+                        <div
+                          className="col-span-2 flex items-center justify-between gap-1.5 border-t border-emerald-200/70 pt-0.5 mt-0.5 text-emerald-800"
+                          title="FMİ sonrası oluşan 2–3 günlük tahmini yıllık izin günleri"
+                        >
+                          <span className="font-sans font-medium whitespace-nowrap">Planlı İzin (FMİ Sonrası)</span>
+                          <strong className="text-emerald-700">≈{approx.plannedLeaveDays}G</strong>
+                        </div>
                         {approx.isKosul2Tasra && (
                           <div className="col-span-2 text-[9.5px] font-sans font-semibold text-amber-800 border-t border-amber-200/70 pt-0.5 mt-0.5 text-center">
-                            Koşul 2 · 28G Bekleme + Maks. 14G Mesai
+                            Koşul 2 · 28G Bekleme + Maks. 14G Mesai/İzin
                           </div>
                         )}
                       </div>
