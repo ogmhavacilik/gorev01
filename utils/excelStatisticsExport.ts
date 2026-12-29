@@ -18,6 +18,7 @@ import {
   isBell429StandbyRegion,
   isBell429TasraPerson,
   isBirimAmiriOrSecondary,
+  isPersonnelTasra,
   resolveLocationFleetUnit,
   resolvePersonnelUnit,
   sortPersonnelMasterPool,
@@ -641,14 +642,21 @@ export const buildStatisticsWorkbookBuffer = async ({
   const withUnit = personnelStats.map(p => {
     const resolvedUnit = (p.unit ||
       resolvePersonnelUnit({ id: p.id, fullName: p.fullName })) as UnitLabel;
+    const rp = rawPersonById.get(p.id);
     const isTasra =
       (department === 'Bell-429' || resolvedUnit === 'Bell-429') &&
-      isBell429TasraPerson({ fullName: p.fullName });
-    const rp = rawPersonById.get(p.id);
+      (rp ? isPersonnelTasra(rp) : isBell429TasraPerson({ fullName: p.fullName }));
     const excuseSet = new Set(rp ? getPersonExcuses(rp).map(e => e.date) : []);
     const postFmiDateSet = p.plannedLeaveDates
       ? new Set(p.plannedLeaveDates)
-      : detectPostFmiLeaveDates(p.id, p.assignments, locations, allDates, excuseSet).dateSet;
+      : detectPostFmiLeaveDates(
+          p.id,
+          p.assignments,
+          locations,
+          allDates,
+          excuseSet,
+          resolvedUnit
+        ).dateSet;
     const hasExplicitSplit = typeof p.plannedLeaveDays === 'number';
     const plannedLeaveDays = hasExplicitSplit ? p.plannedLeaveDays! : postFmiDateSet.size;
     const netAnkaraDays = hasExplicitSplit
@@ -1137,6 +1145,218 @@ export const buildStatisticsWorkbookBuffer = async ({
     if (overallSummaryRow && sortedForExcel.length > 0) {
       s1OverallRowNum = nextSummaryRow++;
       writeUnitAggregateRow(s1OverallRowNum, 'Σ', overallSummaryRow, 'FFE2E8F0', 'FF0F172A', true);
+    }
+
+    // Ankara 1 + Ankara 2 Kişi Bazlı Bekleme ve Ortalama Doğrulama Tablosu (TÜMÜ Sayfa 1)
+    if (hasStandbyLocations && standbyDaysColIdx >= 0) {
+      const standbyLocs = locations.filter(isBell429StandbyRegion);
+      const sb1Loc =
+        standbyLocs.find(l => l.id === 'reg-ankara-1-bekleme' || /ankara\s*1/i.test(l.name || '')) ||
+        standbyLocs[0];
+      const sb2Loc =
+        standbyLocs.find(
+          l => l !== sb1Loc && (l.id === 'reg-ankara-2-bekleme' || /ankara\s*2/i.test(l.name || ''))
+        ) || standbyLocs.find(l => l !== sb1Loc);
+
+      const b429All = sortedForExcel.filter(p => p.resolvedUnit === 'Bell-429');
+      const b429Tasra = b429All.filter(p => p.isTasra);
+      const b429NonTasra = b429All.filter(p => !p.isTasra);
+      const orderedB429 = [...b429Tasra, ...b429NonTasra];
+
+      if (orderedB429.length > 0) {
+        let curRow = nextSummaryRow + 2;
+        ws1.mergeCells(`A${curRow}:G${curRow}`);
+        const secTitle = ws1.getCell(`A${curRow}`);
+        secTitle.value = 'ANKARA 1/2 BEKLEME — KİŞİ BAZLI TOPLAM VE ORTALAMA DOĞRULAMASI (BELL-429)';
+        secTitle.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FF78350F' } };
+        secTitle.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+        secTitle.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+        secTitle.border = headerBorder;
+        ws1.getRow(curRow).height = 22;
+        curRow += 1;
+
+        const subHeaders = [
+          'Sıra',
+          'Personel Adı',
+          'Grup',
+          sb1Loc?.name || 'Ankara 1 Bekleme',
+          sb2Loc?.name || 'Ankara 2 Bekleme',
+          'Toplam (Ankara 1+2)',
+          'Periyot',
+        ];
+        const hdrRow = ws1.getRow(curRow);
+        hdrRow.height = 21;
+        subHeaders.forEach((h, ci) => {
+          const c = hdrRow.getCell(ci + 1);
+          c.value = h;
+          c.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: 'FF334155' } };
+          c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFDE68A' } };
+          c.alignment = { vertical: 'middle', horizontal: ci <= 2 ? 'left' : 'center', wrapText: true };
+          c.border = headerBorder;
+        });
+        curRow += 1;
+
+        const b429StartRow = curRow;
+        const tasraStartRow = curRow;
+        let tasraEndRow = curRow - 1;
+        let nonTasraStartRow = curRow;
+        let nonTasraEndRow = curRow - 1;
+
+        const getLocDays = (p: (typeof sortedForExcel)[number], locObj?: Location) =>
+          locObj
+            ? p.assignments
+                .filter(a => a.type === 'GOREV' && a.locationId === locObj.id)
+                .reduce((acc, a) => acc + getDaysDiff(a.startDate, a.endDate), 0)
+            : 0;
+
+        orderedB429.forEach((p, idx) => {
+          const rNum = curRow++;
+          if (idx < b429Tasra.length) {
+            tasraEndRow = rNum;
+            nonTasraStartRow = rNum + 1;
+          } else {
+            nonTasraEndRow = rNum;
+          }
+          const d1 = getLocDays(p, sb1Loc);
+          const d2 = getLocDays(p, sb2Loc);
+          const row = ws1.getRow(rNum);
+          row.height = 19;
+          const rowBg = p.isTasra ? 'FFFFFBEB' : idx % 2 === 1 ? 'FFF8FAFC' : 'FFFFFFFF';
+          const vals: Array<number | string | { formula: string; result: number }> = [
+            idx + 1,
+            p.fullName,
+            p.isTasra ? 'Taşra' : 'Taşra Hariç',
+            d1,
+            d2,
+            { formula: `D${rNum}+E${rNum}`, result: d1 + d2 },
+            p.ankaraStandbyPeriods,
+          ];
+          vals.forEach((v, ci) => {
+            const c = row.getCell(ci + 1);
+            c.value = v;
+            c.font = {
+              name: 'Calibri',
+              size: 10,
+              bold: ci === 5,
+              color: { argb: ci === 5 ? 'FF92400E' : 'FF0F172A' },
+            };
+            c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: rowBg } };
+            c.border = thinBorder;
+            c.alignment = {
+              vertical: 'middle',
+              horizontal: ci === 0 || ci === 2 || ci === 6 ? 'center' : ci === 1 ? 'left' : 'right',
+            };
+            if (ci >= 3) c.numFmt = '#,##0';
+          });
+        });
+
+        const b429EndRow = curRow - 1;
+        const avgRowSpecs: Array<{
+          label: string;
+          start: number;
+          end: number;
+          subset: typeof orderedB429;
+          bg: string;
+          fg: string;
+          summaryIdx: number;
+        }> = [
+          {
+            label: 'Bell-429 (Taşra Dahil) Ort.',
+            start: b429StartRow,
+            end: b429EndRow,
+            subset: orderedB429,
+            bg: 'FFE2E8F0',
+            fg: 'FF0F172A',
+            summaryIdx: unitSummaryRows.findIndex(u => u.label === 'Bell-429 (Taşra Dahil)'),
+          },
+          ...(b429Tasra.length > 0
+            ? [
+                {
+                  label: 'Bell-429 (Taşra) Ort.',
+                  start: tasraStartRow,
+                  end: tasraEndRow,
+                  subset: b429Tasra,
+                  bg: 'FFFEF3C7',
+                  fg: 'FF92400E',
+                  summaryIdx: unitSummaryRows.findIndex(u => u.label === 'Bell-429 (Taşra)'),
+                },
+              ]
+            : []),
+          ...(b429NonTasra.length > 0
+            ? [
+                {
+                  label: 'Bell-429 (Taşra Hariç) Ort.',
+                  start: nonTasraStartRow,
+                  end: nonTasraEndRow,
+                  subset: b429NonTasra,
+                  bg: 'FFECFDF5',
+                  fg: 'FF065F46',
+                  summaryIdx: unitSummaryRows.findIndex(u => u.label === 'Bell-429 (Taşra Hariç)'),
+                },
+              ]
+            : []),
+        ];
+
+        const sbDaysLetter = colIndexToLetter(standbyDaysColIdx);
+        const sbPerLetter = colIndexToLetter(standbyDaysColIdx - 1);
+
+        avgRowSpecs.forEach(spec => {
+          const rNum = curRow++;
+          const row = ws1.getRow(rNum);
+          row.height = 20;
+          const nSub = Math.max(1, spec.subset.length);
+          const avgD1 = Number(
+            (spec.subset.reduce((s, p) => s + getLocDays(p, sb1Loc), 0) / nSub).toFixed(1)
+          );
+          const avgD2 = Number(
+            (spec.subset.reduce((s, p) => s + getLocDays(p, sb2Loc), 0) / nSub).toFixed(1)
+          );
+          const avgTot = Number(
+            (spec.subset.reduce((s, p) => s + p.ankaraStandbyDays, 0) / nSub).toFixed(1)
+          );
+          const avgPer = Number(
+            (spec.subset.reduce((s, p) => s + p.ankaraStandbyPeriods, 0) / nSub).toFixed(1)
+          );
+          const cells: Array<number | string | { formula: string; result: number }> = [
+            'Ø',
+            spec.label,
+            `${spec.subset.length} Kişi`,
+            { formula: `AVERAGE(D${spec.start}:D${spec.end})`, result: avgD1 },
+            { formula: `AVERAGE(E${spec.start}:E${spec.end})`, result: avgD2 },
+            { formula: `AVERAGE(F${spec.start}:F${spec.end})`, result: avgTot },
+            { formula: `AVERAGE(G${spec.start}:G${spec.end})`, result: avgPer },
+          ];
+          cells.forEach((v, ci) => {
+            const c = row.getCell(ci + 1);
+            c.value = v;
+            c.font = { name: 'Calibri', size: 10, bold: true, color: { argb: spec.fg } };
+            c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: spec.bg } };
+            c.border = thinBorder;
+            c.alignment = {
+              vertical: 'middle',
+              horizontal: ci === 0 || ci === 2 ? 'center' : ci === 1 ? 'left' : 'right',
+            };
+            if (ci >= 3) c.numFmt = '#,##0.0';
+          });
+
+          if (spec.summaryIdx >= 0) {
+            const s1Row = s1FirstDataRow + spec.summaryIdx;
+            ws1.getCell(`${sbDaysLetter}${s1Row}`).value = {
+              formula: `ROUND(F${rNum},1)`,
+              result: avgTot,
+            };
+            ws1.getCell(`${sbPerLetter}${s1Row}`).value = {
+              formula: `ROUND(G${rNum},1)`,
+              result: avgPer,
+            };
+          }
+        });
+
+        // Ensure column widths fit the verification table comfortably without shrinking main columns
+        if ((ws1.getColumn(4).width || 0) < 18) ws1.getColumn(4).width = 18;
+        if ((ws1.getColumn(5).width || 0) < 18) ws1.getColumn(5).width = 18;
+        if ((ws1.getColumn(6).width || 0) < 19) ws1.getColumn(6).width = 19;
+      }
     }
   } else {
     sortedForExcel.forEach((d, idx) => {
@@ -2250,7 +2470,7 @@ export const buildStatisticsWorkbookBuffer = async ({
       ...(unitHasStandby ? ['AB1/AB2: Ankara Bekleme'] : []),
       ...(unitHasSupport ? [`* : ${supportBarLabel}`] : []),
       'FMI: Dinlenme',
-      'İZİN: Tahmini Yıllık İzin (FMİ Sonrası)',
+      'İZİN: Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması)',
       `· : ${ankaraLabel}`,
       'Sağ Tablo: EĞERSAY (COUNTIF) & TOPLA (SUM) Formüllüdür',
     ];
@@ -3878,6 +4098,11 @@ export const buildExportStatisticsParams = ({
     conditions.endDate
   );
 
+  const locById = new Map<string, Location>();
+  locations.forEach(l => locById.set(l.id, l));
+  const isStandbyAssignment = (a: RosterAssignment) =>
+    Boolean(a.locationId && isBell429StandbyRegion(locById.get(a.locationId) || { id: a.locationId }));
+
   const personnelStats: ExcelPersonStat[] = sortPersonnelMasterPool(personnel).map(p => {
     const personAssignments = assignments
       .filter(a => a.personnelId === p.id)
@@ -3886,7 +4111,7 @@ export const buildExportStatisticsParams = ({
       a =>
         a.type === 'GOREV' &&
         !a.isSupportDuty &&
-        !(hasBell429Context && a.locationId && isBell429StandbyRegion({ id: a.locationId }))
+        !(hasBell429Context && isStandbyAssignment(a))
     );
     const supportAssignments = personAssignments.filter(
       a => a.type === 'GOREV' && Boolean(a.isSupportDuty)
@@ -3896,8 +4121,7 @@ export const buildExportStatisticsParams = ({
         a.type === 'GOREV' &&
         hasBell429Context &&
         (department === 'Bell-429' || resolvePersonnelUnit(p) === 'Bell-429') &&
-        a.locationId &&
-        isBell429StandbyRegion({ id: a.locationId })
+        isStandbyAssignment(a)
     );
     const fmiAssignments = personAssignments.filter(a => a.type === 'FMI');
     const dutyDays = fieldAssignments.reduce((acc, c) => acc + getDaysDiff(c.startDate, c.endDate), 0);
@@ -3914,7 +4138,8 @@ export const buildExportStatisticsParams = ({
       personAssignments,
       locations,
       allSeasonDates,
-      excuseSet
+      excuseSet,
+      resolvePersonnelUnit(p)
     );
     const grossAnkaraDays = Math.max(
       0,

@@ -56,9 +56,11 @@ import {
   getLocationBaseDailyCount,
   getRegionsForDepartment,
   getRoleDefinitions,
+  getTasraStandbyTargetDays,
   isBell429StandbyRegion,
   isBell429TasraPerson,
   isDaireBaskanYardimcisi,
+  isPersonnelTasra,
   MASTER_UNIT_SORT_ORDER,
   normalizeBell429Pilot,
   parsePersonnelFile,
@@ -413,6 +415,19 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
       setStudentPilotModalPerson(targetPerson.name);
     }
 
+    if (field === 'tasraStandbyDays') {
+      const num = parseInt(String(value), 10);
+      const snapped = isNaN(num) ? 0 : Math.max(0, Math.round(num / 7) * 7);
+      setPersonnel(prev =>
+        prev.map(p =>
+          p.id === id || isPersonnelTasra(p)
+            ? { ...p, tasraStandbyDays: snapped }
+            : p
+        )
+      );
+      return;
+    }
+
     setPersonnel(prev =>
       prev.map(p => {
         if (p.id !== id) return p;
@@ -514,11 +529,11 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
             nextTasra &&
             (typeof updated.tasraStandbyDays !== 'number' || isNaN(updated.tasraStandbyDays))
           ) {
-            updated.tasraStandbyDays = 28;
+            const existingTasra = prev.find(other => other.id !== p.id && isPersonnelTasra(other));
+            updated.tasraStandbyDays = existingTasra
+              ? getTasraStandbyTargetDays(existingTasra)
+              : 28;
           }
-        } else if (field === 'tasraStandbyDays') {
-          const num = parseInt(String(value), 10);
-          updated.tasraStandbyDays = isNaN(num) ? 0 : Math.max(0, Math.round(num / 7) * 7);
         }
 
         return updated;
@@ -2131,9 +2146,9 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                   />
                   <span>
                     <strong className="block text-slate-900">
-                      Taşra Ekipleri Ankara Bekleme Kuralı (Varsayılan 28G · 7&apos;nin Katları)
+                      Taşra Ekipleri Ankara Bekleme Kuralı (7&apos;nin Katları)
                     </strong>
-                    Taşra personeli varsayılan 28G (4 periyot; Tek Ana Havuz&apos;dan kişi bazlı daima 7&apos;nin katları olacak şekilde artırılıp azaltılabilir) Ankara Bekleme (en fazla 7G blok, ardışık olmayan) yapacak şekilde dağıtılır.
+                    Belirlenen yedi&apos;nin katsayılarına göre birebir rapor uygulanır. Tek Ana Havuz&apos;da bir taşra personelinin Ankara Bekleme günü değiştirildiğinde tüm taşra personeli aynı değere eşitlenir (varsayılan 28G = 4 periyot; en fazla 7G blok, ardışık olmayan).
                   </span>
                 </label>
 
@@ -2185,7 +2200,7 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                     </h3>
                     <p className="text-xs text-slate-500 mt-0.5">
                       {isPilot
-                        ? 'Bölge yerleşik pilotlarının (Muğla-Ula, İzmir, Antalya) görev, 28+14 gün Ankara ve birlikte/değişmeli çalışma düzenini seçin.'
+                        ? 'Bölge yerleşik pilotlarının (Muğla-Ula, İzmir, Antalya) görev, belirlenen 7\'nin katları bekleme / Ankara mesai ve birlikte/değişmeli çalışma düzenini seçin.'
                         : 'Bölge yerleşik teknisyenlerinin (Antalya: Dursun Şimşek, İzmir: Ümit Naillioğlu) görev ve 5 günlük destekleme düzenini seçin.'}
                     </p>
                   </div>
@@ -2202,10 +2217,10 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                       {
                         mode: 'KOSUL_2' as Bell429PilotConditionMode,
                         title: isPilot
-                          ? 'Koşul 2 — Bölge Yerleşik Pilot (28G Bekleme + Maks. 14G Mesai)'
+                          ? "Koşul 2 — Bölge Yerleşik Pilot (7'nin Katları Bekleme + Maks. 14G Mesai)"
                           : 'Koşul 2 — Bölge Yerleşik Teknisyen + 14 Gün Görev Değişimi',
                         desc: isPilot
-                          ? 'Muğla-Ula (Hakan Kozlu, Bilge Erdoğan), İzmir (Gürhan Aydın, Serhat İvecan) ve Antalya (Yücel Kıvrak, Adem Bilgin) pilotları yalnızca bindirmeli/değişimli olmak zorunda değildir; gerektiğinde aynı görev yerinde birbirleriyle beraber de görev yapabilirler. Ankara’da toplam 28 gün (4×7G, ardışık olmayan) Bekleme + en fazla 14 gün (maks. 14G, 2×7G ayrı haftalar) Ankara Mesai tutarlar; bu 28 + maks. 14 gün dışındaki (FMİ hariç) tüm süreçte Ankara’da tutulmadan kendi taşra görev yerlerinde birbirleriyle değişmeli veya beraber görevde kalırlar. Bekleme haftalarında ikincil sorumlulukları varsa ilgili birimin haftalık Ankara kadrosuna da sayılırlar.'
+                          ? "Muğla-Ula (Hakan Kozlu, Bilge Erdoğan), İzmir (Gürhan Aydın, Serhat İvecan) ve Antalya (Yücel Kıvrak, Adem Bilgin) pilotları yalnızca bindirmeli/değişimli olmak zorunda değildir; gerektiğinde aynı görev yerinde birbirleriyle beraber de görev yapabilirler. Belirlenen yedi'nin katsayılarına göre birebir rapor uygulanır. Ankara Bekleme (ardışık olmayan en fazla 7G bloklar) ve en fazla 14 gün (2×7G ayrı haftalar) Ankara Mesai dışındaki (FMİ hariç) tüm süreçte Ankara’da tutulmadan kendi taşra görev yerlerinde birbirleriyle değişmeli veya beraber görevde kalırlar. Bekleme haftalarında ikincil sorumlulukları varsa ilgili birimin haftalık Ankara kadrosuna da sayılırlar."
                           : 'Dursun Şimşek (Antalya) ve Ümit Naillioğlu (İzmir) görev sonrası FMI → Salı/Çarşamba Ankara Mesai → Perşembe başlayan 1 hafta Ankara Bekleme yapar; o 2 haftalık süreçte Ankara’dan giden Bell-429 teknisyeni tam 14 günlük normal görev yaparak haftalık düzeni bozmaz.',
                       },
                     ]

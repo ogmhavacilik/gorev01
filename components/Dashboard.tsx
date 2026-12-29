@@ -209,6 +209,11 @@ const Dashboard: React.FC<DashboardProps> = ({
       curDate.setUTCDate(curDate.getUTCDate() + 1);
     }
 
+    const locById = new Map<string, Location>();
+    locations.forEach(l => locById.set(l.id, l));
+    const isStandbyAssignment = (a: RosterAssignment) =>
+      Boolean(a.locationId && isBell429StandbyRegion(locById.get(a.locationId) || { id: a.locationId }));
+
     const computed = personnel.map(p => {
       const personAssignments = assignments
         .filter(a => a.personnelId === p.id)
@@ -218,7 +223,7 @@ const Dashboard: React.FC<DashboardProps> = ({
         a =>
           a.type === 'GOREV' &&
           !a.isSupportDuty &&
-          !(hasBell429Context && a.locationId && isBell429StandbyRegion({ id: a.locationId }))
+          !(hasBell429Context && isStandbyAssignment(a))
       );
       const supportAssignments = personAssignments.filter(
         a => a.type === 'GOREV' && Boolean(a.isSupportDuty)
@@ -228,8 +233,7 @@ const Dashboard: React.FC<DashboardProps> = ({
           a.type === 'GOREV' &&
           hasBell429Context &&
           (department === 'Bell-429' || resolvePersonnelUnit({ id: p.id, fullName: p.name }) === 'Bell-429') &&
-          a.locationId &&
-          isBell429StandbyRegion({ id: a.locationId })
+          isStandbyAssignment(a)
       );
 
       const dutyDays = fieldAssignments.reduce(
@@ -274,7 +278,8 @@ const Dashboard: React.FC<DashboardProps> = ({
         personAssignments,
         locations,
         datesList,
-        excuseDates
+        excuseDates,
+        resolvePersonnelUnit(p)
       );
       const plannedLeaveDays = Math.min(grossAnkaraDays, postFmiLeave.totalDays);
       const ankaraDays = Math.max(0, grossAnkaraDays - plannedLeaveDays);
@@ -632,7 +637,8 @@ const Dashboard: React.FC<DashboardProps> = ({
       const loc = locations.find(l => l.id === a.locationId);
       const days = getDaysDiff(a.startDate, a.endDate);
       const isStandby =
-        hasBell429Context && a.locationId && isBell429StandbyRegion({ id: a.locationId });
+        hasBell429Context &&
+        Boolean(a.locationId && isBell429StandbyRegion(loc || { id: a.locationId }));
       const isSupport = Boolean(a.isSupportDuty);
       return {
         key: `${person.id}-${a.id || a.startDate}-${a.locationId || a.type}-${isSupport ? 'sup' : 'std'}`,
@@ -1949,7 +1955,7 @@ const Dashboard: React.FC<DashboardProps> = ({
                   return (
                     <td
                       key={`${keyPrefix}-${p.id}-${dt}`}
-                      title={`Tahmini Yıllık İzin (FMİ Sonrası) (${dt})`}
+                      title={`Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması) (${dt})`}
                       className="border border-emerald-400 bg-emerald-100 text-emerald-900 text-center font-mono font-bold text-[9.5px] px-1 py-1 min-w-[34px]"
                     >
                       İZİN

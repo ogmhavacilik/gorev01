@@ -273,7 +273,8 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
         assignments,
         locations,
         allDates,
-        pExcuseDates
+        pExcuseDates,
+        resolvePersonnelUnit(p)
       );
       if (res.dateSet.size > 0) {
         map.set(p.id, res.dateSet);
@@ -559,7 +560,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
         const label = excuseReason
           ? `Mazeret (${excuseReason})`
           : isPostFmiLeave
-          ? 'Tahmini Yıllık İzin (FMİ Sonrası)'
+          ? 'Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması)'
           : `${status.label}${status.isFixed ? ' (Sabit)' : ''}`;
         row += `;"${label}"`;
       });
@@ -864,7 +865,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
             </div>
             <div className="flex items-center gap-1.5">
               <span className="inline-block w-3 h-3 rounded-sm border bg-emerald-100 border-emerald-400" />
-              <span className="font-medium text-emerald-800">Tahmini Yıllık İzin (FMİ Sonrası)</span>
+              <span className="font-medium text-emerald-800">Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması)</span>
             </div>
             <div className="flex items-center gap-1.5">
               <Pin className="w-3 h-3 text-sky-600" />
@@ -1045,7 +1046,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                         const isSelected = selectedSwapId && status.id === selectedSwapId;
                         const canClick = isSwapMode;
                         const baseLabel = isPostFmiLeave
-                          ? 'Tahmini Yıllık İzin (FMİ Sonrası Boşluk)'
+                          ? 'Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması)'
                           : status.label;
 
                         return (

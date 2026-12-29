@@ -401,10 +401,10 @@ const AmirlikAndRulesPanel: React.FC<AmirlikAndRulesPanelProps> = ({
           <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
             <div className="px-4 py-3 bg-slate-50 border-b border-slate-200">
               <h3 className="text-sm font-bold text-slate-900">
-                Taşra Ekipleri — 28 Gün Ankara Bekleme Dağılım Denetimi
+                Taşra Ekipleri — Ankara Bekleme Dağılım Denetimi
               </h3>
               <p className="text-[11px] text-slate-500 mt-0.5">
-                Hedef: 6 ayda toplam 28 gün, tek blok en fazla 7 gün, ardışık olmayan haftalar halinde dengeli dağılım.
+                Belirlenen yedi&apos;nin katsayılarına göre birebir rapor uygulanır (tek blok en fazla 7 gün, ardışık olmayan haftalar halinde dengeli dağılım).
               </p>
             </div>
             <div className="overflow-x-auto">

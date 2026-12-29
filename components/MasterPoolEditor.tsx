@@ -189,11 +189,7 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
         return next;
       });
     }
-    setTasraInputDrafts(prev => {
-      const next = { ...prev };
-      delete next[personId];
-      return next;
-    });
+    setTasraInputDrafts({});
     onUpdatePersonField(personId, 'tasraStandbyDays', snapped);
   };
 
@@ -423,7 +419,7 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
             <span>
               <strong>Uyarı:</strong> Taşra personeli için <strong>Ankara Bekleme</strong> günü her zaman{' '}
               <strong>7&apos;nin katları</strong> olmalıdır (1 periyot = 7 gün · örn. 7, 14, 21,{' '}
-              <strong>28 = 4 periyot</strong>, 35, 42).
+              <strong>28 = 4 periyot</strong>, 35, 42). Bir taşra personelinin değeri değiştirildiğinde diğer tüm taşra personeli de aynı değere otomatik eşitlenir.
             </span>
           </div>
         )}
@@ -622,7 +618,7 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
                       className="py-1.5 px-3"
                       title={
                         approx.isKosul2Tasra
-                          ? `Koşul 2 Taşra takribi ${approx.totalSeasonDays} gün dağılımı (kesin değildir): 28G Ankara Bekleme + Maks. 14G Ankara Mesai/Planlı İzin; kalan tüm süre kendi taşra görevinde ve FMİ dönüşlerinde (≈${approx.dutyDays}G Görev + ≈${approx.ankaraMesaiDays}G Ankara Mesai + ≈${approx.plannedLeaveDays}G Planlı İzin + ≈${approx.standbyDays}G Bekleme + ≈${approx.fmiDays}G FMI)`
+                          ? `Koşul 2 Taşra takribi ${approx.totalSeasonDays} gün dağılımı (kesin değildir; belirlenen yedi'nin katsayılarına göre birebir rapor uygulanır): ${getTasraStandbyTargetDays(p)}G Ankara Bekleme + Maks. 14G Ankara Mesai/Planlı İzin; kalan tüm süre kendi taşra görevinde ve FMİ dönüşlerinde (≈${approx.dutyDays}G Görev + ≈${approx.ankaraMesaiDays}G Ankara Mesai + ≈${approx.plannedLeaveDays}G Planlı İzin + ≈${approx.standbyDays}G Bekleme + ≈${approx.fmiDays}G FMI)`
                           : `Görev katsayısına göre takribi ${approx.totalSeasonDays} gün dağılımı (kesin değildir): ≈${approx.dutyDays}G Görev + ≈${approx.ankaraMesaiDays}G Ankara Mesai + ≈${approx.plannedLeaveDays}G Planlı İzin (FMİ sonrası 2–3G boşluklar) + ≈${approx.standbyDays}G Bekleme + ≈${approx.fmiDays}G FMI`
                       }
                     >
@@ -683,7 +679,7 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
                           <button
                             type="button"
                             onClick={() => onUpdatePersonField(p.id, 'isTasra', true)}
-                            title="Taşra Ekibi (Ankara Bekleme hedef günü düzenlenebilir, varsayılan 28G)"
+                            title="Taşra Ekibi (Ankara Bekleme hedef günü düzenlenebilir; değiştirildiğinde tüm taşra personeli otomatik eşitlenir)"
                             className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
                               isTasra
                                 ? 'bg-amber-500 text-white border-amber-500'
@@ -735,16 +731,8 @@ const MasterPoolEditor: React.FC<MasterPoolEditorProps> = ({
                                     }
                                     const parsed = parseInt(raw, 10);
                                     if (!isNaN(parsed) && parsed >= 0 && parsed <= maxTasraMultipleOf7 && parsed % 7 === 0) {
-                                      setTasraInputDrafts(prev => {
-                                        const next = { ...prev };
-                                        delete next[p.id];
-                                        return next;
-                                      });
-                                      setTasraInvalidWarning(prev => {
-                                        const next = { ...prev };
-                                        delete next[p.id];
-                                        return next;
-                                      });
+                                      setTasraInputDrafts({});
+                                      setTasraInvalidWarning({});
                                       onUpdatePersonField(p.id, 'tasraStandbyDays', parsed);
                                     } else {
                                       setTasraInputDrafts(prev => ({ ...prev, [p.id]: raw }));

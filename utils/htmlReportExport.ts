@@ -95,9 +95,17 @@ export const downloadStatisticsReportHtml = ({
 
   const enriched: EnrichedStat[] = personnelStats.map(p => {
     const excuseDateSet = excuseDatesByPerson.get(p.id) || new Set<string>();
+    const resolvedUnit = p.unit || resolvePersonnelUnit({ id: p.id, fullName: p.fullName });
     const postFmiDateSet = p.plannedLeaveDates
       ? new Set(p.plannedLeaveDates)
-      : detectPostFmiLeaveDates(p.id, p.assignments, locations, allDates, excuseDateSet).dateSet;
+      : detectPostFmiLeaveDates(
+          p.id,
+          p.assignments,
+          locations,
+          allDates,
+          excuseDateSet,
+          resolvedUnit
+        ).dateSet;
     const hasPreSplit = typeof p.plannedLeaveDays === 'number';
     const plannedLeaveDaysVal = hasPreSplit
       ? p.plannedLeaveDays!
@@ -234,7 +242,7 @@ export const downloadStatisticsReportHtml = ({
           ? [{ val: p.ankaraStandbyDays, color: '#d97706', label: standbyBarLabel }]
           : []),
         { val: p.fmiDays, color: '#9333ea', label: 'FMI Dinlenme' },
-        { val: p.plannedLeaveDaysVal, color: '#10b981', label: 'Tahmini Yıllık İzin (FMİ Sonrası)' },
+        { val: p.plannedLeaveDaysVal, color: '#10b981', label: 'Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması)' },
         { val: p.netAnkaraDaysVal, color: '#0ea5e9', label: ankaraLabel },
       ];
       const titlePrefix = isAllUnits ? `${p.resolvedUnit} · ` : '';
@@ -441,7 +449,7 @@ export const downloadStatisticsReportHtml = ({
                         return `<td class="gcell gmaz" title="Mazeret / İzinli (${dt})">MAZ</td>`;
                       }
                       if (p.postFmiDateSet.has(dt)) {
-                        return `<td class="gcell gizin" title="Tahmini Yıllık İzin (FMİ Sonrası) (${dt})">İZİN</td>`;
+                        return `<td class="gcell gizin" title="Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması) (${dt})">İZİN</td>`;
                       }
                       return `<td class="gcell ${isWk ? 'gwk' : 'gank'}">·</td>`;
                     }
@@ -474,8 +482,8 @@ export const downloadStatisticsReportHtml = ({
               .join('');
 
             const gridCardTitle = isAllUnits
-              ? `Sayfa 4 · ${escapeHtml(slice.unitLabel)} · Program Takvimi (Günlük Grid · ${slice.rows.length} Personel) — İZİN: Tahmini Yıllık İzin (FMİ Sonrası) · ·: ${escapeHtml(ankaraLabel)}`
-              : `Sayfa 4 · Program Takvimi (Günlük Grid) — İZİN: Tahmini Yıllık İzin (FMİ Sonrası) · ·: ${escapeHtml(ankaraLabel)}`;
+              ? `Sayfa 4 · ${escapeHtml(slice.unitLabel)} · Program Takvimi (Günlük Grid · ${slice.rows.length} Personel) — İZİN: Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması) · ·: ${escapeHtml(ankaraLabel)}`
+              : `Sayfa 4 · Program Takvimi (Günlük Grid) — İZİN: Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması) · ·: ${escapeHtml(ankaraLabel)}`;
 
             return `
   <div class="card">
@@ -859,7 +867,7 @@ export const downloadStatisticsReportHtml = ({
       ${hasSupportDuties ? `<span class="legend-item"><span class="dot" style="background:#0891b2"></span>${escapeHtml(supportBarLabel)}</span>` : ''}
       ${hasStandbyLocations ? `<span class="legend-item"><span class="dot" style="background:#d97706"></span>${escapeHtml(standbyBarLabel)}</span>` : ''}
       <span class="legend-item"><span class="dot" style="background:#9333ea"></span>FMI Dinlenme</span>
-      <span class="legend-item"><span class="dot" style="background:#10b981"></span>Tahmini Yıllık İzin (FMİ Sonrası)</span>
+      <span class="legend-item"><span class="dot" style="background:#10b981"></span>Tahmini Yıllık İzin (FMİ Sonrası / Aralık Rahatlaması)</span>
       <span class="legend-item"><span class="dot" style="background:#0ea5e9"></span>${escapeHtml(ankaraLabel)}</span>
     </div>
     ${isAllUnits ? `

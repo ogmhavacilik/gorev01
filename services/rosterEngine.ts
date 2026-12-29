@@ -3354,11 +3354,15 @@ export const generateClosedLoopRoster = async (
           ? 56
           : 42;
       const personelCapPenalty =
-        isBell429PilotPool && p.amirlik === 'Personel Amirliği' && currentStandby >= personelCapDays
+        !(isTasra && currentStandby < personTarget) &&
+        isBell429PilotPool &&
+        p.amirlik === 'Personel Amirliği' &&
+        currentStandby >= personelCapDays
           ? 6.0
           : 0;
       const amirlikStandbyCapDays = department === 'TÜMÜ' ? 35 : 49;
       const amirlikStandbyCapPenalty =
+        !(isTasra && currentStandby < personTarget) &&
         isKosul2RegionalMode &&
         isBell429PilotPool &&
         (p.amirlik === 'Kalite Amirliği' || p.amirlik === 'Ekip Planlama Amirliği') &&
@@ -3465,6 +3469,7 @@ export const generateClosedLoopRoster = async (
       if (targetSb <= 0) return false;
       const blockLen = diffDaysInclusive(blockStart, blockEnd);
       if (blockLen > 7) return false;
+      if (targetSb % 7 === 0 && blockLen < 7) return false;
       const already = assignedStandbyDays.get(personId) || 0;
       if (already + blockLen > targetSb) return false;
       // Ardışık olmayan bekleme haftaları (en az 7 gün ara)
@@ -5176,7 +5181,41 @@ export const generateClosedLoopRoster = async (
 
       for (const tPerson of tasraTargets) {
         const tTargetSb = getPersonTasraStandbyTarget(tPerson.id);
-        for (let iter = 0; iter < Math.max(3, Math.ceil(tTargetSb / 7)); iter++) {
+        // Hedef 7'nin katıysa, sezon başı/sonu <7G kısmi bekleme parçalarını merkez pilota devredip tam 7G hafta alınabilmesini sağla
+        if (tTargetSb > 0 && tTargetSb % 7 === 0) {
+          const shortSbs = assignments.filter(
+            a =>
+              a.personnelId === tPerson.id &&
+              a.type === 'GOREV' &&
+              !a.isFixed &&
+              a.locationId &&
+              standbyLocationIds.has(a.locationId) &&
+              diffDaysInclusive(a.startDate, a.endDate) < 7
+          );
+          for (const ssb of shortSbs) {
+            const mRecip = personnel
+              .filter(
+                q =>
+                  !tasraIdSet.has(q.id) &&
+                  !dbyIdSet.has(q.id) &&
+                  !studentPilotIdSet.has(q.id) &&
+                  (department === 'Bell-429' || resolvePersonnelUnit(q) === 'Bell-429') &&
+                  isFreeRangeClean(q.id, ssb.startDate, ssb.endDate) &&
+                  !hasExcuseConflict(q.id, ssb.startDate, ssb.endDate) &&
+                  !violatesHealthNoOverlap(q.id, ssb.startDate, ssb.endDate, true, ssb.locationId)
+              )
+              .sort((a, b) => countSbDays(a.id) - countSbDays(b.id))[0];
+            if (!mRecip) continue;
+            const snap = snapshotPersonAssignments(tPerson.id, mRecip.id);
+            ssb.personnelId = mRecip.id;
+            rebuildFmiAndOccFor(tPerson.id);
+            rebuildFmiAndOccFor(mRecip.id);
+            if (!preservesMandatoryAmirliksOn(dateRange(ssb.startDate, ssb.endDate))) {
+              restorePersonAssignments(tPerson.id, mRecip.id, snap);
+            }
+          }
+        }
+        for (let iter = 0; iter < Math.max(4, Math.ceil(tTargetSb / 7) + 2); iter++) {
           const curSb = countSbDays(tPerson.id);
           if (curSb >= tTargetSb) break;
           const donorsSb = assignments
@@ -5190,27 +5229,31 @@ export const generateClosedLoopRoster = async (
             )
             .sort((a, b) => countSbDays(b.personnelId) - countSbDays(a.personnelId));
           let fixedOne = false;
-          // Adım 1: Temiz boş haftaya doğrudan bekleme devral
-          for (const aDon of donorsSb) {
-            const len = diffDaysInclusive(aDon.startDate, aDon.endDate);
-            if (curSb + len > tTargetSb) continue;
-            if (countSbDays(aDon.personnelId) - len < 21) continue;
-            if (!isFreeRangeClean(tPerson.id, aDon.startDate, aDon.endDate)) continue;
-            if (hasExcuseConflict(tPerson.id, aDon.startDate, aDon.endDate)) continue;
-            if (violatesDbyFirstWeek(tPerson.id, aDon.startDate)) continue;
-            if (violatesDbyNoOverlap(tPerson.id, aDon.startDate, aDon.endDate)) continue;
-            if (violatesHealthNoOverlap(tPerson.id, aDon.startDate, aDon.endDate, true, aDon.locationId)) continue;
-            if (hasAdjSb(tPerson.id, aDon.startDate, aDon.endDate)) continue;
-            const dId = aDon.personnelId;
-            const snap = snapshotPersonAssignments(dId, tPerson.id);
-            aDon.personnelId = tPerson.id;
-            rebuildFmiAndOccFor(dId);
-            rebuildFmiAndOccFor(tPerson.id);
-            if (isPersonScheduleClean(tPerson.id) && preservesMandatoryAmirliksOn(dateRange(aDon.startDate, aDon.endDate))) {
-              fixedOne = true;
-              break;
+          // Adım 1: Temiz boş haftaya doğrudan bekleme devral (önce donor >= 21G, yetmezse donor >= 7G)
+          for (const minDonorRemaining of [21, 7]) {
+            for (const aDon of donorsSb) {
+              const len = diffDaysInclusive(aDon.startDate, aDon.endDate);
+              if (tTargetSb % 7 === 0 && len < 7) continue;
+              if (curSb + len > tTargetSb) continue;
+              if (countSbDays(aDon.personnelId) - len < minDonorRemaining) continue;
+              if (!isFreeRangeClean(tPerson.id, aDon.startDate, aDon.endDate)) continue;
+              if (hasExcuseConflict(tPerson.id, aDon.startDate, aDon.endDate)) continue;
+              if (violatesDbyFirstWeek(tPerson.id, aDon.startDate)) continue;
+              if (violatesDbyNoOverlap(tPerson.id, aDon.startDate, aDon.endDate)) continue;
+              if (violatesHealthNoOverlap(tPerson.id, aDon.startDate, aDon.endDate, true, aDon.locationId)) continue;
+              if (hasAdjSb(tPerson.id, aDon.startDate, aDon.endDate)) continue;
+              const dId = aDon.personnelId;
+              const snap = snapshotPersonAssignments(dId, tPerson.id);
+              aDon.personnelId = tPerson.id;
+              rebuildFmiAndOccFor(dId);
+              rebuildFmiAndOccFor(tPerson.id);
+              if (isPersonScheduleClean(tPerson.id) && preservesMandatoryAmirliksOn(dateRange(aDon.startDate, aDon.endDate))) {
+                fixedOne = true;
+                break;
+              }
+              restorePersonAssignments(dId, tPerson.id, snap);
             }
-            restorePersonAssignments(dId, tPerson.id, snap);
+            if (fixedOne) break;
           }
           if (fixedOne) continue;
 
@@ -5242,6 +5285,7 @@ export const generateClosedLoopRoster = async (
               if (candA.id === mySb.id) continue;
               if (candA.startDate === mySb.startDate && candA.endDate === mySb.endDate) continue;
               const lenA = diffDaysInclusive(candA.startDate, candA.endDate);
+              if (tTargetSb % 7 === 0 && lenA < 7) continue;
               if (curSb - diffDaysInclusive(mySb.startDate, mySb.endDate) + lenA > tTargetSb) continue;
               if (!isFreeRangeClean(tPerson.id, candA.startDate, candA.endDate)) continue;
               if (hasExcuseConflict(tPerson.id, candA.startDate, candA.endDate)) continue;
@@ -5250,6 +5294,7 @@ export const generateClosedLoopRoster = async (
               for (const candB of donorsSb) {
                 if (candB.id === candA.id || candB.id === mySb.id) continue;
                 const lenB = diffDaysInclusive(candB.startDate, candB.endDate);
+                if (tTargetSb % 7 === 0 && lenB < 7) continue;
                 if (curSb - diffDaysInclusive(mySb.startDate, mySb.endDate) + lenA + lenB > tTargetSb) continue;
                 if (!isFreeRangeClean(tPerson.id, candB.startDate, candB.endDate)) continue;
                 if (hasExcuseConflict(tPerson.id, candB.startDate, candB.endDate)) continue;
@@ -5280,19 +5325,23 @@ export const generateClosedLoopRoster = async (
           }
           if (fixedOne) continue;
 
-          // Adım 3: Aşırı saha yükü nedeniyle 28G beklemeye yer kalmayan Taşra pilotundan 1 tam 14G saha vardiyasını
-          // eksik merkez pilota (ör. Halil/Suat/Ömer) devredip açılan haftaya 1 bekleme haftası yerleştir
+          // Adım 3: Aşırı saha yükü nedeniyle hedef beklemeye yer kalmayan Taşra pilotundan 1 saha vardiyasını
+          // eksik merkez pilota devredip açılan haftaya 1 bekleme haftası yerleştir (önce 14G > firstWeekEnd, yetmezse 7G/açılış dahil)
           const tDuties = assignments
             .filter(
               a =>
                 a.personnelId === tPerson.id &&
                 a.type === 'GOREV' &&
                 !a.isFixed &&
-                a.startDate > firstWeekEnd &&
                 !(a.locationId && standbyLocationIds.has(a.locationId)) &&
-                diffDaysInclusive(a.startDate, a.endDate) === rotationDays
+                diffDaysInclusive(a.startDate, a.endDate) >= 7
             )
-            .sort((a, b) => a.startDate.localeCompare(b.startDate));
+            .sort((a, b) => {
+              const aPref = a.startDate > firstWeekEnd && diffDaysInclusive(a.startDate, a.endDate) === rotationDays ? 0 : 1;
+              const bPref = b.startDate > firstWeekEnd && diffDaysInclusive(b.startDate, b.endDate) === rotationDays ? 0 : 1;
+              if (aPref !== bPref) return aPref - bPref;
+              return a.startDate.localeCompare(b.startDate);
+            });
           const centerTargets = personnel
             .filter(
               q =>
@@ -5307,124 +5356,141 @@ export const generateClosedLoopRoster = async (
               return aRatio - bRatio;
             });
 
-          step3Loop: for (const td of tDuties) {
-            const rf = td.isSupportDuty && useTechSupport4DayFmi ? 4 : fmiDays;
-            const dutyWinEnd = minDateStr(addDays(td.endDate, rf), seasonEnd);
-            const dutyWinDays = dateRange(td.startDate, dutyWinEnd);
-            for (const mPeer of centerTargets) {
-              if (hasExcuseConflict(mPeer.id, td.startDate, dutyWinEnd)) continue;
-              if (violatesHealthNoOverlap(mPeer.id, td.startDate, dutyWinEnd, false, td.locationId)) continue;
-              // mPeer'in sadece STANDBY_ANKARA blokları çakışıyorsa onları geçici olarak diğer merkez/taşra personele kaydır
-              const mMap = occupancy.get(mPeer.id);
-              let blockedByHard = false;
-              for (const d of dutyWinDays) {
-                const occKind = mMap?.get(d);
-                if (occKind && occKind !== 'STANDBY_ANKARA') {
-                  blockedByHard = true;
-                  break;
-                }
+          const homeLocCheck = homeLocIdByRegionalId.get(tPerson.id);
+          const tryStep3 = (requireHomeOk: boolean): boolean => {
+            for (const td of tDuties) {
+              const rf = td.isSupportDuty && useTechSupport4DayFmi ? 4 : fmiDays;
+              const dutyWinEnd = minDateStr(addDays(td.endDate, rf), seasonEnd);
+              const dutyWinDays = dateRange(td.startDate, dutyWinEnd);
+              if (
+                requireHomeOk &&
+                (!tasraHomeOkPost(td.locationId, td.startDate, dutyWinEnd) ||
+                  (homeLocCheck && !tasraHomeOkPost(homeLocCheck, td.startDate, dutyWinEnd)))
+              ) {
+                continue;
               }
-              if (blockedByHard) continue;
-              const blockingSbs = assignments.filter(
-                a =>
-                  a.personnelId === mPeer.id &&
-                  a.type === 'GOREV' &&
-                  a.locationId &&
-                  standbyLocationIds.has(a.locationId) &&
-                  a.startDate <= dutyWinEnd &&
-                  a.endDate >= td.startDate
-              );
-              if (blockingSbs.some(b => b.isFixed)) continue;
-
-              const touchedIds = new Set<string>([tPerson.id, mPeer.id]);
-              const savedAll = () => assignments.filter(x => touchedIds.has(x.personnelId)).map(x => ({ ...x }));
-              const snapBase = assignments.map(x => ({ ...x }));
-
-              const tdIdx = assignments.findIndex(x => x.id === td.id);
-              if (tdIdx === -1) continue;
-              assignments[tdIdx] = { ...assignments[tdIdx], personnelId: mPeer.id };
-
-              let sbMoveOk = true;
-              for (const bsb of blockingSbs) {
-                const lenB = diffDaysInclusive(bsb.startDate, bsb.endDate);
-                // Önce tPerson bu bsb'yi alabiliyorsa doğrudan tPerson'a ver!
-                if (
-                  countSbDays(tPerson.id) + lenB <= tTargetSb &&
-                  !hasExcuseConflict(tPerson.id, bsb.startDate, bsb.endDate) &&
-                  !violatesHealthNoOverlap(tPerson.id, bsb.startDate, bsb.endDate, true, bsb.locationId) &&
-                  !hasAdjSb(tPerson.id, bsb.startDate, bsb.endDate)
-                ) {
-                  bsb.personnelId = tPerson.id;
-                  continue;
-                }
-                const altRecip = personnel
-                  .filter(
-                    r =>
-                      r.id !== mPeer.id &&
-                      r.id !== tPerson.id &&
-                      !studentPilotIdSet.has(r.id) &&
-                      (department === 'Bell-429' || resolvePersonnelUnit(r) === 'Bell-429') &&
-                      !dbyIdSet.has(r.id) &&
-                      isFreeRangeClean(r.id, bsb.startDate, bsb.endDate) &&
-                      !hasExcuseConflict(r.id, bsb.startDate, bsb.endDate) &&
-                      !violatesHealthNoOverlap(r.id, bsb.startDate, bsb.endDate, true, bsb.locationId) &&
-                      (!tasraIdSet.has(r.id) || (countSbDays(r.id) + lenB <= getPersonTasraStandbyTarget(r.id) && !hasAdjSb(r.id, bsb.startDate, bsb.endDate)))
-                  )
-                  .sort((a, b) => countSbDays(a.id) - countSbDays(b.id))[0];
-                if (!altRecip) {
-                  sbMoveOk = false;
-                  break;
-                }
-                touchedIds.add(altRecip.id);
-                bsb.personnelId = altRecip.id;
-              }
-
-              if (sbMoveOk) {
-                Array.from(touchedIds).forEach(rebuildFmiAndOccFor);
-                // Eğer tPerson hala hedefin altındaysa açılan hafta üzerinden diğer beklemelerden devral
-                if (countSbDays(tPerson.id) < tTargetSb) {
-                  const extraDon = assignments
-                    .filter(
-                      a =>
-                        a.type === 'GOREV' &&
-                        !a.isFixed &&
-                        a.locationId &&
-                        standbyLocationIds.has(a.locationId) &&
-                        !tasraIdSet.has(a.personnelId)
-                    )
-                    .sort((a, b) => countSbDays(b.personnelId) - countSbDays(a.personnelId))
-                    .find(
-                      a =>
-                        countSbDays(tPerson.id) + diffDaysInclusive(a.startDate, a.endDate) <= tTargetSb &&
-                        isFreeRangeClean(tPerson.id, a.startDate, a.endDate) &&
-                        !hasExcuseConflict(tPerson.id, a.startDate, a.endDate) &&
-                        !violatesHealthNoOverlap(tPerson.id, a.startDate, a.endDate, true, a.locationId) &&
-                        !hasAdjSb(tPerson.id, a.startDate, a.endDate)
-                    );
-                  if (extraDon) {
-                    touchedIds.add(extraDon.personnelId);
-                    extraDon.personnelId = tPerson.id;
-                    rebuildFmiAndOccFor(tPerson.id);
+              for (const mPeer of centerTargets) {
+                if (hasExcuseConflict(mPeer.id, td.startDate, dutyWinEnd)) continue;
+                if (violatesHealthNoOverlap(mPeer.id, td.startDate, dutyWinEnd, false, td.locationId)) continue;
+                // mPeer'in sadece STANDBY_ANKARA blokları çakışıyorsa onları geçici olarak diğer merkez/taşra personele kaydır
+                const mMap = occupancy.get(mPeer.id);
+                let blockedByHard = false;
+                for (const d of dutyWinDays) {
+                  const occKind = mMap?.get(d);
+                  if (occKind && occKind !== 'STANDBY_ANKARA') {
+                    blockedByHard = true;
+                    break;
                   }
                 }
-                Array.from(touchedIds).forEach(rebuildFmiAndOccFor);
-                const homeLocCheck = homeLocIdByRegionalId.get(tPerson.id);
-                if (
-                  countSbDays(tPerson.id) >= curSb + 7 &&
-                  Array.from(touchedIds).every(isPersonScheduleClean) &&
-                  preservesMandatoryAmirliksOn(dutyWinDays) &&
-                  tasraHomeOkPost(td.locationId, td.startDate, dutyWinEnd) &&
-                  (!homeLocCheck || tasraHomeOkPost(homeLocCheck, td.startDate, dutyWinEnd))
-                ) {
-                  fixedOne = true;
-                  break step3Loop;
-                }
-              }
+                if (blockedByHard) continue;
+                const blockingSbs = assignments
+                  .filter(
+                    a =>
+                      a.personnelId === mPeer.id &&
+                      a.type === 'GOREV' &&
+                      a.locationId &&
+                      standbyLocationIds.has(a.locationId) &&
+                      a.startDate <= dutyWinEnd &&
+                      a.endDate >= td.startDate
+                  )
+                  .sort((a, b) => {
+                    const aAdj = hasAdjSb(tPerson.id, a.startDate, a.endDate) ? 1 : 0;
+                    const bAdj = hasAdjSb(tPerson.id, b.startDate, b.endDate) ? 1 : 0;
+                    return aAdj - bAdj || a.startDate.localeCompare(b.startDate);
+                  });
+                if (blockingSbs.some(b => b.isFixed)) continue;
 
-              void savedAll;
-              assignments.splice(0, assignments.length, ...snapBase);
-              Array.from(touchedIds).forEach(rebuildFmiAndOccFor);
+                const touchedIds = new Set<string>([tPerson.id, mPeer.id]);
+                const snapBase = assignments.map(x => ({ ...x }));
+
+                const tdIdx = assignments.findIndex(x => x.id === td.id);
+                if (tdIdx === -1) continue;
+                assignments[tdIdx] = { ...assignments[tdIdx], personnelId: mPeer.id };
+
+                let sbMoveOk = true;
+                for (const bsb of blockingSbs) {
+                  const lenB = diffDaysInclusive(bsb.startDate, bsb.endDate);
+                  // Önce tPerson bu bsb'yi alabiliyorsa doğrudan tPerson'a ver!
+                  if (
+                    !(tTargetSb % 7 === 0 && lenB < 7) &&
+                    countSbDays(tPerson.id) + lenB <= tTargetSb &&
+                    !hasExcuseConflict(tPerson.id, bsb.startDate, bsb.endDate) &&
+                    !violatesHealthNoOverlap(tPerson.id, bsb.startDate, bsb.endDate, true, bsb.locationId) &&
+                    !hasAdjSb(tPerson.id, bsb.startDate, bsb.endDate)
+                  ) {
+                    bsb.personnelId = tPerson.id;
+                    continue;
+                  }
+                  const altRecip = personnel
+                    .filter(
+                      r =>
+                        r.id !== mPeer.id &&
+                        r.id !== tPerson.id &&
+                        !studentPilotIdSet.has(r.id) &&
+                        (department === 'Bell-429' || resolvePersonnelUnit(r) === 'Bell-429') &&
+                        !dbyIdSet.has(r.id) &&
+                        isFreeRangeClean(r.id, bsb.startDate, bsb.endDate) &&
+                        !hasExcuseConflict(r.id, bsb.startDate, bsb.endDate) &&
+                        !violatesHealthNoOverlap(r.id, bsb.startDate, bsb.endDate, true, bsb.locationId) &&
+                        (!tasraIdSet.has(r.id) || (countSbDays(r.id) + lenB <= getPersonTasraStandbyTarget(r.id) && !hasAdjSb(r.id, bsb.startDate, bsb.endDate)))
+                    )
+                    .sort((a, b) => countSbDays(a.id) - countSbDays(b.id))[0];
+                  if (!altRecip) {
+                    sbMoveOk = false;
+                    break;
+                  }
+                  touchedIds.add(altRecip.id);
+                  bsb.personnelId = altRecip.id;
+                }
+
+                if (sbMoveOk) {
+                  Array.from(touchedIds).forEach(rebuildFmiAndOccFor);
+                  // Eğer tPerson hala hedefin altındaysa açılan hafta üzerinden diğer beklemelerden devral
+                  if (countSbDays(tPerson.id) < tTargetSb) {
+                    const extraDon = assignments
+                      .filter(
+                        a =>
+                          a.type === 'GOREV' &&
+                          !a.isFixed &&
+                          a.locationId &&
+                          standbyLocationIds.has(a.locationId) &&
+                          !tasraIdSet.has(a.personnelId)
+                      )
+                      .sort((a, b) => countSbDays(b.personnelId) - countSbDays(a.personnelId))
+                      .find(
+                        a =>
+                          !(tTargetSb % 7 === 0 && diffDaysInclusive(a.startDate, a.endDate) < 7) &&
+                          countSbDays(tPerson.id) + diffDaysInclusive(a.startDate, a.endDate) <= tTargetSb &&
+                          isFreeRangeClean(tPerson.id, a.startDate, a.endDate) &&
+                          !hasExcuseConflict(tPerson.id, a.startDate, a.endDate) &&
+                          !violatesHealthNoOverlap(tPerson.id, a.startDate, a.endDate, true, a.locationId) &&
+                          !hasAdjSb(tPerson.id, a.startDate, a.endDate)
+                      );
+                    if (extraDon) {
+                      touchedIds.add(extraDon.personnelId);
+                      extraDon.personnelId = tPerson.id;
+                      rebuildFmiAndOccFor(tPerson.id);
+                    }
+                  }
+                  Array.from(touchedIds).forEach(rebuildFmiAndOccFor);
+                  if (
+                    countSbDays(tPerson.id) >= curSb + 7 &&
+                    Array.from(touchedIds).every(isPersonScheduleClean) &&
+                    preservesMandatoryAmirliksOn(dutyWinDays)
+                  ) {
+                    return true;
+                  }
+                }
+
+                assignments.splice(0, assignments.length, ...snapBase);
+                Array.from(touchedIds).forEach(rebuildFmiAndOccFor);
+              }
             }
+            return false;
+          };
+
+          if (tryStep3(true) || tryStep3(false)) {
+            fixedOne = true;
           }
           if (!fixedOne) break;
         }
@@ -5739,7 +5805,9 @@ export const generateClosedLoopRoster = async (
         const candidates = b429NonDbyPilots
           .filter(q => {
             if (tasraIdSet.has(q.id)) {
-              if (countSbDby(q.id) + len > getPersonTasraStandbyTarget(q.id)) return false;
+              const tTarget = getPersonTasraStandbyTarget(q.id);
+              if (tTarget % 7 === 0 && len < 7) return false;
+              if (countSbDby(q.id) + len > tTarget) return false;
               if (hasAdjSbDby(q.id, sb.startDate, sb.endDate)) return false;
             }
             const qMap = occupancy.get(q.id);

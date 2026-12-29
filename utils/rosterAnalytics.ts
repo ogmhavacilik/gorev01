@@ -10,11 +10,13 @@ import {
   AMIRLIK_LIST,
   B60AmirlikSupportDef,
   getB60AmirlikSupportEntries,
+  getLocationBaseDailyCount,
   getPersonExcuses,
   isBell429StandbyRegion,
   isBirimAmiriOrSecondary,
   isDaireBaskanYardimcisi,
   isPersonnelTasra,
+  resolveLocationFleetUnit,
   resolvePersonnelUnit,
   sortPersonnelMasterPool,
 } from '../constants/planningConfig';
@@ -182,7 +184,8 @@ export const detectPostFmiLeaveDates = (
   assignments: RosterAssignment[],
   locations: Location[],
   allDates: string[],
-  excuseDates?: Set<string>
+  excuseDates?: Set<string>,
+  personnelUnit?: string
 ): PostFmiLeaveResult => {
   const dateSet = new Set<string>();
   const periods: PostFmiLeavePeriod[] = [];
@@ -245,6 +248,77 @@ export const detectPostFmiLeaveDates = (
     }
 
     i = m;
+  }
+
+  // Aralık ekleme (sayı düşürme) sonucu rahatlayan günlerdeki Ankara Mesai boşluklarını
+  // takvim/grid üzerinde doğrudan yeşil dolgulu "Tahmini Yıllık İzin" (İZİN) olarak işaretle.
+  const reducedRanges: Array<{ startDate: string; endDate: string }> = [];
+  for (const loc of locations) {
+    if (!loc.seasonalOverrides || loc.seasonalOverrides.length === 0) continue;
+    if (personnelUnit) {
+      const locUnit = resolveLocationFleetUnit(loc);
+      if (locUnit && locUnit !== personnelUnit) continue;
+    }
+    const baseCount = getLocationBaseDailyCount(loc);
+    for (const ov of loc.seasonalOverrides) {
+      if (
+        ov.startDate &&
+        ov.endDate &&
+        ov.startDate <= ov.endDate &&
+        typeof ov.count === 'number' &&
+        ov.count < baseCount
+      ) {
+        reducedRanges.push({ startDate: ov.startDate, endDate: ov.endDate });
+      }
+    }
+  }
+
+  if (reducedRanges.length > 0) {
+    const isReducedDate = (dt: string) =>
+      reducedRanges.some(r => dt >= r.startDate && dt <= r.endDate);
+
+    let rIdx = 0;
+    while (rIdx < sortedDates.length) {
+      const dt = sortedDates[rIdx];
+      const kind = dayMap.get(dt)?.kind || 'MESAI';
+      if (
+        kind !== 'MESAI' ||
+        !isReducedDate(dt) ||
+        dateSet.has(dt) ||
+        (excuseDates && excuseDates.has(dt))
+      ) {
+        rIdx += 1;
+        continue;
+      }
+      const run: string[] = [dt];
+      dateSet.add(dt);
+      let nextIdx = rIdx + 1;
+      while (nextIdx < sortedDates.length) {
+        const nd = sortedDates[nextIdx];
+        const nk = dayMap.get(nd)?.kind || 'MESAI';
+        if (
+          !isNextDayUtc(sortedDates[nextIdx - 1], nd) ||
+          nk !== 'MESAI' ||
+          !isReducedDate(nd) ||
+          dateSet.has(nd) ||
+          (excuseDates && excuseDates.has(nd))
+        ) {
+          break;
+        }
+        run.push(nd);
+        dateSet.add(nd);
+        nextIdx += 1;
+      }
+      periods.push({
+        startDate: run[0],
+        endDate: run[run.length - 1],
+        days: run.length,
+        dates: run,
+      });
+      rIdx = nextIdx;
+    }
+
+    periods.sort((a, b) => a.startDate.localeCompare(b.startDate));
   }
 
   return {
@@ -688,7 +762,7 @@ export const getAllRulesAndInstructions = (conditions?: PlanningConditions): Rul
   const fmiDays = conditions?.fmiDays ?? 5;
   const modeLabel =
     conditions?.bell429PilotConditionMode === 'KOSUL_2'
-      ? 'Koşul 2 (Taşra Öncelikli / 28+14G Ankara · Değişmeli veya Beraber)'
+      ? "Koşul 2 (Taşra Öncelikli / Kişi Bazlı 7'nin Katları Bekleme + 14G Mesai · Değişmeli veya Beraber)"
       : 'Koşul 1 (Genel Dengeli Rotasyon)';
 
   return [
@@ -752,18 +826,18 @@ export const getAllRulesAndInstructions = (conditions?: PlanningConditions): Rul
     {
       id: 'tasra-rule',
       code: '4',
-      title: 'Taşra Ekipleri Kuralları ve 28 Gün Ankara Bekleme',
+      title: 'Taşra Ekipleri Kuralları ve Ankara Bekleme',
       category: 'Kesin Kısıt (Hard)',
-      summary: 'Taşra ekipleri 6 aylık dönemde dengeli bölünmüş toplam 28 gün Ankara Bekleme yapar.',
+      summary: 'Belirlenen yedi\'nin katsayılarına göre birebir rapor uygulanır (varsayılan 28G = 4 periyot, dengeli bölünmüş Ankara Bekleme).',
       active: conditions?.enforceTasra28DayStandby !== false,
       subRules: [
-        'Taşra ekipleri 6 aylık dönemde Ankara’da toplam 28 gün "Bekleme" yapar.',
+        'Taşra ekipleri için belirlenen yedi\'nin katsayılarına göre birebir rapor uygulanır (varsayılan 28 gün = 4 periyot).',
         'Kalan diğer günler (FMİ dışında) görev olarak planlanır.',
-        '28 günlük Ankara bekleme tek bir kesintisiz blok halinde olamaz.',
+        'Ankara bekleme tek bir kesintisiz blok halinde olamaz.',
         'Görevler arasında Ankara’da kalış süresi en fazla 1 hafta (7 gün) olacak şekilde bölünür.',
         'Bu bekleme haftaları 6 aylık döneme dengeli dağıtılır ve arka arkaya (ardışık haftalar olarak) gelmez.',
         `Bell-429 aktif çalışma koşulu: ${modeLabel}.`,
-        'Bell-429 Koşul 2 (Taşra Pilotları): Taşra pilotları yalnızca bindirmeli/değişimli çalışmak zorunda değildir; gerektiğinde aynı görev yerinde birbirleriyle beraber de görev yapabilirler. 6 aylık dönemde 28 gün (4×7G, ardışık olmayan) Ankara Bekleme + en fazla 14 gün (maks. 14G, 2×7G ayrı haftalar) Ankara Mesai yaparlar; bu 28 + maks. 14 gün dışındaki (FMİ hariç) tüm süreçte Ankara’da tutulmadan kendi taşralarında görevde kalırlar.',
+        'Bell-429 Koşul 2 (Taşra Pilotları): Taşra pilotları yalnızca bindirmeli/değişimli çalışmak zorunda değildir; gerektiğinde aynı görev yerinde birbirleriyle beraber de görev yapabilirler. Belirlenen yedi\'nin katsayılarına göre birebir rapor uygulanır; Ankara Bekleme (ardışık olmayan en fazla 7G bloklar) ve en fazla 14 gün (maks. 14G, 2×7G ayrı haftalar) Ankara Mesai dışındaki (FMİ hariç) tüm süreçte Ankara’da tutulmadan kendi taşralarında görevde kalırlar.',
         'Taşra pilotlarının Ankara Bekleme haftaları, varsa ikincil sorumluluk/birim amirliği haftalık Ankara kadrosuna da "(Bekleme)" etiketiyle dahil edilir.',
         'Bell-429 Teknisyen Koşul 2: Taşra teknisyenleri de FMİ arkası Ankara’da 1 hafta bekleme tutar; desteklemeye giden teknisyen 14 gün tam görev yapar.',
       ],
