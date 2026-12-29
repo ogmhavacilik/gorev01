@@ -480,6 +480,16 @@ export const generateClosedLoopRoster = async (
       const targetOffWeeks = Math.max(0, Math.round(getTasraStandbyTargetDays(p) / 7));
       if (targetOffWeeks === 0) {
         chosenOffWeeks = [];
+      } else if (totalWeeks >= 24 && targetOffWeeks === 3 && useStaggeredAlt) {
+        const citySlot = baseW0 % 3;
+        if (citySlot === 0) {
+          chosenOffWeeks = isShortOpener ? [5, 9, 13] : [3, 7, 11];
+        } else if (citySlot === 1) {
+          chosenOffWeeks = isShortOpener ? [5, 12, 19] : [3, 10, 17];
+        } else {
+          chosenOffWeeks = isShortOpener ? [8, 15, 22] : [6, 13, 20];
+        }
+        chosenOffWeeks = chosenOffWeeks.filter(w => w >= 2 && w < totalWeeks);
       } else if (chosenOffWeeks.length > targetOffWeeks) {
         chosenOffWeeks = chosenOffWeeks.slice(0, targetOffWeeks);
       } else if (chosenOffWeeks.length < targetOffWeeks && totalWeeks >= 6) {
@@ -1037,14 +1047,27 @@ export const generateClosedLoopRoster = async (
       p => !studentPilotIdSet.has(p.id) && (department === 'AT-802' || resolvePersonnelUnit(p) === 'AT-802')
     ).length;
     const at802TotalSlots = at802Locs.reduce(
-      (s, l) =>
-        s +
-        ((l.requiredMixed || 0) > 0
-          ? l.requiredMixed!
-          : Math.max(0, (l.requiredExperienced || 0) + (l.requiredNew || 0))),
+      (s, l) => s + getLocationMaxDailyCount(l, true),
+      0
+    );
+    const at802StartSlots = at802Locs.reduce(
+      (s, l) => s + getLocationDailyCountForDate(l, firstDutyStart, true),
       0
     );
     const needExtra7gForAt802 = at802TotalSlots === 8 && at802PilotCount <= 12;
+    let at802StepUpParity: 'none' | 'even' | 'odd' = 'none';
+    if (needExtra7gForAt802 && at802StartSlots === 6) {
+      for (const d of dateRange(firstDutyStart, seasonEnd)) {
+        const dc = at802Locs.reduce((s, l) => s + getLocationDailyCountForDate(l, d, true), 0);
+        if (dc > at802StartSlots) {
+          const weeksUntil = Math.floor(
+            (parseDateUTC(d).getTime() - parseDateUTC(firstDutyStart).getTime()) / (7 * 86400000)
+          );
+          at802StepUpParity = weeksUntil % 2 === 0 ? 'even' : 'odd';
+          break;
+        }
+      }
+    }
 
     const getStaggeredSeatDuration = (
       isStandby: boolean,
@@ -1055,15 +1078,20 @@ export const generateClosedLoopRoster = async (
     ): number => {
       if (isStandby || !conditions.staggeredStart) return locRotDays;
       // Bindirme kuralı: 2'li üslerde en fazla 1 kişi 1 hafta (7G), diğer kişi 2 hafta (14G) açılış yapar.
-      // 8 kadro / 12 pilotlu AT-802'de Perşembe döngüsünün kırılmaması için son 3'lü üste 2. ve 3. koltuk 7G açar (toplam 4×7G + 4×14G).
-      if (
-        needExtra7gForAt802 &&
-        loc &&
-        loc.id === lastAt802LocId &&
-        totalLocSlots >= 3 &&
-        (seatIndex === 1 || seatIndex === 2)
-      ) {
-        return Math.min(locRotDays, halfRotationDays);
+      // 8 kadro / 12 pilotlu AT-802'de Perşembe döngüsünün kırılmaması için:
+      // - Dönemsel 6->8 artışı çift haftadaysa (örn. w4): açılış 2×14G + 4×7G (son üste koltuk 0 ve 1 -> 7G)
+      // - Dönemsel 6->8 artışı tek haftadaysa (örn. w3): açılış 4×14G + 2×7G (son üste koltuk 0 ve 1 -> 14G)
+      // - Baştan 8 kadroysa: son 3'lü üste 2. ve 3. koltuk 7G açar (toplam 4×7G + 4×14G).
+      if (needExtra7gForAt802 && loc && loc.id === lastAt802LocId && totalLocSlots >= 3) {
+        if (at802StepUpParity === 'even' && (seatIndex === 0 || seatIndex === 1)) {
+          return Math.min(locRotDays, halfRotationDays);
+        }
+        if (at802StepUpParity === 'odd' && (seatIndex === 0 || seatIndex === 1)) {
+          return locRotDays;
+        }
+        if (at802StepUpParity === 'none' && (seatIndex === 1 || seatIndex === 2)) {
+          return Math.min(locRotDays, halfRotationDays);
+        }
       }
       if (totalLocSlots >= 2) {
         return seatIndex === 1 ? Math.min(locRotDays, halfRotationDays) : locRotDays;
@@ -2186,7 +2214,32 @@ export const generateClosedLoopRoster = async (
           ) {
             continue;
           }
+          const isMandatoryTasraHomeLocal =
+            isBell429Kosul2 &&
+            personnelType === 'Pilot' &&
+            Boolean(regionalHomeLocId) &&
+            !block.isAnkaraStandby &&
+            !block.isSupportDuty &&
+            block.locationId === regionalHomeLocId &&
+            (() => {
+              const cityPilots = kosul2PilotsByLocId.get(block.locationId) || [];
+              const otherCityPilots = cityPilots.filter(cp => cp.id !== p.id);
+              if (otherCityPilots.length === 0) return true;
+              return dateRange(block.blockStart, block.blockEnd).some(d =>
+                otherCityPilots.every(other =>
+                  !assignments.some(
+                    a =>
+                      a.personnelId === other.id &&
+                      a.type === 'GOREV' &&
+                      a.locationId === block.locationId &&
+                      a.startDate <= d &&
+                      a.endDate >= d
+                  )
+                )
+              );
+            })();
           if (
+            !isMandatoryTasraHomeLocal &&
             (tier.respectGroupAnkaraPresence || tier.respectSecondaryRoleAnkara) &&
             !preservesGroupAnkaraPresence(
               p.id,
@@ -2248,7 +2301,32 @@ export const generateClosedLoopRoster = async (
           if (remainderDays > 0 && remainderDays < minChunkFloor) {
             continue;
           }
+          const isMandatoryTasraHomeLocalP =
+            isBell429Kosul2 &&
+            personnelType === 'Pilot' &&
+            Boolean(regionalHomeLocId) &&
+            !block.isAnkaraStandby &&
+            !block.isSupportDuty &&
+            block.locationId === regionalHomeLocId &&
+            (() => {
+              const cityPilots = kosul2PilotsByLocId.get(block.locationId) || [];
+              const otherCityPilots = cityPilots.filter(cp => cp.id !== p.id);
+              if (otherCityPilots.length === 0) return true;
+              return dateRange(block.blockStart, maxFreeEnd).some(d =>
+                otherCityPilots.every(other =>
+                  !assignments.some(
+                    a =>
+                      a.personnelId === other.id &&
+                      a.type === 'GOREV' &&
+                      a.locationId === block.locationId &&
+                      a.startDate <= d &&
+                      a.endDate >= d
+                  )
+                )
+              );
+            })();
           if (
+            !isMandatoryTasraHomeLocalP &&
             (tier.respectGroupAnkaraPresence || tier.respectSecondaryRoleAnkara) &&
             !preservesGroupAnkaraPresence(
               p.id,
@@ -6512,6 +6590,478 @@ export const generateClosedLoopRoster = async (
           }
           if (!movedT) break;
         }
+      }
+    }
+  }
+
+  // Pass T (EN YÜKSEK ZORUNLU ÖNCELİK): Taşra Görev Yeri Devamlılığı (en az 1 yerel taşra pilotu)
+  // ve Tüm Taşra Pilotları Arasında Birebir Eşit Toplam Dış Görev Günü Garantisi.
+  // Koşul 1 / Koşul 2 ve diğer alt koşullardan bağımsız olarak her zaman uygulanır.
+  if (personnelType === 'Pilot' && (department === 'Bell-429' || department === 'TÜMÜ')) {
+    const tasraPilotsT = personnel.filter(
+      p => !studentPilotIdSet.has(p.id) && isPersonnelTasra(p)
+    );
+    if (tasraPilotsT.length >= 2) {
+      const tasraIdSetT = new Set(tasraPilotsT.map(p => p.id));
+      const b429CenterPilotsT = personnel.filter(
+        p =>
+          !studentPilotIdSet.has(p.id) &&
+          !tasraIdSetT.has(p.id) &&
+          (department === 'Bell-429' || resolvePersonnelUnit(p) === 'Bell-429')
+      );
+      const cityLocByPersonT = new Map<string, string>();
+      const cityPilotsByLocT = new Map<string, Personnel[]>();
+      for (const tp of tasraPilotsT) {
+        const mLoc = matchKosul2LocationForPerson(tp, locations);
+        if (mLoc && !isBell429StandbyRegion(mLoc)) {
+          cityLocByPersonT.set(tp.id, mLoc.id);
+          const list = cityPilotsByLocT.get(mLoc.id) || [];
+          list.push(tp);
+          cityPilotsByLocT.set(mLoc.id, list);
+        }
+      }
+
+      const countFieldT = (pid: string): number =>
+        assignments
+          .filter(
+            a =>
+              a.personnelId === pid &&
+              a.type === 'GOREV' &&
+              !(a.locationId && standbyLocationIds.has(a.locationId))
+          )
+          .reduce((s, a) => s + diffDaysInclusive(a.startDate, a.endDate), 0);
+
+      const countSbT = (pid: string): number =>
+        assignments
+          .filter(
+            a =>
+              a.personnelId === pid &&
+              a.type === 'GOREV' &&
+              Boolean(a.locationId && standbyLocationIds.has(a.locationId))
+          )
+          .reduce((s, a) => s + diffDaysInclusive(a.startDate, a.endDate), 0);
+
+      const rebuildT = (pid: string) => {
+        const pMap = occupancy.get(pid);
+        if (pMap) pMap.clear();
+        for (let i = assignments.length - 1; i >= 0; i--) {
+          if (assignments[i].personnelId === pid && assignments[i].type === 'FMI') {
+            assignments.splice(i, 1);
+          }
+        }
+        const pDuties = assignments
+          .filter(a => a.personnelId === pid && a.type === 'GOREV')
+          .sort((a, b) => a.startDate.localeCompare(b.startDate));
+        for (const d of pDuties) {
+          const isSb = Boolean(d.locationId && standbyLocationIds.has(d.locationId));
+          markRange(pid, d.startDate, d.endDate, isSb ? 'STANDBY_ANKARA' : 'GOREV');
+          if (!isSb && fmiDays > 0 && d.endDate < seasonEnd) {
+            const rf = d.isSupportDuty && useTechSupport4DayFmi ? 4 : fmiDays;
+            const fs = addDays(d.endDate, 1);
+            const fe = minDateStr(addDays(d.endDate, rf), seasonEnd);
+            if (fs <= fe) {
+              markRange(pid, fs, fe, 'FMI');
+              assignments.push({
+                id: crypto.randomUUID(),
+                personnelId: pid,
+                startDate: fs,
+                endDate: fe,
+                type: 'FMI',
+                note: 'FMI Dinlenme',
+              });
+            }
+          }
+        }
+      };
+
+      const isFreeT = (pid: string, s: string, e: string): boolean => {
+        const pMap = occupancy.get(pid);
+        if (!pMap) return false;
+        return dateRange(s, e).every(d => !pMap.has(d));
+      };
+
+      const isCleanT = (pid: string): boolean => {
+        const dList = assignments
+          .filter(a => a.personnelId === pid && a.type === 'GOREV')
+          .sort((a, b) => a.startDate.localeCompare(b.startDate));
+        for (let i = 0; i < dList.length; i++) {
+          const cur = dList[i];
+          const curIsSb = Boolean(cur.locationId && standbyLocationIds.has(cur.locationId));
+          if (!curIsSb && cur.startDate !== firstDutyStart && parseDateUTC(cur.startDate).getUTCDay() !== dutyStartDayOfWeek) {
+            return false;
+          }
+          if (i + 1 < dList.length) {
+            const nxt = dList[i + 1];
+            const minGap = curIsSb ? 1 : fmiDays + 1;
+            const minNxt = addDays(cur.endDate, minGap);
+            if (nxt.startDate < minNxt) return false;
+          }
+        }
+        return true;
+      };
+
+      const allHomeCitiesCoveredOnT = (locId: string | undefined, s: string, e: string): boolean => {
+        if (!locId) return true;
+        const locals = cityPilotsByLocT.get(locId);
+        if (!locals || locals.length === 0) return true;
+        const cs = maxDateStr(s, firstDutyStart);
+        const ce = minDateStr(e, seasonEnd);
+        for (const d of dateRange(cs, ce)) {
+          const ok = locals.some(cp =>
+            assignments.some(
+              a =>
+                a.personnelId === cp.id &&
+                a.type === 'GOREV' &&
+                a.locationId === locId &&
+                a.startDate <= d &&
+                a.endDate >= d
+            )
+          );
+          if (!ok) return false;
+        }
+        return true;
+      };
+
+      const countUncoveredDaysForCityT = (locId: string): number => {
+        const locals = cityPilotsByLocT.get(locId);
+        if (!locals || locals.length === 0) return 0;
+        let unc = 0;
+        for (const d of dateRange(firstDutyStart, seasonEnd)) {
+          const ok = locals.some(cp =>
+            assignments.some(
+              a =>
+                a.personnelId === cp.id &&
+                a.type === 'GOREV' &&
+                a.locationId === locId &&
+                a.startDate <= d &&
+                a.endDate >= d
+            )
+          );
+          if (!ok) unc += 1;
+        }
+        return unc;
+      };
+
+      const snapAllT = (pids: string[]) =>
+        assignments.filter(a => pids.includes(a.personnelId)).map(a => ({ ...a }));
+      const restoreAllT = (pids: string[], saved: RosterAssignment[]) => {
+        for (let i = assignments.length - 1; i >= 0; i--) {
+          if (pids.includes(assignments[i].personnelId)) assignments.splice(i, 1);
+        }
+        assignments.push(...saved);
+        pids.forEach(rebuildT);
+      };
+
+      const preserveAmirlikIfPossibleT = (days: string[]): boolean => {
+        if (!enforceAmirlikNorm) return true;
+        for (const amName of ['Harekat Amirliği', 'Ekip Planlama Amirliği', 'Personel Amirliği', 'Kalite Amirliği']) {
+          const mems = amirlikMembersByKey.get(amName) || [];
+          const budget = b60BudgetByAmirlik.get(amName) || 0;
+          if (mems.length < 2) continue;
+          let hasGap = false;
+          for (const d of days) {
+            if (!mems.some(m => isPhysicallyInAnkaraMesai(m.id, d))) {
+              if (budget <= 0) return false;
+              hasGap = true;
+              break;
+            }
+          }
+          if (hasGap) {
+            let unc = 0;
+            for (const sd of dateRange(seasonStart, seasonEnd)) {
+              if (!mems.some(m => isPhysicallyInAnkaraMesai(m.id, sd))) unc += 1;
+            }
+            if (unc > budget) return false;
+          }
+        }
+        return true;
+      };
+
+      // T1: Her taşra üssünde her gün en az 1 yerel taşra pilotu görevde olsun (homeUnc = 0)
+      for (const [locId, locals] of cityPilotsByLocT.entries()) {
+        for (let pass = 0; pass < 30; pass++) {
+          const beforeUnc = countUncoveredDaysForCityT(locId);
+          if (beforeUnc === 0) break;
+          let improved = false;
+          const nonLocalShifts = assignments
+            .filter(
+              a =>
+                a.type === 'GOREV' &&
+                !a.isFixed &&
+                a.locationId === locId &&
+                !locals.some(cp => cp.id === a.personnelId)
+            )
+            .sort((a, b) => a.startDate.localeCompare(b.startDate));
+
+          for (const strictAmir of [true, false]) {
+            for (const sh of nonLocalShifts) {
+              const shDays = dateRange(sh.startDate, sh.endDate);
+              const coversUnc = shDays.some(
+                d =>
+                  !locals.some(cp =>
+                    assignments.some(
+                      a =>
+                        a.personnelId === cp.id &&
+                        a.type === 'GOREV' &&
+                        a.locationId === locId &&
+                        a.startDate <= d &&
+                        a.endDate >= d
+                    )
+                  )
+              );
+              if (!coversUnc) continue;
+              const holderId = sh.personnelId;
+              const sortedLocals = [...locals].sort((a, b) => countFieldT(a.id) - countFieldT(b.id));
+              for (const lp of sortedLocals) {
+                const winEnd = minDateStr(addDays(sh.endDate, fmiDays), seasonEnd);
+                if (hasExcuseConflict(lp.id, sh.startDate, winEnd)) continue;
+                if (violatesHealthNoOverlap(lp.id, sh.startDate, winEnd, false, locId)) continue;
+                // Case 1: local pilot is completely free
+                if (isFreeT(lp.id, sh.startDate, winEnd)) {
+                  const pids = [holderId, lp.id];
+                  const saved = snapAllT(pids);
+                  sh.personnelId = lp.id;
+                  pids.forEach(rebuildT);
+                  if (
+                    isCleanT(lp.id) &&
+                    isCleanT(holderId) &&
+                    countUncoveredDaysForCityT(locId) < beforeUnc &&
+                    allHomeCitiesCoveredOnT(cityLocByPersonT.get(holderId), sh.startDate, sh.endDate) &&
+                    (!strictAmir || preserveAmirlikIfPossibleT(dateRange(sh.startDate, winEnd)))
+                  ) {
+                    improved = true;
+                    break;
+                  }
+                  restoreAllT(pids, saved);
+                }
+                // Case 2: local pilot is only blocked by a Bell-429 standby (AB) -> swap AB to holder or free center peer
+                const blockSbs = assignments.filter(
+                  a =>
+                    a.personnelId === lp.id &&
+                    a.type === 'GOREV' &&
+                    !a.isFixed &&
+                    a.locationId &&
+                    standbyLocationIds.has(a.locationId) &&
+                    a.startDate <= winEnd &&
+                    a.endDate >= sh.startDate
+                );
+                const blockHard = assignments.some(
+                  a =>
+                    a.personnelId === lp.id &&
+                    a.type === 'GOREV' &&
+                    !(a.locationId && standbyLocationIds.has(a.locationId)) &&
+                    a.startDate <= winEnd &&
+                    a.endDate >= sh.startDate
+                );
+                if (!blockHard && blockSbs.length === 1) {
+                  const sb = blockSbs[0];
+                  const altHolders = [
+                    ...b429CenterPilotsT.filter(q => q.id === holderId),
+                    ...b429CenterPilotsT
+                      .filter(q => q.id !== holderId && !dbyIdSet.has(q.id))
+                      .sort((a, b) => countSbT(a.id) - countSbT(b.id)),
+                  ];
+                  for (const alt of altHolders) {
+                    if (violatesDbyFirstWeek(alt.id, sb.startDate)) continue;
+                    if (violatesDbyNoOverlap(alt.id, sb.startDate, sb.endDate)) continue;
+                    if (violatesHealthNoOverlap(alt.id, sb.startDate, sb.endDate, true, sb.locationId)) continue;
+                    if (hasExcuseConflict(alt.id, sb.startDate, sb.endDate)) continue;
+                    const pids = Array.from(new Set([holderId, lp.id, alt.id]));
+                    const saved = snapAllT(pids);
+                    sh.personnelId = lp.id;
+                    sb.personnelId = alt.id;
+                    pids.forEach(rebuildT);
+                    if (
+                      isCleanT(lp.id) &&
+                      isCleanT(holderId) &&
+                      isCleanT(alt.id) &&
+                      countUncoveredDaysForCityT(locId) < beforeUnc &&
+                      allHomeCitiesCoveredOnT(cityLocByPersonT.get(holderId), sh.startDate, sh.endDate) &&
+                      (!strictAmir || preserveAmirlikIfPossibleT(dateRange(sh.startDate, winEnd)))
+                    ) {
+                      improved = true;
+                      break;
+                    }
+                    restoreAllT(pids, saved);
+                  }
+                  if (improved) break;
+                }
+              }
+              if (improved) break;
+            }
+            if (improved) break;
+          }
+          if (!improved) break;
+        }
+      }
+
+      // T2: Tüm taşra pilotlarının toplam dış görev gün sayıları birebir eşit olsun (max - min === 0)
+      for (let iter = 0; iter < 60; iter++) {
+        const ranked = [...tasraPilotsT].sort((a, b) => countFieldT(a.id) - countFieldT(b.id));
+        const lowT = ranked[0];
+        const highT = ranked[ranked.length - 1];
+        const lowDays = countFieldT(lowT.id);
+        const highDays = countFieldT(highT.id);
+        const diff = highDays - lowDays;
+        if (diff === 0) break;
+
+        let fixed = false;
+
+        // T2a: Düşük taşra pilotunu (lowT) yukarı çek — non-Taşra Bell-429 pilotundan eşit/uygun süreli saha görevi devral
+        for (const sameCityOnly of [true, false]) {
+          for (const strictAmir of [true, false]) {
+            const cands = assignments
+              .filter(
+                a =>
+                  a.type === 'GOREV' &&
+                  !a.isFixed &&
+                  a.locationId &&
+                  !standbyLocationIds.has(a.locationId) &&
+                  !tasraIdSetT.has(a.personnelId) &&
+                  b429CenterPilotsT.some(q => q.id === a.personnelId) &&
+                  (!sameCityOnly || a.locationId === cityLocByPersonT.get(lowT.id)) &&
+                  diffDaysInclusive(a.startDate, a.endDate) <= diff
+              )
+              .sort((a, b) => {
+                const lenDiff = diffDaysInclusive(b.startDate, b.endDate) - diffDaysInclusive(a.startDate, a.endDate);
+                return lenDiff || countFieldT(b.personnelId) - countFieldT(a.personnelId);
+              });
+
+            for (const sh of cands) {
+              const winEnd = minDateStr(addDays(sh.endDate, fmiDays), seasonEnd);
+              if (!isFreeT(lowT.id, sh.startDate, winEnd)) continue;
+              if (hasExcuseConflict(lowT.id, sh.startDate, winEnd)) continue;
+              if (violatesHealthNoOverlap(lowT.id, sh.startDate, winEnd, false, sh.locationId)) continue;
+              const holderId = sh.personnelId;
+              const pids = [holderId, lowT.id];
+              const saved = snapAllT(pids);
+              sh.personnelId = lowT.id;
+              pids.forEach(rebuildT);
+              if (
+                isCleanT(lowT.id) &&
+                isCleanT(holderId) &&
+                (!strictAmir || preserveAmirlikIfPossibleT(dateRange(sh.startDate, winEnd)))
+              ) {
+                fixed = true;
+                break;
+              }
+              restoreAllT(pids, saved);
+            }
+            if (fixed) break;
+          }
+          if (fixed) break;
+        }
+        if (fixed) continue;
+
+        // T2b: lowT'nin daha kısa/erken açılış görevini highT veya non-Taşra'nın 14G göreviyle değiştirme / highT'den lowT'ye devir
+        const nonDbyCenterT = b429CenterPilotsT.filter(q => !dbyIdSet.has(q.id));
+        const highShifts = assignments
+          .filter(
+            a =>
+              a.personnelId === highT.id &&
+              a.type === 'GOREV' &&
+              !a.isFixed &&
+              a.locationId &&
+              !standbyLocationIds.has(a.locationId) &&
+              diffDaysInclusive(a.startDate, a.endDate) <= diff
+          )
+          .sort((a, b) => diffDaysInclusive(b.startDate, b.endDate) - diffDaysInclusive(a.startDate, a.endDate));
+        const highHome = cityLocByPersonT.get(highT.id);
+        for (const hs of highShifts) {
+          const winEnd = minDateStr(addDays(hs.endDate, fmiDays), seasonEnd);
+          const recips = [...nonDbyCenterT].sort((a, b) => countFieldT(a.id) - countFieldT(b.id));
+          for (const rc of recips) {
+            if (!isFreeT(rc.id, hs.startDate, winEnd)) continue;
+            if (hasExcuseConflict(rc.id, hs.startDate, winEnd)) continue;
+            if (violatesHealthNoOverlap(rc.id, hs.startDate, winEnd, false, hs.locationId)) continue;
+            const pids = [highT.id, rc.id];
+            const saved = snapAllT(pids);
+            hs.personnelId = rc.id;
+            pids.forEach(rebuildT);
+            if (
+              isCleanT(highT.id) &&
+              isCleanT(rc.id) &&
+              allHomeCitiesCoveredOnT(highHome, hs.startDate, hs.endDate)
+            ) {
+              fixed = true;
+              break;
+            }
+            restoreAllT(pids, saved);
+          }
+          if (fixed) break;
+        }
+        if (fixed) continue;
+
+        // T2c: Matematiksel sezon tavanı farkı (örn. 27 haftada 14G açılış=112G vs 7G açılış=105G, AB=28G):
+        //      Sadece sezon başı veya sezon sonu bloğundan tam 'diff' günü (asla orta dönem 14G bölmeden, Perşembe koruyarak!)
+        //      boş bir Bell-429 merkez pilotuna devret; taşra üssünde yerel kapsam (homeUnc=0) mutlaka korunsun.
+        const highBoundaryShifts = assignments
+          .filter(
+            a =>
+              a.personnelId === highT.id &&
+              a.type === 'GOREV' &&
+              !a.isFixed &&
+              a.locationId &&
+              !standbyLocationIds.has(a.locationId) &&
+              diffDaysInclusive(a.startDate, a.endDate) > diff &&
+              (a.startDate === firstDutyStart || a.endDate === seasonEnd)
+          )
+          .sort((a, b) => (a.endDate === seasonEnd ? -1 : 1) - (b.endDate === seasonEnd ? -1 : 1));
+        for (const bs of highBoundaryShifts) {
+          const isTail = bs.endDate === seasonEnd;
+          const cutStart = isTail ? addDays(bs.endDate, -(diff - 1)) : bs.startDate;
+          const cutEnd = isTail ? bs.endDate : addDays(bs.startDate, diff - 1);
+          const remStart = isTail ? bs.startDate : addDays(cutEnd, 1);
+          const remEnd = isTail ? addDays(cutStart, -1) : bs.endDate;
+          if (remStart > remEnd) continue;
+          if (
+            !isTail &&
+            parseDateUTC(remStart).getUTCDay() !== dutyStartDayOfWeek
+          ) {
+            continue;
+          }
+          if (
+            isTail &&
+            cutStart !== firstDutyStart &&
+            parseDateUTC(cutStart).getUTCDay() !== dutyStartDayOfWeek
+          ) {
+            continue;
+          }
+          const recips = [...nonDbyCenterT].sort((a, b) => countFieldT(a.id) - countFieldT(b.id));
+          for (const rc of recips) {
+            const winEnd = minDateStr(addDays(cutEnd, fmiDays), seasonEnd);
+            if (!isFreeT(rc.id, cutStart, winEnd)) continue;
+            if (hasExcuseConflict(rc.id, cutStart, winEnd)) continue;
+            if (violatesHealthNoOverlap(rc.id, cutStart, winEnd, false, bs.locationId)) continue;
+            const pids = [highT.id, rc.id];
+            const saved = snapAllT(pids);
+            const origStart = bs.startDate;
+            const origEnd = bs.endDate;
+            bs.startDate = remStart;
+            bs.endDate = remEnd;
+            assignments.push({
+              id: crypto.randomUUID(),
+              personnelId: rc.id,
+              locationId: bs.locationId,
+              startDate: cutStart,
+              endDate: cutEnd,
+              type: 'GOREV',
+              note: `${locById.get(bs.locationId || '')?.name || ''} Görevi`,
+            });
+            pids.forEach(rebuildT);
+            if (
+              isCleanT(highT.id) &&
+              isCleanT(rc.id) &&
+              allHomeCitiesCoveredOnT(highHome, origStart, origEnd)
+            ) {
+              fixed = true;
+              break;
+            }
+            restoreAllT(pids, saved);
+          }
+          if (fixed) break;
+        }
+        if (!fixed) break;
       }
     }
   }

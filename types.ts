@@ -90,6 +90,7 @@ export interface PlanningConditions {
   enforceDbyNoOverlap?: boolean; // İki Daire Başkan Yardımcısı aynı anda görevde olamaz
   enforceBell429HealthNoOverlap?: boolean; // Sağlık durumu kısıtlı ikili (Bora Koç & Sabri Aksoy) 429'da aynı anda görev yapamaz
   enforceTasra28DayStandby?: boolean; // Taşra ekipleri 6 ayda toplam 28G Ankara bekleme (max 7G, ardışık olmayan)
+  enforceTasraMandatoryCoverageAndEqualDuty?: boolean; // Zorunlu & kilitli: her taşra üssünde en az 1 taşra pilotu ve tüm taşra pilotlarında eşit dış görev günü
   autoDetectLeaveWeeks?: boolean; // Haftada 4 günden az (1-3G) mesai = İzin Varsayılan Hafta
   bell429PilotConditionMode?: Bell429PilotConditionMode; // Bell-429 Pilot/Teknisyen Koşul 1 vs Koşul 2
   bell429StandbyPersonnelIds?: string[]; // Bell-429 Ankara 1 & 2 Bekleme için seçilen ekip ID'leri

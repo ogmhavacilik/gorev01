@@ -21,6 +21,7 @@ import {
   ChevronUp,
   Pin,
   ShieldCheck,
+  Lock,
 } from 'lucide-react';
 import {
   AnkaraPairRule,
@@ -2134,6 +2135,23 @@ const SetupWizard: React.FC<SetupWizardProps> = ({
                     </span>
                   </label>
                 )}
+
+                <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-not-allowed p-2.5 rounded-lg bg-amber-50/70 border border-amber-300">
+                  <input
+                    type="checkbox"
+                    checked={true}
+                    disabled
+                    readOnly
+                    className="mt-0.5 w-4 h-4 text-amber-600 rounded border-amber-400 cursor-not-allowed accent-amber-600"
+                  />
+                  <span>
+                    <strong className="flex items-center gap-1.5 text-slate-900">
+                      <Lock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                      Taşra Ekipleri Zorunlu Öncelik: Görev Yeri Devamlılığı ve Eşit Dış Görev
+                    </strong>
+                    Her taşra görev yerinde (Antalya, Muğla-Ula, İzmir) her gün en az 1 yerel taşra pilotu görevde bulunur ve tüm taşra pilotlarının toplam dış görev gün sayıları birbirine eşit olur. Bu koşul en yüksek önceliktedir ve kapatılamaz.
+                  </span>
+                </label>
 
                 <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer p-2.5 rounded-lg bg-white border border-amber-200">
                   <input

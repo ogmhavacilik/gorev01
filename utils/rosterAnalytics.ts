@@ -758,6 +758,8 @@ export const getAllRulesAndInstructions = (conditions?: PlanningConditions): Rul
       summary: 'Belirlenen yedi\'nin katsayılarına göre birebir rapor uygulanır (varsayılan 28G = 4 periyot, dengeli bölünmüş Ankara Bekleme).',
       active: conditions?.enforceTasra28DayStandby !== false,
       subRules: [
+        'Zorunlu Öncelik (Kapatılamaz): Her taşra görev yerinde (Antalya, Muğla-Ula, İzmir) her gün en az 1 yerel taşra pilotu görev yerinde bulunur.',
+        'Zorunlu Öncelik (Kapatılamaz): Tüm taşra pilotlarının toplam dış görev gün sayıları birbirine birebir eşit olmak zorundadır.',
         'Taşra ekipleri için belirlenen yedi\'nin katsayılarına göre birebir rapor uygulanır (varsayılan 28 gün = 4 periyot).',
         'Kalan diğer günler (FMİ dışında) görev olarak planlanır.',
         'Ankara bekleme tek bir kesintisiz blok halinde olamaz.',

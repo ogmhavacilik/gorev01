@@ -5,6 +5,7 @@ import {
   ExperienceLevel,
   FleetDepartment,
   Location,
+  LocationHeadcountOverride,
   Personnel,
   PersonnelType,
   PilotExcuse,
@@ -244,6 +245,24 @@ export const getShortLocationCode = (locName: string): string => {
   return locName.replace(/^Muğla\s*-\s*/i, '').substring(0, 3).toLocaleUpperCase('tr');
 };
 
+const getDefaultAt802SeasonalOverrides = (prefix: string): LocationHeadcountOverride[] => {
+  const year = getDefaultSeasonDates().year;
+  return [
+    {
+      id: `${prefix}-ovr-1`,
+      startDate: `${year}-05-06`,
+      endDate: `${year}-06-02`,
+      count: 2,
+    },
+    {
+      id: `${prefix}-ovr-2`,
+      startDate: `${year}-10-14`,
+      endDate: `${year}-11-17`,
+      count: 2,
+    },
+  ];
+};
+
 export const getRegionsForDepartment = (
   dept: DepartmentType,
   personnelType?: PersonnelType
@@ -254,8 +273,24 @@ export const getRegionsForDepartment = (
     if (isPilot) {
       return [
         { id: 'reg-antalya', name: 'Antalya', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'AT-802' },
-        { id: 'reg-mugla-milas', name: 'Muğla - Milas', requiredExperienced: 0, requiredNew: 0, requiredMixed: 3, fleetUnit: 'AT-802' },
-        { id: 'reg-canakkale', name: 'Çanakkale', requiredExperienced: 0, requiredNew: 0, requiredMixed: 3, fleetUnit: 'AT-802' },
+        {
+          id: 'reg-mugla-milas',
+          name: 'Muğla - Milas',
+          requiredExperienced: 0,
+          requiredNew: 0,
+          requiredMixed: 3,
+          fleetUnit: 'AT-802',
+          seasonalOverrides: getDefaultAt802SeasonalOverrides('at802-milas'),
+        },
+        {
+          id: 'reg-canakkale',
+          name: 'Çanakkale',
+          requiredExperienced: 0,
+          requiredNew: 0,
+          requiredMixed: 3,
+          fleetUnit: 'AT-802',
+          seasonalOverrides: getDefaultAt802SeasonalOverrides('at802-canakkale'),
+        },
       ];
     }
     return [
@@ -311,8 +346,24 @@ export const getRegionsForDepartment = (
         { id: 'reg-t70-mugla-yaniklar', name: 'Muğla - Yanıklar', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'T-70' },
         // AT-802 (8 Pilot / gün)
         { id: 'reg-at802-antalya', name: 'Antalya', requiredExperienced: 0, requiredNew: 0, requiredMixed: 2, fleetUnit: 'AT-802' },
-        { id: 'reg-at802-mugla-milas', name: 'Muğla - Milas', requiredExperienced: 0, requiredNew: 0, requiredMixed: 3, fleetUnit: 'AT-802' },
-        { id: 'reg-at802-canakkale', name: 'Çanakkale', requiredExperienced: 0, requiredNew: 0, requiredMixed: 3, fleetUnit: 'AT-802' },
+        {
+          id: 'reg-at802-mugla-milas',
+          name: 'Muğla - Milas',
+          requiredExperienced: 0,
+          requiredNew: 0,
+          requiredMixed: 3,
+          fleetUnit: 'AT-802',
+          seasonalOverrides: getDefaultAt802SeasonalOverrides('tumu-at802-milas'),
+        },
+        {
+          id: 'reg-at802-canakkale',
+          name: 'Çanakkale',
+          requiredExperienced: 0,
+          requiredNew: 0,
+          requiredMixed: 3,
+          fleetUnit: 'AT-802',
+          seasonalOverrides: getDefaultAt802SeasonalOverrides('tumu-at802-canakkale'),
+        },
       ];
     }
     return [
@@ -390,6 +441,7 @@ export const DEFAULT_CONDITIONS: PlanningConditions = {
   enforceDbyNoOverlap: true,
   enforceBell429HealthNoOverlap: true,
   enforceTasra28DayStandby: true,
+  enforceTasraMandatoryCoverageAndEqualDuty: true,
   autoDetectLeaveWeeks: true,
   fixedAssignments: [],
   ankaraPairRules: [],
